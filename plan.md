@@ -282,7 +282,20 @@
   `dmd4 n=16 max=7.4506e-09 rms=1.8771e-09 ALL PASS`。
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_j3_test`；两套构建及
   CUDA/CPU 测试均通过。
-- [ ] J4 Euler sampler
+- [x] J4 Euler sampler
+  把 J2/J3 共用的内部 Euler 循环提炼为公开 `lcat_sample_euler`：
+  `lcat_euler_options` 携带 `add_noise` 与可选 `lcat_euler_step_fn`，
+  可对任意 sigma 段执行 CONST/FLOW Euler，并在每步 denoiser 之后、
+  Euler 更新之前回调，参数含 `step/sigma/sigma_next/x/velocity`，
+  与 ComfyUI `sample_euler` 的 callback 时机一致，供 J7 日志复用。
+  `lcat_sample_opsd4` / `lcat_sample_dmd4` 改为薄封装，分别用
+  `{add_noise=1}` 与 `{add_noise=0}` 调用通用接口，确保单一实现。
+  新增 `native/tests/lcat_j4_test.c`：用硬编码 S1/S2 sigma 段直接调
+  `lcat_sample_euler`，同时验证两段数值与 J2/J3 参考一致，且
+  step callback 均被调用 4 次、sigma 序列与期望完全一致。
+  结果 `euler-opsd max=0.0000e+00`、`euler-dmd max=7.4506e-09`、
+  两段 `step log count=4 OK`，`ALL PASS`；J2/J3 回归仍全绿。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_j4_test`；两套构建与测试通过。
 - [ ] J5 LoRA rank128 模块表（DMD/OPSD）+ BypassModelOnly
 - [ ] J6 分段采样：93 帧/段、overlap 13、25 fps
 - [ ] J7 逐步 sigma / noise pred 与 ComfyUI 日志对齐
@@ -328,10 +341,11 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表）+ H6（单步数值对齐）
 + I1（Whisper large-v3 编码器）+ I2（Whisper hidden → MultiTalk 投影）
 + I3（双人 concat after）+ I4（音频套件）+ J1（sigma/split）
-+ J2（OPSD 4 步）+ J3（DMD 4 步）已交付：time embedding、modulation、
-patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量对齐；
-H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征与投影、
-J1 的 sigma/split、J2 的 OPSD 4 步、J3 的 DMD 4 步均逐元素对齐。
-下一步 J4 抽象通用 Euler sampler，再接 J5 LoRA rank128 与 J6 分段采样。
++ J2（OPSD 4 步）+ J3（DMD 4 步）+ J4（通用 Euler）已交付：
+time embedding、modulation、patch embedding、音频投影与 speaker 位置均与
+ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper
+输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样均逐元素对齐。
+下一步 J5 实现 LoRA rank128 模块表（DMD/OPSD）与 BypassModelOnly，
+再接 J6 分段采样。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

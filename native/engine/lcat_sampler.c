@@ -77,7 +77,7 @@ void lcat_sigma_free(float *sigmas) {
 }
 
 /* ------------------------------------------------------------------------ */
-/* J2/J3: CONST-flow Euler sampling                                          */
+/* J2/J3/J4: CONST-flow Euler sampling                                       */
 /* ------------------------------------------------------------------------ */
 static size_t tensor_count(const lcat_f32_tensor *t) {
     size_t n = 1;
@@ -85,35 +85,57 @@ static size_t tensor_count(const lcat_f32_tensor *t) {
     return n;
 }
 
-static int euler_run(const float *sigmas, int count,
-                     const float *noise, const float *latent, size_t n,
-                     int add_noise, const lcat_f32_tensor *shape_src,
-                     lcat_sigma_predict_fn predict, void *user,
-                     lcat_f32_tensor *out, char *error, size_t error_size) {
+int lcat_sample_euler(const float *sigmas, int count,
+                      const lcat_f32_tensor *noise,
+                      const lcat_f32_tensor *latent,
+                      const lcat_euler_options *options,
+                      lcat_sigma_predict_fn predict, void *user,
+                      lcat_f32_tensor *out,
+                      char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!sigmas || count < 2 || !latent || !latent->data || !options ||
+        !predict || !out) {
+        sigma_fail(error, error_size, "sample_euler: bad arguments");
+        return 0;
+    }
+    size_t n = tensor_count(latent);
+    if (n == 0 || (options->add_noise &&
+                   (!noise || !noise->data || noise->ndim != latent->ndim ||
+                    tensor_count(noise) != n))) {
+        sigma_fail(error, error_size, "sample_euler: bad tensor arguments");
+        return 0;
+    }
+
     float *x = (float *)malloc(n * sizeof(float));
     float *next = (float *)malloc(n * sizeof(float));
     if (!x || !next) {
         free(x); free(next);
-        sigma_fail(error, error_size, "euler: OOM");
+        sigma_fail(error, error_size, "sample_euler: OOM");
         return 0;
     }
+
     float *noise_zero = NULL;
-    if (!add_noise) {
+    const float *noise_data = NULL;
+    if (options->add_noise) {
+        noise_data = noise->data;
+    } else {
         noise_zero = (float *)calloc(n, sizeof(float));
         if (!noise_zero) {
             free(x); free(next);
-            sigma_fail(error, error_size, "euler: OOM");
+            sigma_fail(error, error_size, "sample_euler: OOM");
             return 0;
         }
-        noise = noise_zero;
+        noise_data = noise_zero;
     }
+
+    /* CONST.noise_scaling(sigma[0], noise, latent). */
     {
         float s = sigmas[0];
         for (size_t i = 0; i < n; ++i)
-            x[i] = s * noise[i] + (1.0f - s) * latent[i];
+            x[i] = s * noise_data[i] + (1.0f - s) * latent->data[i];
     }
 
-    lcat_f32_tensor xt = *shape_src;
+    lcat_f32_tensor xt = *latent;
     xt.data = x;
     for (int step = 0; step < count - 1; ++step) {
         lcat_f32_tensor v = {0};
@@ -122,7 +144,17 @@ static int euler_run(const float *sigmas, int count,
             free(v.data);
             free(x); free(next); free(noise_zero);
             if (error && error_size && !error[0])
-                sigma_fail(error, error_size, "euler: denoiser failed");
+                sigma_fail(error, error_size, "sample_euler: denoiser failed");
+            return 0;
+        }
+        if (options->step_cb &&
+            !options->step_cb(step, sigmas[step], sigmas[step + 1],
+                              &xt, &v, options->step_user,
+                              error, error_size)) {
+            free(v.data);
+            free(x); free(next); free(noise_zero);
+            if (error && error_size && !error[0])
+                sigma_fail(error, error_size, "sample_euler: step callback failed");
             return 0;
         }
         float dt = sigmas[step + 1] - sigmas[step];
@@ -132,18 +164,18 @@ static int euler_run(const float *sigmas, int count,
         float *tmp = x; x = next; next = tmp;
     }
 
-    /* CONST.inverse_noise_scaling: /(1-sigma); sigma[-1] is 0 here. */
+    /* CONST.inverse_noise_scaling(sigmas[-1], samples). */
     float last = sigmas[count - 1];
     if (fabsf(1.0f - last) > 1e-12f)
         for (size_t i = 0; i < n; ++i) x[i] /= (1.0f - last);
 
     memset(out, 0, sizeof(*out));
-    out->ndim = shape_src->ndim;
-    for (int i = 0; i < 4; ++i) out->shape[i] = shape_src->shape[i];
+    out->ndim = latent->ndim;
+    for (int i = 0; i < 4; ++i) out->shape[i] = latent->shape[i];
     out->data = (float *)malloc(n * sizeof(float));
     if (!out->data) {
         free(x); free(next); free(noise_zero);
-        sigma_fail(error, error_size, "euler: output OOM");
+        sigma_fail(error, error_size, "sample_euler: output OOM");
         return 0;
     }
     memcpy(out->data, x, n * sizeof(float));
@@ -169,9 +201,9 @@ int lcat_sample_opsd4(const lcat_f32_tensor *noise,
         lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
         return 0;
     }
-    int ok = euler_run(s1, n1, noise->data, latent->data,
-                       tensor_count(latent), 1, latent, predict, user,
-                       out, error, error_size);
+    lcat_euler_options options = {1, NULL, NULL};
+    int ok = lcat_sample_euler(s1, n1, noise, latent, &options,
+                               predict, user, out, error, error_size);
     lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
     if (!ok) lcat_f32_free(out);
     return ok;
@@ -193,11 +225,9 @@ int lcat_sample_dmd4(const lcat_f32_tensor *latent,
         lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
         return 0;
     }
-    /* add_noise=False: euler_run substitutes zero noise, so the CONST
-     * initial state is (1 - 0.875)*latent = 0.125*latent. */
-    int ok = euler_run(s2, n2, NULL, latent->data,
-                       tensor_count(latent), 0, latent, predict, user,
-                       out, error, error_size);
+    lcat_euler_options options = {0, NULL, NULL};
+    int ok = lcat_sample_euler(s2, n2, NULL, latent, &options,
+                               predict, user, out, error, error_size);
     lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
     if (!ok) lcat_f32_free(out);
     return ok;

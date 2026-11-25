@@ -32,6 +32,32 @@ typedef int (*lcat_sigma_predict_fn)(const lcat_f32_tensor *x, float sigma,
                                      lcat_f32_tensor *out, void *user,
                                      char *error, size_t error_size);
 
+/* J4: optional per-step hook, called after the denoiser and before the Euler
+ * update.  It mirrors the dict ComfyUI sample_euler passes to its callback,
+ * so J7 can log sigma / noise prediction without a second sampler pass. */
+typedef int (*lcat_euler_step_fn)(int step, float sigma, float sigma_next,
+                                  const lcat_f32_tensor *x,
+                                  const lcat_f32_tensor *velocity,
+                                  void *user,
+                                  char *error, size_t error_size);
+
+typedef struct lcat_euler_options {
+    int add_noise;              /* 1: real noise, 0: zero noise (DMD stage) */
+    lcat_euler_step_fn step_cb; /* optional, may be NULL */
+    void *step_user;
+} lcat_euler_options;
+
+/* J4: generic CONST/FLOW Euler sampler over an arbitrary sigma segment.
+ * noise may be NULL when options->add_noise == 0.  The final inverse
+ * noise scaling is always applied, matching comfy/samplers.py KSAMPLER. */
+int lcat_sample_euler(const float *sigmas, int count,
+                      const lcat_f32_tensor *noise,
+                      const lcat_f32_tensor *latent,
+                      const lcat_euler_options *options,
+                      lcat_sigma_predict_fn predict, void *user,
+                      lcat_f32_tensor *out,
+                      char *error, size_t error_size);
+
 /* J2: OPSD stage, 4 Euler steps on sigmas[0..4] with real random noise.
  * x0 = sigma*noise + (1-sigma)*latent, matching CONST.noise_scaling. */
 int lcat_sample_opsd4(const lcat_f32_tensor *noise,

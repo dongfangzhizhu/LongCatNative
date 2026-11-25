@@ -1,0 +1,84 @@
+/* J5: LongCat DMD/OPSD rank-128 LoRA module table and bypass switching. */
+#ifndef LCAT_LORA_H
+#define LCAT_LORA_H
+
+#include "lcat_tensor.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LCAT_LORA_RANK   128
+#define LCAT_LORA_LAYERS 48
+
+typedef enum {
+    LCAT_LORA_SELF_ATTN_Q = 0,
+    LCAT_LORA_SELF_ATTN_K,
+    LCAT_LORA_SELF_ATTN_V,
+    LCAT_LORA_SELF_ATTN_O,
+    LCAT_LORA_CROSS_ATTN_Q,
+    LCAT_LORA_CROSS_ATTN_K,
+    LCAT_LORA_CROSS_ATTN_V,
+    LCAT_LORA_FFN_W1,
+    LCAT_LORA_FFN_W2,
+    LCAT_LORA_FFN_W3,
+    LCAT_LORA_MODULE_COUNT
+} lcat_lora_module_id;
+
+typedef enum {
+    LCAT_LORA_DMD = 0,
+    LCAT_LORA_OPSD = 1,
+    LCAT_LORA_ADAPTER_COUNT = 2
+} lcat_lora_adapter_id;
+
+typedef struct {
+    int               layer;
+    lcat_lora_module_id module;
+    char              name[128];
+    float             alpha;
+    int               rank;
+    uint64_t          in_dim;
+    uint64_t          out_dim;
+    int               present;
+} lcat_lora_module;
+
+typedef struct {
+    lcat_st_header header;
+    lcat_lora_module modules[LCAT_LORA_LAYERS * LCAT_LORA_MODULE_COUNT];
+    int loaded;
+} lcat_lora_adapter;
+
+/* Holds both adapters at once. Switching the active adapter changes only a
+ * small context field: the base DiT weights are never reloaded, matching
+ * ComfyUI's LoraLoaderBypassModelOnly workflow optimisation. */
+typedef struct {
+    lcat_lora_adapter adapters[LCAT_LORA_ADAPTER_COUNT];
+    int   active;    /* -1 for none, otherwise lcat_lora_adapter_id */
+    float strength;  /* multiplier applied to alpha/rank */
+} lcat_lora_ctx;
+
+int  lcat_lora_init(lcat_lora_ctx *ctx, const char *dmd_path,
+                    const char *opsd_path, char *error, size_t error_size);
+void lcat_lora_free(lcat_lora_ctx *ctx);
+int  lcat_lora_set_active(lcat_lora_ctx *ctx, lcat_lora_adapter_id adapter,
+                          float strength, char *error, size_t error_size);
+
+const lcat_lora_module *lcat_lora_find_module(const lcat_lora_ctx *ctx,
+                                              int layer,
+                                              lcat_lora_module_id module);
+const char *lcat_lora_module_name(lcat_lora_module_id module);
+
+/* Bypass forward delta: out += up(down(x)) * (strength * alpha / rank).
+ * x is [n, in_dim], delta is [n, out_dim]. Only the active adapter is used. */
+int  lcat_lora_delta(const lcat_lora_ctx *ctx, int layer,
+                     lcat_lora_module_id module,
+                     const lcat_f32_tensor *x, lcat_f32_tensor *delta,
+                     char *error, size_t error_size);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* LCAT_LORA_H */

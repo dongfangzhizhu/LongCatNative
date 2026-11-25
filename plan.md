@@ -296,7 +296,24 @@
   结果 `euler-opsd max=0.0000e+00`、`euler-dmd max=7.4506e-09`、
   两段 `step log count=4 OK`，`ALL PASS`；J2/J3 回归仍全绿。
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_j4_test`；两套构建与测试通过。
-- [ ] J5 LoRA rank128 模块表（DMD/OPSD）+ BypassModelOnly
+- [x] J5 LoRA rank128 模块表（DMD/OPSD）+ BypassModelOnly
+  新增 `native/engine/lcat_lora.c/.h`：解析两张 rank128 LoRA safetensors
+  头部（各 1440 tensors），为 DMD/OPSD 各构建 48 层 × 10 模块表
+  （`self_attn.q/k/v/o`、`cross_attn.q/k/v`、`ffn.w1/w2/w3`），
+  记录 rank、alpha、in/out dim 与完整权重键名。
+  `lcat_lora_ctx` 同时持有两张卡，`lcat_lora_set_active()` 只切换
+  active adapter 与 strength（工作流 DMD=1.0、OPSD=0.5），底模不重载，
+  对应 ComfyUI `LoraLoaderBypassModelOnly` 语义。
+  `lcat_lora_delta()` 实现 bypass 增量
+  `up(down(x)) * (strength * alpha / rank)`，F32 累加。
+  新增 `work/reference_j5.py` 用真实 BF16 权重生成参考；
+  `native/tests/lcat_j5_test.c` 验证两卡各 480 模块、模块元数据
+  （alpha=64、rank=128、4096→4096）与 DMD/OPSD delta：
+  `lora-dmd max=2.7940e-09`、`lora-opsd max=5.2387e-10`，`ALL PASS`。
+  本任务范围为模块表与切换/增量内核；把 delta 挂到 DiT 线性层及
+  LoRA 权重常驻/换入策略留待 J6/K6 的采样与显存调度阶段。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_lora.c` 与 `lcat_j5_test`；
+  两套构建与测试均通过。
 - [ ] J6 分段采样：93 帧/段、overlap 13、25 fps
 - [ ] J7 逐步 sigma / noise pred 与 ComfyUI 日志对齐
 
@@ -341,11 +358,12 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表）+ H6（单步数值对齐）
 + I1（Whisper large-v3 编码器）+ I2（Whisper hidden → MultiTalk 投影）
 + I3（双人 concat after）+ I4（音频套件）+ J1（sigma/split）
-+ J2（OPSD 4 步）+ J3（DMD 4 步）+ J4（通用 Euler）已交付：
-time embedding、modulation、patch embedding、音频投影与 speaker 位置均与
-ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper
-输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样均逐元素对齐。
-下一步 J5 实现 LoRA rank128 模块表（DMD/OPSD）与 BypassModelOnly，
-再接 J6 分段采样。
++ J2（OPSD 4 步）+ J3（DMD 4 步）+ J4（通用 Euler）
++ J5（rank128 LoRA 模块表 / BypassModelOnly）已交付：time embedding、
+modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量
+对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征
+与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量均逐元素对齐。
+下一步 J6 实现 93 帧/段、overlap 13、25 fps 的分段采样，
+再接 J7 逐步日志对齐。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

@@ -58,6 +58,11 @@ async function init() {
     cfg = await api('/api/config');
     renderResolutions(cfg.resolutions);
     $('abiBadge').textContent = `ABI ${cfg.abi}`;
+    const cuda = cfg.cuda_info || {};
+    $('cudaBadge').textContent = cuda.compiled
+      ? (cuda.runtime ? `CUDA: ${cuda.device || 'device ready'}` : 'CUDA 已编译但无可用设备')
+      : 'CUDA: CPU fallback 构建';
+    $('cudaBadge').title = cuda.last_error || '';
     $('dryRun').checked = cfg.dry_run_default !== false;
     if (!cfg.engine_kernels_available) {
       const b = $('banner');

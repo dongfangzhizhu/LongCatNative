@@ -1,0 +1,45 @@
+/* lcat_cuda - GPU kernels for the Python-free LongCat engine.
+ *
+ * The public surface is plain C so the runtime and tests do not need to know
+ * about CUDA headers. When the project is configured without a working CUDA
+ * toolkit, lcat_cuda_stub.c provides the same symbols and reports CPU-only
+ * mode, keeping Windows/MinGW and Linux/WSL builds usable.
+ */
+#ifndef LCAT_CUDA_H
+#define LCAT_CUDA_H
+
+#include "lcat_tensor.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Compile/runtime capability queries. */
+int         lcat_cuda_build_enabled(void);
+int         lcat_cuda_runtime_available(void);
+int         lcat_cuda_device_count(void);
+const char *lcat_cuda_device_name(void);
+const char *lcat_cuda_last_error(void);
+
+/* Device-backed equivalents of the M1 CPU reference operators. Each call
+ * uploads its inputs, launches kernels on the default stream, synchronises,
+ * and returns a malloc'd host tensor in `out` (in-place for rope). Return 1
+ * on success, 0 on error; details go to lcat_cuda_last_error(). */
+int lcat_cuda_convrot_dequantize(const int8_t *quantized, const float *scales,
+                                 uint64_t rows, uint64_t columns, float *out);
+int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                         lcat_f32_tensor *out);
+int lcat_cuda_rmsnorm_f32(const lcat_f32_tensor *x, const float *gain,
+                          lcat_f32_tensor *out);
+int lcat_cuda_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                       int64_t pos, float rope_base);
+int lcat_cuda_swiglu_f32(const lcat_f32_tensor *gate, const lcat_f32_tensor *up,
+                         lcat_f32_tensor *out);
+int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                            const lcat_f32_tensor *v, int causal,
+                            lcat_f32_tensor *out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* LCAT_CUDA_H */

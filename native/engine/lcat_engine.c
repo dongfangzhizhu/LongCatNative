@@ -9,6 +9,7 @@
  */
 #include "lcat_engine.h"
 #include "lcat_tensor.h"
+#include "lcat_cuda.h"
 
 #include <string.h>
 
@@ -75,9 +76,13 @@ cJSON *lcat_engine_selftest(void) {
 
     cJSON_AddBoolToObject(root, "ok", all);
     cJSON_AddItemToObject(root, "checks", checks);
+    cJSON_AddBoolToObject(root, "cuda_build", lcat_cuda_build_enabled() != 0);
+    cJSON_AddBoolToObject(root, "cuda_runtime", lcat_cuda_runtime_available() != 0);
+    cJSON_AddStringToObject(root, "cuda_device", lcat_cuda_device_name());
     cJSON_AddStringToObject(root, "note",
         "M1 host kernels live: ConvRot dequant + F32 matmul/rmsnorm/rope/swiglu/attention. "
-        "Full DiT/VAE/encoder inference graph pending (M2-M7).");
+        "CUDA kernels are compiled as an optional alignment-tested layer; "
+        "full DiT/VAE/encoder inference graph pending (M2-M7).");
     return root;
 }
 

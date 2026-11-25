@@ -161,6 +161,9 @@ internal static class NativeMethods
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "lcatrt_kernel_selftest")]
     internal static extern nint KernelSelftest();
 
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "lcatrt_cuda_info")]
+    internal static extern nint CudaInfo();
+
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "lcatrt_tensor_info")]
     internal static extern int TensorInfo(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string path,

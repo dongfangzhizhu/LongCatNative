@@ -52,6 +52,10 @@ public sealed class LcatRuntime : IDisposable
     public static string KernelSelftestJson =>
         NativeMethods.TakeString(NativeMethods.KernelSelftest()) ?? "{}";
 
+    /// <summary>CUDA compilation/runtime capability; returns a JSON document.</summary>
+    public static string CudaInfoJson =>
+        NativeMethods.TakeString(NativeMethods.CudaInfo()) ?? "{}";
+
     /// <summary>Inspect a safetensors file and optionally verify one tensor loads as F32.</summary>
     public LcatMediaInfo TensorInfo(string path, string? tensorName = null)
     {

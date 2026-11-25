@@ -86,6 +86,7 @@ public sealed class ConfigResponse
     [JsonPropertyName("dry_run_default")] public bool DryRunDefault { get; set; }
     [JsonPropertyName("engine_kernels_available")] public bool EngineKernelsAvailable { get; set; }
     [JsonPropertyName("kernel_selftest")] public object? KernelSelftest { get; set; }
+    [JsonPropertyName("cuda_info")] public object? CudaInfo { get; set; }
 }
 
 public sealed class StatusResponse

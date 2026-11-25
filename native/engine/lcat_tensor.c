@@ -393,13 +393,19 @@ int lcat_op_rmsnorm_f32(const lcat_f32_tensor *x, const float *gain,
 
 int lcat_op_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
                      int64_t pos, float rope_base) {
-    if (!q || !k || q->ndim < 2) return 0;
+    if (!q || !q->data || q->ndim < 2) return 0;
     int64_t dim = q->shape[q->ndim - 1];
     if (dim < 2 || (dim & 1)) return 0;
+    int64_t rows = 1;
+    for (int i = 0; i < q->ndim - 1; ++i) rows *= q->shape[i];
     int64_t half = dim / 2;
-    for (int64_t head = 0; head < q->shape[0]; ++head) {
-        float *qv = q->data + head * dim;
-        float *kv = k ? k->data + head * dim : NULL;
+    if (k && k->data) {
+        if (k->ndim != q->ndim) return 0;
+        for (int i = 0; i < q->ndim; ++i) if (k->shape[i] != q->shape[i]) return 0;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+        float *qv = q->data + row * dim;
+        float *kv = k && k->data ? k->data + row * dim : NULL;
         for (int64_t i = 0; i < half; ++i) {
             float angle = (float)pos / powf(rope_base, (float)(2 * i) / (float)dim);
             float c = cosf(angle), s = sinf(angle);

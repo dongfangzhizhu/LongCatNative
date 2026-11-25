@@ -1,47 +1,105 @@
 # lcatrt - Python-free native runtime for the LongCat 1.6 Avatar pipeline.
 # Cross-platform C shared library consumed by .NET P/Invoke.
 #
-# Windows (MSVC, from a vcvars64 shell):
+# Windows CPU build (MSVC or MinGW, from an appropriate shell):
 #   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-#   cmake --build build --target lcatrt lcatrt_smoke
-# Linux / WSL (gcc):
-#   cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-#   cmake --build build-linux --target lcatrt lcatrt_smoke
+#   cmake --build build --target lcatrt lcatrt_smoke lcat_ops_test lcat_cuda_test
 #
-# No CUDA toolkit is required to build this layer: device info is queried via
-# nvidia-smi at runtime and the inference operator contract is pure C.
+# Windows CUDA build (vcvars64 + Ninja + nvcc):
+#   scripts\build-native-cuda.cmd
+#
+# Linux / WSL (gcc; CUDA is used automatically when nvcc works):
+#   cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build-linux --target lcatrt lcatrt_smoke lcat_ops_test lcat_cuda_test
+#
+# CUDA is optional: without a working toolkit lcat_cuda_stub.c keeps the build
+# CPU-only and every GPU API reports that kernels are not compiled in.
 cmake_minimum_required(VERSION 3.25)
-project(lcatrt VERSION 0.1.0 LANGUAGES C)
+project(lcatrt VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(E "${CMAKE_CURRENT_SOURCE_DIR}")
 
+option(LCAT_ENABLE_CUDA "Build CUDA kernels when a working CUDA toolkit is available" ON)
+set(LCAT_CUDA_ARCHITECTURES "89" CACHE STRING
+    "CUDA architecture list for LongCat kernels (89 = RTX 4090 / Ada)")
+set(CMAKE_CUDA_ARCHITECTURES "${LCAT_CUDA_ARCHITECTURES}" CACHE STRING "" FORCE)
+
+set(LCAT_CUDA_FOUND 0)
+if(LCAT_ENABLE_CUDA)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        enable_language(CUDA)
+        find_package(CUDAToolkit QUIET)
+        if(CUDAToolkit_FOUND)
+            set(LCAT_CUDA_FOUND 1)
+        endif()
+    endif()
+endif()
+
+message(STATUS "LongCat CUDA kernels: ${LCAT_CUDA_FOUND} (arch=${LCAT_CUDA_ARCHITECTURES})")
+
+# --- engine static library: shared by the DLL and standalone test binaries --
+set(LCAT_ENGINE_SOURCES
+    "${E}/native/engine/lcat_engine.c"
+    "${E}/native/engine/lcat_tensor.c"
+    "${E}/native/third_party/cJSON.c")
+
+if(LCAT_CUDA_FOUND)
+    list(APPEND LCAT_ENGINE_SOURCES "${E}/native/engine/lcat_cuda.cu")
+else()
+    list(APPEND LCAT_ENGINE_SOURCES "${E}/native/engine/lcat_cuda_stub.c")
+endif()
+
+add_library(lcat_engine STATIC ${LCAT_ENGINE_SOURCES})
+target_include_directories(lcat_engine PUBLIC
+    "${E}/include" "${E}/src" "${E}/native/engine" "${E}/native/third_party")
+target_compile_definitions(lcat_engine PUBLIC CJSON_HIDE_SYMBOLS=1)
+if(LCAT_CUDA_FOUND)
+    target_compile_definitions(lcat_engine PUBLIC LCAT_HAVE_CUDA=1)
+    target_compile_options(lcat_engine PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    target_link_libraries(lcat_engine PUBLIC
+        CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    set_target_properties(lcat_engine PROPERTIES
+        CUDA_ARCHITECTURES "${LCAT_CUDA_ARCHITECTURES}")
+endif()
+if(MSVC)
+    target_compile_options(lcat_engine PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:/utf-8>
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+else()
+    target_compile_options(lcat_engine PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:-O2>
+        $<$<COMPILE_LANGUAGE:C>:-Wall>
+        $<$<COMPILE_LANGUAGE:C>:-Wextra>)
+endif()
+
+# --- C ABI shared library --------------------------------------------------
 set(LCAT_SOURCES
     "${E}/src/lcatrt.c"
     "${E}/src/lcat_util.c"
     "${E}/src/lcat_model.c"
     "${E}/src/lcat_device.c"
     "${E}/src/lcat_media.c"
-    "${E}/src/lcat_pipeline.c"
-    "${E}/native/engine/lcat_engine.c"
-    "${E}/native/engine/lcat_tensor.c"
-    "${E}/native/third_party/cJSON.c")
+    "${E}/src/lcat_pipeline.c")
 
 add_library(lcatrt SHARED ${LCAT_SOURCES})
+target_link_libraries(lcatrt PRIVATE lcat_engine)
 target_include_directories(lcatrt PUBLIC "${E}/include")
-target_include_directories(lcatrt PRIVATE
-    "${E}/src" "${E}/native/engine" "${E}/native/third_party")
-target_compile_definitions(lcatrt PRIVATE LCATRT_BUILDING_DLL=1 CJSON_HIDE_SYMBOLS=1)
+target_compile_definitions(lcatrt PRIVATE LCATRT_BUILDING_DLL=1)
 
 if(WIN32)
     target_sources(lcatrt PRIVATE "${E}/src/lcatrt.def")
     target_compile_definitions(lcatrt PRIVATE
         _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE
         _CRT_NONSTDC_NO_DEPRECATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    # MSVC: /openmp not needed; keep strings UTF-8.
     if(MSVC)
         target_compile_options(lcatrt PRIVATE /utf-8 /W3)
     else()
@@ -66,25 +124,22 @@ if(WIN32)
     set_target_properties(lcatrt PROPERTIES PREFIX "")
 endif()
 
-# --- C ABI smoke test -----------------------------------------------------
+# --- C ABI smoke test ------------------------------------------------------
 add_executable(lcatrt_smoke "${E}/native/tests/lcatrt_smoke.c")
 target_link_libraries(lcatrt_smoke PRIVATE lcatrt)
 set_target_properties(lcatrt_smoke PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-# --- M1 operator unit tests: ConvRot dequant + CPU reference operators -----
-add_executable(lcat_ops_test
-    "${E}/native/tests/lcat_ops_test.c"
-    "${E}/native/engine/lcat_tensor.c"
-    "${E}/native/third_party/cJSON.c")
-target_link_libraries(lcat_ops_test PRIVATE lcatrt)
-target_compile_definitions(lcat_ops_test PRIVATE CJSON_HIDE_SYMBOLS=1)
-target_include_directories(lcat_ops_test PRIVATE
-    "${E}/native/engine" "${E}/native/third_party")
-if(NOT WIN32)
-    target_link_libraries(lcat_ops_test PRIVATE m)
-endif()
+# --- M1 operator unit tests: ConvRot dequant + CPU reference operators ------
+add_executable(lcat_ops_test "${E}/native/tests/lcat_ops_test.c")
+target_link_libraries(lcat_ops_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_ops_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- CUDA/CPU numerical alignment tests ------------------------------------
+add_executable(lcat_cuda_test "${E}/native/tests/lcat_cuda_test.c")
+target_link_libraries(lcat_cuda_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_cuda_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 install(TARGETS lcatrt LIBRARY DESTINATION lib RUNTIME DESTINATION bin)

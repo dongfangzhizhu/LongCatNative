@@ -87,7 +87,8 @@ app.MapGet("/api/config", () =>
         Resolutions = WebUiOptions.Resolutions.Select(r => new { label = r.Label, width = r.W, height = r.H }).ToArray(),
         DryRunDefault = options.DryRunDefault,
         EngineKernelsAvailable = kernels,
-        KernelSelftest = JsonDocument.Parse(LcatRuntime.KernelSelftestJson).RootElement.Clone()
+        KernelSelftest = JsonDocument.Parse(LcatRuntime.KernelSelftestJson).RootElement.Clone(),
+        CudaInfo = JsonDocument.Parse(LcatRuntime.CudaInfoJson).RootElement.Clone()
     });
 });
 

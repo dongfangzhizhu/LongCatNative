@@ -1,0 +1,41 @@
+/* CPU-only stand-ins for lcat_cuda.cu.
+ *
+ * Compiled when CMake cannot find a working CUDA toolkit (for example the
+ * current WSL Debian image). The M1 CPU reference kernels in lcat_tensor.c
+ * remain available, so planning, selftests and model discovery still work.
+ */
+#include "lcat_cuda.h"
+
+int lcat_cuda_build_enabled(void) { return 0; }
+int lcat_cuda_runtime_available(void) { return 0; }
+int lcat_cuda_device_count(void) { return 0; }
+const char *lcat_cuda_device_name(void) { return "cpu"; }
+const char *lcat_cuda_last_error(void) {
+    return "CUDA kernels are not compiled into this build; CPU reference kernels are active";
+}
+
+int lcat_cuda_convrot_dequantize(const int8_t *q, const float *scales,
+                                 uint64_t rows, uint64_t columns, float *out) {
+    (void)q; (void)scales; (void)rows; (void)columns; (void)out; return 0;
+}
+int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                         lcat_f32_tensor *out) {
+    (void)a; (void)b; (void)out; return 0;
+}
+int lcat_cuda_rmsnorm_f32(const lcat_f32_tensor *x, const float *gain,
+                          lcat_f32_tensor *out) {
+    (void)x; (void)gain; (void)out; return 0;
+}
+int lcat_cuda_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                       int64_t pos, float rope_base) {
+    (void)q; (void)k; (void)pos; (void)rope_base; return 0;
+}
+int lcat_cuda_swiglu_f32(const lcat_f32_tensor *gate, const lcat_f32_tensor *up,
+                         lcat_f32_tensor *out) {
+    (void)gate; (void)up; (void)out; return 0;
+}
+int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                            const lcat_f32_tensor *v, int causal,
+                            lcat_f32_tensor *out) {
+    (void)q; (void)k; (void)v; (void)causal; (void)out; return 0;
+}

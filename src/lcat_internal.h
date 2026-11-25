@@ -20,6 +20,13 @@
 #  ifdef _MSC_VER
 #    define LCAT_POPEN  _popen
 #    define LCAT_PCLOSE _pclose
+#    /* MSVC's sys/stat.h defines _S_IFREG/_S_IFDIR but not the POSIX macros. */
+#    ifndef S_ISREG
+#      define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#    endif
+#    ifndef S_ISDIR
+#      define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#    endif
 #  else
 #    define LCAT_POPEN  popen
 #    define LCAT_PCLOSE pclose

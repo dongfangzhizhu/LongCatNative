@@ -1,6 +1,7 @@
 #define LCATRT_BUILDING_DLL 1
 #include "lcat_internal.h"
 #include "lcat_engine.h"
+#include "lcat_cuda.h"
 
 #include <stdarg.h>
 
@@ -50,9 +51,13 @@ char *LCATRT_CALL lcatrt_build_info(void) {
     cJSON_AddStringToObject(o, "engine", "native-c");
     cJSON_AddBoolToObject(o, "python_free", 1);
     cJSON_AddBoolToObject(o, "kernels_available", lcat_engine_available() != 0);
+    cJSON_AddBoolToObject(o, "cuda_build", lcat_cuda_build_enabled() != 0);
+    cJSON_AddBoolToObject(o, "cuda_runtime", lcat_cuda_runtime_available() != 0);
+    cJSON_AddStringToObject(o, "cuda_device", lcat_cuda_device_name());
     cJSON_AddStringToObject(o, "note",
-        "Planning, model discovery, device query and FFmpeg utilities are live; "
-        "tensor inference kernels are declared in lcat_engine.h and pending.");
+        "Planning, model discovery, device query, FFmpeg utilities and CPU/CUDA "
+        "primitive kernels are live; the full DiT/VAE/encoder inference graph "
+        "is declared in lcat_engine.h and still pending.");
     return lcat_json_print(o);
 }
 
@@ -358,6 +363,16 @@ int LCATRT_CALL lcatrt_trim_audio(lcatrt_handle *handle, const char *input,
 char *LCATRT_CALL lcatrt_kernel_selftest(void) {
     cJSON *root = lcat_engine_selftest();
     return lcat_json_print(root);
+}
+
+char *LCATRT_CALL lcatrt_cuda_info(void) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "compiled", lcat_cuda_build_enabled() != 0);
+    cJSON_AddBoolToObject(o, "runtime", lcat_cuda_runtime_available() != 0);
+    cJSON_AddNumberToObject(o, "device_count", (double)lcat_cuda_device_count());
+    cJSON_AddStringToObject(o, "device", lcat_cuda_device_name());
+    cJSON_AddStringToObject(o, "last_error", lcat_cuda_last_error());
+    return lcat_json_print(o);
 }
 
 int LCATRT_CALL lcatrt_tensor_info(const char *path, const char *tensor_name,

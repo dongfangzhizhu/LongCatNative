@@ -350,7 +350,25 @@
 
 ## K. M6 — Wan2.1 VAE 与真实出片
 
-- [ ] K1 Wan2.1 VAE（z_dim=16，非 Wan2.2 的 48）
+- [x] K1 Wan2.1 VAE（z_dim=16，非 Wan2.2 的 48）
+  新增 `native/engine/lcat_vae.c/.h`：`lcat_vae_probe()` 只读 safetensors
+  头部即可识别 ComfyUI 的 Wan2.1 VAE 分支，校验 `conv2.weight` 推导出的
+  `z_dim=16`、`decoder.head.0.gamma` 的 `dim=96`、输入输出通道 3、
+  时间/空间上采样 4×/8×、194 个 BF16 张量，并明确拒绝 Wan2.2 专属的
+  `decoder.upsamples.0.upsamples.0.residual.2.weight` 布局键。
+  新增 `work/reference_k1.py`：按 `comfy/sd.py` 的 Wan2.1 判定分支从真实
+  权重推导 ddconfig，实例化 `comfy.ldm.wan.vae.WanVAE` 后核对全部 194 个
+  key 与 shape，导出 `k1/vae_info.txt`。
+  `native/tests/lcat_k1_test.c` 对真实
+  `vae/wan_2.1_vae.safetensors` 的探针结果与 ComfyUI 参考逐项比较：
+  `tensor_count=194`、`bf16_tensors=194`、`z_dim=16`、
+  `latent_channels=16`、`dim=96`、`image_channels=3`、
+  `conv_out_channels=3`、`upscale_temporal=4`、`upscale_spatial=8`、
+  `wan22_layout=0`，全部 OK，并验证缺失路径会返回错误；ALL PASS。
+  调试中确认 attention 的 `to_qkv` 是 4-D Conv2d 权重、decoder 内部
+  dim=384（head 的 96 是 2×2 unpatchify 后通道），已据此修正探针校验。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_vae.c` 与 `lcat_k1_test`；
+  CUDA 全量构建与基础测试、CPU-only 构建与 smoke / J7 回归均通过。
 - [ ] K2 conv3d / group_norm CUDA kernel
 - [ ] K3 latent → RGB 解码，分段 overlap 拼接
 - [ ] K4 FFmpeg 写 MP4（h264 + 音轨）
@@ -392,10 +410,12 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + J2（OPSD 4 步）+ J3（DMD 4 步）+ J4（通用 Euler）
 + J5（rank128 LoRA 模块表 / BypassModelOnly）
 + J6（93 帧/段、overlap 13、25 fps 分段表）
-+ J7（逐步 sigma / noise pred 日志）已交付：time embedding、
++ J7（逐步 sigma / noise pred 日志）
++ K1（Wan2.1 VAE 权重契约）已交付：time embedding、
 modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量
 对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征
-与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量、J6 的分段表
-与 J7 的逐步日志均逐元素对齐。下一步进入 K1：Wan2.1 VAE（z_dim=16）与真实出片链路。
+与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量、J6 的分段表、
+J7 的逐步日志与 K1 的 VAE 配置均逐元素对齐。下一步 K2 实现 VAE 需要的
+conv3d / RMSNorm（工程文档沿用 group_norm 表述）CUDA kernel。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

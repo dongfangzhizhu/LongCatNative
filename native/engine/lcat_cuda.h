@@ -9,6 +9,7 @@
 #define LCAT_CUDA_H
 
 #include "lcat_tensor.h"
+#include "lcat_vae_ops.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -90,6 +91,17 @@ int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
                                         const lcat_f32_tensor *k,
                                         const float *v, int speakers,
                                         lcat_f32_tensor *out);
+
+/* --- Wan VAE K2 primitives ------------------------------------------------ */
+/* Host pointers in/out; each call uploads, launches, synchronises and copies
+ * the result back. Descriptor and tensor layout are defined in lcat_vae_ops.h. */
+int lcat_cuda_vae_conv3d_f32(const lcat_conv3d_desc *desc,
+                             int in_t, int in_h, int in_w,
+                             const float *x, const float *weight,
+                             const float *bias, float *out);
+int lcat_cuda_vae_rms_norm_f32(const float *x, const float *gamma,
+                               int channels, int frames, int height, int width,
+                               float eps, float *out);
 
 #ifdef __cplusplus
 }

@@ -369,7 +369,26 @@
   dim=384（head 的 96 是 2×2 unpatchify 后通道），已据此修正探针校验。
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_vae.c` 与 `lcat_k1_test`；
   CUDA 全量构建与基础测试、CPU-only 构建与 smoke / J7 回归均通过。
-- [ ] K2 conv3d / group_norm CUDA kernel
+- [x] K2 conv3d / group_norm CUDA kernel
+  按 ComfyUI 实际 `comfy/ldm/wan/vae.py` 修正任务表述：该 VAE 的归一化层是
+  channel-first `RMS_norm`，不是 group_norm。
+  新增 `native/engine/lcat_vae_ops.c/.h`：`lcat_vae_conv3d_f32()` 支持
+  PyTorch `[O,I,KT,KH,KW]` 权重、front-only temporal padding、对称空间
+  padding 与任意时间/空间 stride；`lcat_vae_rms_norm_f32()` 按
+  `F.normalize(x, dim=1) * sqrt(C) * gamma` 对齐。
+  新增 `lcat_cuda_vae_conv3d_f32()` / `lcat_cuda_vae_rms_norm_f32()`
+  及 CPU-only stub；CUDA 版采用逐输出元素/逐像素 kernel，显式上传、同步、
+  回拷，错误通过 last-error 上报。
+  新增 `work/reference_k2.py`：用 PyTorch F32 `F.conv3d` / `F.normalize`
+  生成三种 VAE 实际形态的参考——3×3×3 causal、3×1×1 stride-2
+  time_conv、1×1×1 latent conv——以及 `[8,5,6,7]` RMSNorm。
+  `native/tests/lcat_k2_test.c` 对齐结果：
+  `conv_res` CPU/GPU `max=4.7684e-07/2.3842e-07`，
+  `conv_time` `1.1921e-07/1.1921e-07`，
+  `conv_point` `5.9605e-08/5.9605e-08`，
+  `rms` `3.5763e-07/4.7684e-07`，全部 OK，ALL PASS。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_vae_ops.c` 与 `lcat_k2_test`；
+  CUDA 全量构建与基础测试通过，CPU-only 构建及 K2 测试通过。
 - [ ] K3 latent → RGB 解码，分段 overlap 拼接
 - [ ] K4 FFmpeg 写 MP4（h264 + 音轨）
 - [ ] K5 模式 1/2 端到端出片，`Generate(dry_run=false)` 返回真实 MP4
@@ -411,11 +430,13 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + J5（rank128 LoRA 模块表 / BypassModelOnly）
 + J6（93 帧/段、overlap 13、25 fps 分段表）
 + J7（逐步 sigma / noise pred 日志）
-+ K1（Wan2.1 VAE 权重契约）已交付：time embedding、
++ K1（Wan2.1 VAE 权重契约）
++ K2（VAE causal Conv3d / RMSNorm kernel）已交付：time embedding、
 modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量
 对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征
 与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量、J6 的分段表、
-J7 的逐步日志与 K1 的 VAE 配置均逐元素对齐。下一步 K2 实现 VAE 需要的
-conv3d / RMSNorm（工程文档沿用 group_norm 表述）CUDA kernel。
+J7 的逐步日志、K1 的 VAE 配置与 K2 的卷积/归一化算子均逐元素对齐。
+下一步 K3 用这些 kernel 搭 Wan2.1 VAE decoder，完成 latent → RGB 与
+分段 overlap 拼接。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

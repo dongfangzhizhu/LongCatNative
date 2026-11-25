@@ -1128,3 +1128,147 @@ fail:
     lcat_f32_free(out);
     return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* K2: Wan VAE causal Conv3d and channel-first RMSNorm                       */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_vae_conv3d_kernel(
+    int in_c, int out_c, int kt, int kh, int kw,
+    int st, int sh, int sw, int pad_t, int pad_s,
+    int in_t, int in_h, int in_w, int out_t, int out_h, int out_w,
+    const float *x, const float *w, const float *bias, float *out) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)out_c * out_t * out_h * out_w;
+    if (index >= total) return;
+
+    int ow = (int)(index % (size_t)out_w); index /= (size_t)out_w;
+    int oy = (int)(index % (size_t)out_h); index /= (size_t)out_h;
+    int ot = (int)(index % (size_t)out_t);
+    int o = (int)(index / (size_t)out_t);
+
+    size_t in_plane = (size_t)in_h * in_w;
+    size_t in_frames = in_plane * in_t;
+    size_t out_plane = (size_t)out_h * out_w;
+    size_t filter_plane = (size_t)kh * kw;
+    size_t filter = (size_t)in_c * kt * filter_plane;
+    const float *wo = w + (size_t)o * filter;
+    float acc = bias ? bias[o] : 0.0f;
+
+    for (int ic = 0; ic < in_c; ++ic) {
+        for (int dt = 0; dt < kt; ++dt) {
+            int it = ot * st + dt - pad_t;
+            if (it < 0 || it >= in_t) continue;
+            for (int dy = 0; dy < kh; ++dy) {
+                int iy = oy * sh + dy - pad_s;
+                if (iy < 0 || iy >= in_h) continue;
+                for (int dx = 0; dx < kw; ++dx) {
+                    int ix = ow * sw + dx - pad_s;
+                    if (ix < 0 || ix >= in_w) continue;
+                    size_t wi = ((size_t)ic * kt + dt) * filter_plane +
+                                (size_t)dy * kw + dx;
+                    size_t xi = (size_t)ic * in_frames + (size_t)it * in_plane +
+                                (size_t)iy * in_w + ix;
+                    acc += wo[wi] * x[xi];
+                }
+            }
+        }
+    }
+    out[((size_t)o * out_t + ot) * out_plane + (size_t)oy * out_w + ow] = acc;
+}
+
+int lcat_cuda_vae_conv3d_f32(const lcat_conv3d_desc *desc,
+                             int in_t, int in_h, int in_w,
+                             const float *x, const float *weight,
+                             const float *bias, float *out) {
+    if (!desc || !x || !weight || !out || in_t < 1 || in_h < 1 || in_w < 1)
+        return set_error_msg("vae_conv3d: bad arguments");
+    if (desc->in_channels < 1 || desc->out_channels < 1 ||
+        desc->kernel_t < 1 || desc->kernel_h < 1 || desc->kernel_w < 1 ||
+        desc->stride_t < 1 || desc->stride_h < 1 || desc->stride_w < 1 ||
+        desc->pad_front < 0 || desc->pad_spatial < 0)
+        return set_error_msg("vae_conv3d: invalid descriptor");
+
+    int out_t, out_h, out_w;
+    lcat_vae_conv3d_shape(desc, in_t, in_h, in_w, &out_t, &out_h, &out_w);
+    if (out_t < 1 || out_h < 1 || out_w < 1)
+        return set_error_msg("vae_conv3d: output shape invalid");
+
+    size_t xn = (size_t)desc->in_channels * in_t * in_h * in_w;
+    size_t wn = (size_t)desc->out_channels * desc->in_channels *
+                desc->kernel_t * desc->kernel_h * desc->kernel_w;
+    size_t on = (size_t)desc->out_channels * out_t * out_h * out_w;
+    float *dx = NULL, *dw = NULL, *db = NULL, *dout = NULL;
+    int total = (int)on;
+    int blocks = (total + 255) / 256;
+    if (!upload_array(x, xn, &dx)) goto fail;
+    if (!upload_array(weight, wn, &dw)) goto fail;
+    if (bias && !upload_array(bias, (size_t)desc->out_channels, &db)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&dout, on * sizeof(float)));
+
+    lcat_vae_conv3d_kernel<<<blocks, 256>>>(
+        desc->in_channels, desc->out_channels,
+        desc->kernel_t, desc->kernel_h, desc->kernel_w,
+        desc->stride_t, desc->stride_h, desc->stride_w,
+        desc->pad_front, desc->pad_spatial,
+        in_t, in_h, in_w, out_t, out_h, out_w,
+        dx, dw, db, dout);
+    if (!finish_kernel()) goto fail;
+    {
+        cudaError_t err = cudaMemcpy(out, dout, on * sizeof(float),
+                                     cudaMemcpyDeviceToHost);
+        if (!set_cuda_error("cudaMemcpy(DeviceToHost)", err)) goto fail;
+    }
+    cudaFree(dx); cudaFree(dw); cudaFree(db); cudaFree(dout);
+    return 1;
+fail:
+    cudaFree(dx); cudaFree(dw); cudaFree(db); cudaFree(dout);
+    return 0;
+}
+
+__global__ void lcat_vae_rms_norm_kernel(const float *x, const float *gamma,
+                                         int channels, size_t pixels, float eps,
+                                         float *out) {
+    size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= pixels) return;
+    float ss = 0.0f;
+    for (int c = 0; c < channels; ++c) {
+        float v = x[(size_t)c * pixels + p];
+        ss += v * v;
+    }
+    float norm = sqrtf(ss);
+    if (norm < eps) norm = eps;
+    float scale = sqrtf((float)channels) / norm;
+    for (int c = 0; c < channels; ++c) {
+        size_t i = (size_t)c * pixels + p;
+        out[i] = x[i] * scale * gamma[c];
+    }
+}
+
+int lcat_cuda_vae_rms_norm_f32(const float *x, const float *gamma,
+                               int channels, int frames, int height, int width,
+                               float eps, float *out) {
+    if (!x || !gamma || !out || channels < 1 || frames < 1 ||
+        height < 1 || width < 1 || eps <= 0.0f)
+        return set_error_msg("vae_rms_norm: bad arguments");
+    size_t xn = (size_t)channels * frames * height * width;
+    size_t pixels = (size_t)frames * height * width;
+    float *dx = NULL, *dg = NULL, *dout = NULL;
+    int total = (int)pixels;
+    int blocks = (total + 255) / 256;
+    if (!upload_array(x, xn, &dx)) goto fail;
+    if (!upload_array(gamma, (size_t)channels, &dg)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&dout, xn * sizeof(float)));
+    lcat_vae_rms_norm_kernel<<<blocks, 256>>>(
+        dx, dg, channels, pixels, eps, dout);
+    if (!finish_kernel()) goto fail;
+    {
+        cudaError_t err = cudaMemcpy(out, dout, xn * sizeof(float),
+                                     cudaMemcpyDeviceToHost);
+        if (!set_cuda_error("cudaMemcpy(DeviceToHost)", err)) goto fail;
+    }
+    cudaFree(dx); cudaFree(dg); cudaFree(dout);
+    return 1;
+fail:
+    cudaFree(dx); cudaFree(dg); cudaFree(dout);
+    return 0;
+}

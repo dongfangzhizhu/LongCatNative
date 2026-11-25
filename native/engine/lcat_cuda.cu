@@ -683,3 +683,266 @@ fail:
     lcat_f32_free(out);
     return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* LongCat DiT primitives                                                    */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_layernorm_kernel(const float *x, const float *gain,
+                                      const float *bias, float *out,
+                                      int dim, float eps, int has_gain, int has_bias) {
+    __shared__ float scratch[256];
+    int tid = threadIdx.x;
+    int64_t row = blockIdx.x;
+    const float *src = x + row * dim;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) ss += src[i] * src[i];
+    scratch[tid] = ss;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) scratch[tid] += scratch[tid + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(scratch[0] / (float)dim + eps);
+    __syncthreads();
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = src[i] * inv;
+        if (has_gain) v *= gain[i];
+        if (has_bias) v += bias[i];
+        out[row * dim + i] = v;
+    }
+}
+
+int lcat_cuda_layernorm_f32(const lcat_f32_tensor *x, const float *gain,
+                            const float *bias, float eps, lcat_f32_tensor *out) {
+    if (!x || !x->data || !out || x->ndim < 1 || eps <= 0.0f) return 0;
+    int64_t dim = x->shape[x->ndim - 1], rows = 1;
+    for (int i = 0; i < x->ndim - 1; ++i) rows *= x->shape[i];
+    if (dim <= 0 || rows <= 0 || dim > INT_MAX || rows > INT_MAX) return 0;
+    size_t n = (size_t)rows * (size_t)dim;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, x->ndim, x->shape, n)) return 0;
+    float *d_x = NULL, *d_gain = NULL, *d_bias = NULL, *d_o = NULL;
+    if (!upload_array(x->data, n, &d_x)) goto fail;
+    if (gain && !upload_array(gain, (size_t)dim, &d_gain)) goto fail;
+    if (bias && !upload_array(bias, (size_t)dim, &d_bias)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, n * sizeof(float)));
+    lcat_layernorm_kernel<<<(int)rows, 256>>>(d_x, d_gain, d_bias, d_o,
+        (int)dim, eps, gain ? 1 : 0, bias ? 1 : 0);
+    if (!finish_kernel() || !download_output(d_o, out, n)) goto fail;
+    cudaFree(d_x); cudaFree(d_gain); cudaFree(d_bias); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_x); cudaFree(d_gain); cudaFree(d_bias); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}
+
+__global__ void lcat_affine_kernel(const float *x, const float *scale,
+                                   const float *shift, float *out, int n, int dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int d = i % dim;
+    out[i] = x[i] * (1.0f + scale[d]) + shift[d];
+}
+
+int lcat_cuda_affine_f32(const lcat_f32_tensor *x, const float *scale,
+                         const float *shift, lcat_f32_tensor *out) {
+    if (!x || !x->data || !scale || !shift || !out || x->ndim < 1) return 0;
+    int64_t dim = x->shape[x->ndim - 1], n = 1;
+    for (int i = 0; i < x->ndim; ++i) n *= x->shape[i];
+    if (dim <= 0 || n <= 0 || n > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, x->ndim, x->shape, (size_t)n)) return 0;
+    float *d_x = NULL, *d_s = NULL, *d_b = NULL, *d_o = NULL;
+    int threads = 256, blocks = (int)((n + threads - 1) / threads);
+    if (!upload_array(x->data, (size_t)n, &d_x)) goto fail;
+    if (!upload_array(scale, (size_t)dim, &d_s)) goto fail;
+    if (!upload_array(shift, (size_t)dim, &d_b)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, (size_t)n * sizeof(float)));
+    lcat_affine_kernel<<<blocks, threads>>>(d_x, d_s, d_b, d_o, (int)n, (int)dim);
+    if (!finish_kernel() || !download_output(d_o, out, (size_t)n)) goto fail;
+    cudaFree(d_x); cudaFree(d_s); cudaFree(d_b); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_x); cudaFree(d_s); cudaFree(d_b); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}
+
+__global__ void lcat_add_bias_kernel(const float *x, const float *bias,
+                                     float *out, int n, int dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = x[i] + bias[i % dim];
+}
+
+int lcat_cuda_add_bias_f32(const lcat_f32_tensor *x, const float *bias,
+                           lcat_f32_tensor *out) {
+    if (!x || !x->data || !bias || !out || x->ndim < 1) return 0;
+    int64_t dim = x->shape[x->ndim - 1], n = 1;
+    for (int i = 0; i < x->ndim; ++i) n *= x->shape[i];
+    if (dim <= 0 || n <= 0 || n > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, x->ndim, x->shape, (size_t)n)) return 0;
+    float *d_x = NULL, *d_b = NULL, *d_o = NULL;
+    int threads = 256, blocks = (int)((n + threads - 1) / threads);
+    if (!upload_array(x->data, (size_t)n, &d_x)) goto fail;
+    if (!upload_array(bias, (size_t)dim, &d_b)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, (size_t)n * sizeof(float)));
+    lcat_add_bias_kernel<<<blocks, threads>>>(d_x, d_b, d_o, (int)n, (int)dim);
+    if (!finish_kernel() || !download_output(d_o, out, (size_t)n)) goto fail;
+    cudaFree(d_x); cudaFree(d_b); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_x); cudaFree(d_b); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}
+
+__global__ void lcat_gated_residual_kernel(float *x, const float *y,
+                                           const float *gate, int n, int dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] += y[i] * gate[i % dim];
+}
+
+int lcat_cuda_gated_residual_f32(lcat_f32_tensor *x,
+                                 const lcat_f32_tensor *y, const float *gate) {
+    if (!x || !x->data || !y || !y->data || !gate || x->ndim < 1) return 0;
+    int64_t n = 1, dim = x->shape[x->ndim - 1];
+    for (int i = 0; i < x->ndim; ++i) {
+        if (y->ndim != x->ndim || y->shape[i] != x->shape[i]) return 0;
+        n *= x->shape[i];
+    }
+    if (n <= 0 || n > INT_MAX) return 0;
+    float *d_x = NULL, *d_y = NULL, *d_g = NULL;
+    cudaError_t err = cudaSuccess;
+    int threads = 256, blocks = (int)((n + threads - 1) / threads);
+    if (!upload_array(x->data, (size_t)n, &d_x)) return 0;
+    if (!upload_array(y->data, (size_t)n, &d_y)) goto fail;
+    if (!upload_array(gate, (size_t)dim, &d_g)) goto fail;
+    lcat_gated_residual_kernel<<<blocks, threads>>>(d_x, d_y, d_g, (int)n, (int)dim);
+    if (!finish_kernel()) goto fail;
+    err = cudaMemcpy(x->data, d_x, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+    if (!set_cuda_error("gated_residual download", err)) goto fail;
+    cudaFree(d_x); cudaFree(d_y); cudaFree(d_g);
+    return 1;
+fail:
+    cudaFree(d_x); cudaFree(d_y); cudaFree(d_g);
+    return 0;
+}
+
+__global__ void lcat_silu_mul_kernel(const float *a, const float *b,
+                                     float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = (a[i] / (1.0f + __expf(-a[i]))) * b[i];
+}
+
+int lcat_cuda_silu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                           lcat_f32_tensor *out) {
+    if (!a || !b || !out || !a->data || !b->data) return 0;
+    size_t n = 1;
+    int ndim = a->ndim < 4 ? a->ndim : 4;
+    for (int i = 0; i < ndim; ++i) {
+        if (b->ndim != a->ndim || b->shape[i] != a->shape[i]) return 0;
+        n *= (size_t)a->shape[i];
+    }
+    if (!n || n > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, a->ndim, a->shape, n)) return 0;
+    float *d_a = NULL, *d_b = NULL, *d_o = NULL;
+    int threads = 256, blocks = (int)((n + threads - 1) / threads);
+    if (!upload_array(a->data, n, &d_a)) goto fail;
+    if (!upload_array(b->data, n, &d_b)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, n * sizeof(float)));
+    lcat_silu_mul_kernel<<<blocks, threads>>>(d_a, d_b, d_o, (int)n);
+    if (!finish_kernel() || !download_output(d_o, out, n)) goto fail;
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}
+
+__global__ void lcat_apply_rope_kernel(float *q, float *k, const float *cos,
+                                       const float *sin, int pairs, int dim, int has_k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    int pair_index = i % (dim / 2);
+    int row = i / (dim / 2);
+    int64_t base = (int64_t)row * dim + pair_index * 2;
+    float c = cos[(int64_t)row * dim + pair_index * 2];
+    float s = sin[(int64_t)row * dim + pair_index * 2];
+    float q0 = q[base], q1 = q[base + 1];
+    q[base] = q0 * c - q1 * s;
+    q[base + 1] = q0 * s + q1 * c;
+    if (has_k) {
+        float k0 = k[base], k1 = k[base + 1];
+        k[base] = k0 * c - k1 * s;
+        k[base + 1] = k0 * s + k1 * c;
+    }
+}
+
+int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                             const float *cos, const float *sin) {
+    if (!q || !q->data || !cos || !sin || q->ndim < 2) return 0;
+    int64_t dim = q->shape[q->ndim - 1], rows = 1;
+    for (int i = 0; i < q->ndim - 1; ++i) rows *= q->shape[i];
+    if (dim < 2 || (dim & 1) || rows <= 0 || dim > INT_MAX) return 0;
+    int64_t n = rows * dim, pairs = n / 2;
+    if (pairs > INT_MAX) return 0;
+    int has_k = k && k->data ? 1 : 0;
+    if (has_k) {
+        int64_t kn = 1;
+        for (int i = 0; i < k->ndim; ++i) kn *= k->shape[i];
+        if (k->ndim != q->ndim || kn != n) return 0;  /* full element count, not shape[0]*dim */
+    }
+    float *d_q = NULL, *d_k = NULL, *d_c = NULL, *d_s = NULL;
+    int threads = 256, blocks = (int)((pairs + threads - 1) / threads);
+    if (!upload_array(q->data, (size_t)n, &d_q)) return 0;
+    if (has_k && !upload_array(k->data, (size_t)n, &d_k)) goto fail;
+    if (!upload_array(cos, (size_t)n, &d_c)) goto fail;
+    if (!upload_array(sin, (size_t)n, &d_s)) goto fail;
+    lcat_apply_rope_kernel<<<blocks, threads>>>(d_q, has_k ? d_k : d_q,
+        d_c, d_s, (int)pairs, (int)dim, has_k);
+    if (!finish_kernel()) goto fail;
+    {
+        cudaError_t err = cudaMemcpy(q->data, d_q, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+        if (!set_cuda_error("rope q download", err)) goto fail;
+        if (has_k) {
+            err = cudaMemcpy(k->data, d_k, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+            if (!set_cuda_error("rope k download", err)) goto fail;
+        }
+    }
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_c); cudaFree(d_s);
+    return 1;
+fail:
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_c); cudaFree(d_s);
+    return 0;
+}
+
+__global__ void lcat_silu_kernel(const float *x, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = x[i] / (1.0f + __expf(-x[i]));
+}
+
+int lcat_cuda_silu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
+    if (!x || !x->data || !out || x->ndim < 1) return 0;
+    size_t n = 1;
+    for (int i = 0; i < x->ndim; ++i) n *= (size_t)x->shape[i];
+    if (!n || n > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, x->ndim, x->shape, n)) return 0;
+    float *d_x = NULL, *d_o = NULL;
+    int threads = 256, blocks = (int)((n + threads - 1) / threads);
+    if (!upload_array(x->data, n, &d_x)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, n * sizeof(float)));
+    lcat_silu_kernel<<<blocks, threads>>>(d_x, d_o, (int)n);
+    if (!finish_kernel() || !download_output(d_o, out, n)) goto fail;
+    cudaFree(d_x); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_x); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}

@@ -50,6 +50,30 @@ int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out);
 
+/* --- LongCat DiT primitives --------------------------------------------- */
+/* LayerNorm over the last dimension. gain/bias may be NULL (no affine). */
+int lcat_cuda_layernorm_f32(const lcat_f32_tensor *x, const float *gain,
+                            const float *bias, float eps, lcat_f32_tensor *out);
+/* out = x * (1 + scale) + shift (adaLN after LayerNorm). */
+int lcat_cuda_affine_f32(const lcat_f32_tensor *x, const float *scale,
+                         const float *shift, lcat_f32_tensor *out);
+/* out = x + bias (bias broadcast over all rows). */
+int lcat_cuda_add_bias_f32(const lcat_f32_tensor *x, const float *bias,
+                           lcat_f32_tensor *out);
+/* In-place gated residual: x += y * gate (gate broadcasts over rows). */
+int lcat_cuda_gated_residual_f32(lcat_f32_tensor *x,
+                                 const lcat_f32_tensor *y,
+                                 const float *gate);
+/* out = silu(a) * b (SwiGLU feed-forward). */
+int lcat_cuda_silu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                           lcat_f32_tensor *out);
+/* out = silu(x) = x / (1 + exp(-x)). */
+int lcat_cuda_silu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
+/* Interleaved rotary embedding with per-token cos/sin [n, dim].
+ * q and k are [n, heads, dim] and are modified in place. */
+int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                             const float *cos, const float *sin);
+
 #ifdef __cplusplus
 }
 #endif

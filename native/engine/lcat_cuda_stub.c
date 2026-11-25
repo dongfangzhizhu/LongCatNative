@@ -50,3 +50,32 @@ int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     (void)a; (void)b; (void)out; return 0;
 }
+
+int lcat_cuda_layernorm_f32(const lcat_f32_tensor *x, const float *gain,
+                            const float *bias, float eps, lcat_f32_tensor *out) {
+    (void)x; (void)gain; (void)bias; (void)eps; (void)out; return 0;
+}
+int lcat_cuda_affine_f32(const lcat_f32_tensor *x, const float *scale,
+                         const float *shift, lcat_f32_tensor *out) {
+    (void)x; (void)scale; (void)shift; (void)out; return 0;
+}
+int lcat_cuda_add_bias_f32(const lcat_f32_tensor *x, const float *bias,
+                           lcat_f32_tensor *out) {
+    (void)x; (void)bias; (void)out; return 0;
+}
+int lcat_cuda_gated_residual_f32(lcat_f32_tensor *x,
+                                 const lcat_f32_tensor *y, const float *gate) {
+    (void)x; (void)y; (void)gate; return 0;
+}
+int lcat_cuda_silu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                           lcat_f32_tensor *out) {
+    (void)a; (void)b; (void)out; return 0;
+}
+int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                             const float *cos, const float *sin) {
+    (void)q; (void)k; (void)cos; (void)sin; return 0;
+}
+
+int lcat_cuda_silu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
+    (void)x; (void)out; return 0;
+}

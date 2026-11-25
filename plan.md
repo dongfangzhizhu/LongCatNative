@@ -95,7 +95,17 @@
 ## H. M3 — LongCat DiT（13.6B / 48 层）
 
 - [x] H1 审计 ComfyUI `model_longcat.py` 计算图与权重命名（见 `docs/DIT_AUDIT.md`）
-- [ ] H2 DiT 单层 forward：4096 维、32 头、SwiGLU 11008、adaLN 512→6×dim
+- [x] H2 DiT 单层 forward：4096 维、32 头、SwiGLU 11008、adaLN 512→6×dim
+  交付 `native/engine/lcat_dit.c/.h`：time embedding（sinusoidal 256→512→512，与 ComfyUI
+  cosine=1.0、最大误差 3.05e-05）、LayerNorm+adaLN、self-attn（per-head RMSNorm+3D RoPE
+  44/42/42）、text cross-attn（K/V seq 独立）、bias-free SwiGLU FFN、两处 gated residual。
+  CUDA 补 layernorm/affine/add_bias/gated_residual/silu/apply_rope kernel 与 CPU stub。
+  修复：`silu_f32` 参数个数、`build_rope` 内 cos/sin 遮蔽数学函数、`linear_fwd(&context)`
+  指针层级、`apply_rope` 的 k 元素数校验、`out` 未以 x 初始化、cross-attn v 用错 q 的 seq、
+  FFN 无 bias、time embedding 频率指数 2i/128→i/128。
+  `lcat_dit_test` 真实权重 smoke：shape [4,4096]、finite、非零、ALL PASS；
+  modulation 与参考 cosine=1.0（rms=14.68 属 checkpoint 在 t=1.0 的真实行为，非 bug）。
+  全部 6 套 CUDA 测试 + CPU-only 构建通过。数值对齐整体留待 H6。
 - [ ] H3 扩展到 48 层 + cond/noise 两阶段 + cond_cache + ref/speaker mask
 - [ ] H4 音频 cross-attn 与 `audio_modulation` / `MultiTalkAudioProjModel` 接口
 - [ ] H5 `lcat_dit_forward` 接入引擎函数表
@@ -156,6 +166,8 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 
 ## 当前焦点
 
-G6（M2 数值对齐收敛）是当前唯一已知的质量缺口；单行算子已逐项对齐，
-下一步先做一次“导出参考反量化权重做 bit-level 对比”的诊断实验，
-若确认仅是 F32 累积误差则记录可接受阈值并转入 H1（DiT 计算图审计）。
+H2（DiT 单层 forward）已交付并通过真实权重 smoke；time embedding 与 modulation
+已与 ComfyUI 逐元素对齐（cosine=1.0）。下一步按 H3 扩展到 48 层 + cond/noise
+两阶段 + cond_cache，并在 H6 做单步 noise pred 的完整数值对齐。
+已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积），
+在接入完整 conditioning 前需在 H6 一并评估其影响。

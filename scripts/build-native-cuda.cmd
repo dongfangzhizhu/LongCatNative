@@ -49,7 +49,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_RC_COMPILER="%RC_EXE%" -DCMAKE_MT="%MT_EXE%" ^
   -DLCAT_CUDA_ARCHITECTURES=89
 if errorlevel 1 goto :fail
-cmake --build build-cuda --target lcatrt lcatrt_smoke lcat_ops_test lcat_cuda_test lcat_tokenizer_test lcat_umt5_test lcat_weight_dump --parallel
+cmake --build build-cuda --target lcatrt lcatrt_smoke lcat_ops_test lcat_cuda_test lcat_tokenizer_test lcat_umt5_test lcat_dit_test lcat_weight_dump --parallel
 if errorlevel 1 goto :fail
 
 build-cuda\bin\lcat_ops_test.exe

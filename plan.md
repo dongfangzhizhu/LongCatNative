@@ -199,7 +199,7 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 H2（单层）+ H3（48 层双流）+ H4（音频链路）已交付并通过真实权重 smoke；
 time embedding、modulation、patch embedding 均已与 ComfyUI 逐元素对齐（cosine=1.0），
 音频投影与 speaker 位置已与 ComfyUI 参考向量对齐。
-下一步 H5 将 `lcat_dit_forward` 接入引擎函数表，H6 做单步 noise pred 与
+H5 已把单步 DiT 暴露到内部引擎函数表。下一步 H6 做单步 noise pred 与
 ComfyUI 的完整数值对齐（含 G6b 的 UMT5 深残差累积偏差影响评估）。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积），
 在接入完整 conditioning 前需在 H6 一并评估其影响。

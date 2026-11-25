@@ -60,6 +60,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_segment.c"
     "${E}/native/engine/lcat_vae.c"
     "${E}/native/engine/lcat_vae_ops.c"
+    "${E}/native/engine/lcat_vae_decoder.c"
     "${E}/native/third_party/cJSON.c")
 
 if(LCAT_CUDA_FOUND)
@@ -259,6 +260,12 @@ set_target_properties(lcat_k1_test PROPERTIES
 add_executable(lcat_k2_test "${E}/native/tests/lcat_k2_test.c")
 target_link_libraries(lcat_k2_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_k2_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- K3 Wan2.1 VAE latent -> RGB alignment test ----------------------------
+add_executable(lcat_k3_test "${E}/native/tests/lcat_k3_test.c")
+target_link_libraries(lcat_k3_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_k3_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- Diagnostic: dump one tensor as F32 -----------------------------------

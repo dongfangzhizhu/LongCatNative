@@ -389,7 +389,30 @@
   `rms` `3.5763e-07/4.7684e-07`，全部 OK，ALL PASS。
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_vae_ops.c` 与 `lcat_k2_test`；
   CUDA 全量构建与基础测试通过，CPU-only 构建及 K2 测试通过。
-- [ ] K3 latent → RGB 解码，分段 overlap 拼接
+- [x] K3 latent → RGB 解码，分段 overlap 拼接
+  新增 `native/engine/lcat_vae_decoder.c/.h`：加载 Wan2.1 VAE 的
+  `conv2.*` + `decoder.*` 权重（BF16→F32），按 ComfyUI
+  `comfy/ldm/wan/vae.py` 转录完整 decoder：16 通道 latent 先做 Wan21
+  `process_out`（mean/std），再经 16→384 Conv3d、两个 384 通道
+  residual block、单头空间 attention、四段 upsample（3×3×3 causal、
+  3×1×1 time_conv、2D nearest-exact + Conv2d）、96 通道 head，输出
+  `[3, 4T-3, 8H, 8W]`。整段因果卷积等价于参考的 1+2+2… feat_cache 流式
+  解码；`LCAT_VAE_DUMP` 可导出逐阶段激活用于诊断。
+  新增 `lcat_vae_stitch_frames()`：按 J6 调度表把各段解码帧拼接，首段全保留，
+  后续段裁掉 `trim_frames`（overlap=13 时为 13），总数与
+  `schedule.total_frames` 一致。
+  新增 `work/reference_k3.py`：从 ComfyUI `WanVAE` 加载真实权重，在同一个
+  `[1,16,3,2,2]` latent 上以 F32 解码并导出 `rgb_ref.bin`（输出
+  `[1,3,9,16,16]`）；同时用 forward hook 导出各阶段激活。
+  `native/tests/lcat_k3_test.c` 对齐结果：RGB `n=6912 max=3.2485e-06
+  rms=6.2168e-07 cos=1.000000000 OK`；J6 8 秒三段拼接
+  `frames=253 n=3036 max=0.0000e+00 OK`，ALL PASS。
+  调试中定位并修正一个真结构错误：曾按 h3 的 Wan2.2 实现加入 `dupup`
+  残差捷径，但 Wan2.1 `Resample` 直接返回空间 Conv2d 输出；移除后
+  up0~up3 的 cosine 从 0.76~0.95 收敛到 1.0。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_vae_decoder.c` 与
+  `lcat_k3_test`；CUDA 全量构建及 K1/K2/K3/J7/CUDA 回归通过，
+  CPU-only 构建与 K3 测试通过。
 - [ ] K4 FFmpeg 写 MP4（h264 + 音轨）
 - [ ] K5 模式 1/2 端到端出片，`Generate(dry_run=false)` 返回真实 MP4
 - [ ] K6 24GB 显存调度：DiT 与 VAE 不常驻同时
@@ -431,12 +454,13 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + J6（93 帧/段、overlap 13、25 fps 分段表）
 + J7（逐步 sigma / noise pred 日志）
 + K1（Wan2.1 VAE 权重契约）
-+ K2（VAE causal Conv3d / RMSNorm kernel）已交付：time embedding、
++ K2（VAE causal Conv3d / RMSNorm kernel）
++ K3（Wan2.1 VAE latent → RGB 与分段拼接）已交付：time embedding、
 modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量
 对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征
 与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量、J6 的分段表、
-J7 的逐步日志、K1 的 VAE 配置与 K2 的卷积/归一化算子均逐元素对齐。
-下一步 K3 用这些 kernel 搭 Wan2.1 VAE decoder，完成 latent → RGB 与
-分段 overlap 拼接。
+J7 的逐步日志、K1 的 VAE 配置、K2 的卷积/归一化算子与 K3 的 RGB 解码/拼接
+均逐元素对齐。下一步 K4 实现 FFmpeg h264 + 音轨封装，随后 K5 打通
+Generate(dry_run=false) 的真实出片。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

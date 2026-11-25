@@ -215,6 +215,12 @@ target_link_libraries(lcat_j2_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_j2_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- J3 DMD 4-step sampling test -------------------------------------------
+add_executable(lcat_j3_test "${E}/native/tests/lcat_j3_test.c")
+target_link_libraries(lcat_j3_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_j3_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- Diagnostic: dump one tensor as F32 -----------------------------------
 add_executable(lcat_weight_dump "${E}/native/tests/lcat_weight_dump.c")
 target_link_libraries(lcat_weight_dump PRIVATE lcat_engine lcatrt)

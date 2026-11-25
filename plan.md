@@ -270,7 +270,18 @@
   `opsd4 n=16 max=0.0000e+00 rms=0.0000e+00 ALL PASS`。
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_j2_test`；两套构建及
   CUDA/CPU 测试均通过。
-- [ ] J3 DMD 4 步（`add_noise=False`, cfg=1）
+- [x] J3 DMD 4 步（`add_noise=False`, cfg=1）
+  交付 `lcat_sample_dmd4`：复用 J2 的 CONST/FLOW Euler 内核，但走
+  `SplitSigmas(step=4)` 的第二段 `[0.875, 0.80769229, 0.7, 0.5, 0.0]`。
+  按 `SamplerCustom(add_noise=False)`，`Noise_EmptyNoise` 为零噪声，
+  `CONST.noise_scaling(0.875, 0, latent)` 给出初值 `x0 = 0.125*latent`；
+  末段 sigma 为 0，因此 `inverse_noise_scaling` 是恒等变换，输出即最终 latent。
+  新增 `work/reference_j3.py` 调用 ComfyUI `LongCatVideo` 的 `model_sampling`
+  与 `sample_euler` 生成参考，完整保留 `noise_scaling` /
+  `inverse_noise_scaling` 调用顺序。`native/tests/lcat_j3_test.c` 对齐结果：
+  `dmd4 n=16 max=7.4506e-09 rms=1.8771e-09 ALL PASS`。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_j3_test`；两套构建及
+  CUDA/CPU 测试均通过。
 - [ ] J4 Euler sampler
 - [ ] J5 LoRA rank128 模块表（DMD/OPSD）+ BypassModelOnly
 - [ ] J6 分段采样：93 帧/段、overlap 13、25 fps
@@ -316,11 +327,11 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 
 H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表）+ H6（单步数值对齐）
 + I1（Whisper large-v3 编码器）+ I2（Whisper hidden → MultiTalk 投影）
-+ I3（双人 concat after）+ I4（音频套件）+ J1（sigma/split）+ J2（OPSD 4 步）
-已交付：time embedding、modulation、patch embedding、音频投影与 speaker 位置均与
-ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、
-I2 的特征与投影、J1 的 sigma/split、J2 的 OPSD 4 步均逐元素对齐。
-下一步 J3 实现 DMD 4 步（`add_noise=False`, cfg=1），再接 J4 Euler sampler、
-J5 LoRA rank128 与 J6 分段采样。
++ I3（双人 concat after）+ I4（音频套件）+ J1（sigma/split）
++ J2（OPSD 4 步）+ J3（DMD 4 步）已交付：time embedding、modulation、
+patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量对齐；
+H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征与投影、
+J1 的 sigma/split、J2 的 OPSD 4 步、J3 的 DMD 4 步均逐元素对齐。
+下一步 J4 抽象通用 Euler sampler，再接 J5 LoRA rank128 与 J6 分段采样。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

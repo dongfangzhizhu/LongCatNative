@@ -40,6 +40,15 @@ int lcat_sample_opsd4(const lcat_f32_tensor *noise,
                       lcat_f32_tensor *out,
                       char *error, size_t error_size);
 
+/* J3: DMD stage, 4 Euler steps on sigmas[4..8] with empty noise.
+ * add_noise=False in SamplerCustom, so CONST.noise_scaling at sigma=0.875
+ * gives x0 = 0.125*latent; the final sigma is 0, so inverse scaling is a
+ * no-op and the result is the final latent. */
+int lcat_sample_dmd4(const lcat_f32_tensor *latent,
+                     lcat_sigma_predict_fn predict, void *user,
+                     lcat_f32_tensor *out,
+                     char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

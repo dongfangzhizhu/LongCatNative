@@ -176,3 +176,29 @@ int lcat_sample_opsd4(const lcat_f32_tensor *noise,
     if (!ok) lcat_f32_free(out);
     return ok;
 }
+
+int lcat_sample_dmd4(const lcat_f32_tensor *latent,
+                     lcat_sigma_predict_fn predict, void *user,
+                     lcat_f32_tensor *out,
+                     char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!latent || !latent->data || !predict || !out) {
+        sigma_fail(error, error_size, "sample_dmd4: bad arguments");
+        return 0;
+    }
+    float *all = NULL, *s1 = NULL, *s2 = NULL;
+    int count = 0, n1 = 0, n2 = 0;
+    if (!lcat_sigma_simple(8, &all, &count, error, error_size) ||
+        !lcat_sigma_split(all, count, 4, &s1, &n1, &s2, &n2, error, error_size)) {
+        lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
+        return 0;
+    }
+    /* add_noise=False: euler_run substitutes zero noise, so the CONST
+     * initial state is (1 - 0.875)*latent = 0.125*latent. */
+    int ok = euler_run(s2, n2, NULL, latent->data,
+                       tensor_count(latent), 0, latent, predict, user,
+                       out, error, error_size);
+    lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
+    if (!ok) lcat_f32_free(out);
+    return ok;
+}

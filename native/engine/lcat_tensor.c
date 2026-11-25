@@ -10,9 +10,15 @@
 
 #ifdef _WIN32
 #  include <windows.h>
+#  ifdef _MSC_VER
+#    define LCAT_FSEEK64(f, off) _fseeki64((f), (off), SEEK_SET)
+#  else
+#    define LCAT_FSEEK64(f, off) fseeko64((f), (off), SEEK_SET)
+#  endif
 #else
 #  include <fcntl.h>
 #  include <unistd.h>
+#  define LCAT_FSEEK64(f, off) fseeko((f), (off), SEEK_SET)
 #endif
 
 static uint64_t u64le(const unsigned char *p) {
@@ -254,16 +260,16 @@ int lcat_convrot_dequantize(const int8_t *q, const float *scales,
     return 1;
 }
 
-/* Read raw bytes of a tensor into a caller buffer using pread/fseek. */
-static int read_tensor_bytes(const lcat_st_header *h, const lcat_st_tensor *t,
-                             void *buf, size_t bytes) {
-    if (!h || !t || !buf) return 0;
-    uint64_t off = h->data_offset + t->data_begin;
-    if (off + bytes > h->file_size) return 0;
+/* Read raw bytes at an absolute offset in the safetensors data block. */
+static int read_data_range(const lcat_st_header *h, uint64_t data_offset,
+                           void *buf, size_t bytes) {
+    if (!h || !buf || !h->path) return 0;
+    uint64_t off = h->data_offset + data_offset;
+    if (off + (uint64_t)bytes > h->file_size) return 0;
 #ifdef _WIN32
     FILE *f = fopen(h->path, "rb");
     if (!f) return 0;
-    if (fseek(f, (long)off, SEEK_SET) != 0) { fclose(f); return 0; }
+    if (LCAT_FSEEK64(f, (int64_t)off) != 0) { fclose(f); return 0; }
     size_t got = fread(buf, 1, bytes, f);
     fclose(f);
     return got == bytes;
@@ -274,6 +280,92 @@ static int read_tensor_bytes(const lcat_st_header *h, const lcat_st_tensor *t,
     close(fd);
     return got == (ssize_t)bytes;
 #endif
+}
+
+/* Read raw bytes of a tensor into a caller buffer. */
+static int read_tensor_bytes(const lcat_st_header *h, const lcat_st_tensor *t,
+                             void *buf, size_t bytes) {
+    if (!t) return 0;
+    return read_data_range(h, t->data_begin, buf, bytes);
+}
+
+int lcat_st_read_bytes(const lcat_st_header *h, const char *name,
+                       uint8_t **out, size_t *out_size,
+                       char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    *out = NULL; *out_size = 0;
+    if (!h || !name || !out || !out_size) return 0;
+    const lcat_st_tensor *t = lcat_st_find(h, name);
+    if (!t) {
+        if (error && error_size) snprintf(error, error_size, "tensor '%s' not found", name);
+        return 0;
+    }
+    uint64_t n = lcat_st_elements(t);
+    size_t bytes = (size_t)n * lcat_st_dtype_size(t->dtype);
+    if (!n || !bytes || bytes != t->data_end - t->data_begin) {
+        if (error && error_size) snprintf(error, error_size, "'%s': invalid byte range", name);
+        return 0;
+    }
+    uint8_t *buf = (uint8_t *)malloc(bytes);
+    if (!buf) {
+        if (error && error_size) snprintf(error, error_size, "'%s': out of memory", name);
+        return 0;
+    }
+    if (!read_tensor_bytes(h, t, buf, bytes)) {
+        free(buf);
+        if (error && error_size) snprintf(error, error_size, "'%s': raw read failed", name);
+        return 0;
+    }
+    *out = buf; *out_size = bytes;
+    return 1;
+}
+
+int lcat_st_read_convrot_rows(const lcat_st_header *h, const char *name,
+                              uint64_t row_start, uint64_t row_count,
+                              lcat_f32_tensor *out, char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    memset(out, 0, sizeof(*out));
+    if (!h || !name || !out || !row_count) return 0;
+    const lcat_st_tensor *t = lcat_st_find(h, name);
+    if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2) {
+        if (error && error_size) snprintf(error, error_size, "'%s': not an I8 matrix", name);
+        return 0;
+    }
+    uint64_t rows = t->shape[0], cols = t->shape[1];
+    if (row_start >= rows || row_start + row_count > rows || !cols || (cols % 256)) {
+        if (error && error_size) snprintf(error, error_size, "'%s': invalid row range", name);
+        return 0;
+    }
+    char sname[512];
+    size_t nl = strlen(name);
+    if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+    snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+    const lcat_st_tensor *st = lcat_st_find(h, sname);
+    if (!st || st->dtype != LCAT_T_DTYPE_F32 || lcat_st_elements(st) != rows) {
+        if (error && error_size) snprintf(error, error_size, "'%s': missing F32 '%s'", name, sname);
+        return 0;
+    }
+    size_t qbytes = (size_t)(row_count * cols);
+    int8_t *q = (int8_t *)malloc(qbytes);
+    float *sc = (float *)malloc((size_t)row_count * sizeof(float));
+    out->data = (float *)malloc(qbytes * sizeof(float));
+    if (!q || !sc || !out->data) {
+        free(q); free(sc); lcat_f32_free(out);
+        if (error && error_size) snprintf(error, error_size, "'%s': out of memory", name);
+        return 0;
+    }
+    int ok = read_data_range(h, t->data_begin + row_start * cols, q, qbytes) &&
+             read_data_range(h, st->data_begin + row_start * sizeof(float),
+                             sc, (size_t)row_count * sizeof(float));
+    if (ok) ok = lcat_convrot_dequantize(q, sc, row_count, cols, out->data);
+    free(q); free(sc);
+    if (!ok) {
+        lcat_f32_free(out);
+        if (error && error_size) snprintf(error, error_size, "'%s': row dequantisation failed", name);
+        return 0;
+    }
+    out->ndim = 2; out->shape[0] = (int64_t)row_count; out->shape[1] = (int64_t)cols;
+    return 1;
 }
 
 int lcat_st_read_f32(const lcat_st_header *h, const char *name,

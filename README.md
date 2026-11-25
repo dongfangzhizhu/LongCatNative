@@ -24,7 +24,8 @@
 | WebUI（对齐 Gradio 四模式六分辨率） | ✅ 完成，HTTP 全流程验证通过 |
 | M1 基础算子层（safetensors ConvRot 读取 + CPU kernel） | ✅ 完成（真实 15.97GB 权重验证通过） |
 | M1.5 CUDA 算子层（ConvRot/matmul/RMSNorm/RoPE/SwiGLU/attention） | ✅ 完成（RTX 4090 实测，6 类算子与 CPU reference 数值对齐） |
-| **DiT / UMT5 / Whisper / Wan VAE 推理** | ❌ **TODO**（见 `docs/ROADMAP.md` M2–M6） |
+| M2a UMT5 SentencePiece tokenizer（直读 `spiece_model`） | ✅ 完成（中英文 token ID 与 sentencepiece 0.2.0 完全一致） |
+| **UMT5 transformer forward / DiT / Whisper / Wan VAE 推理** | ❌ **TODO**（见 `docs/ROADMAP.md` M2–M6） |
 | **MuseTalk UNet / RealESRGAN 推理** | ❌ **TODO**（M7） |
 
 > 开发路线与 h3 算子复用审计见 [`docs/ROADMAP.md`](docs/ROADMAP.md)；

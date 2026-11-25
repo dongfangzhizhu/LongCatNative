@@ -61,6 +61,17 @@ const char *lcat_st_dtype_name(lcat_t_dtype dt);
  * ConvRot (requires <base>.weight_scale F32 sidecar in the same header). */
 int lcat_st_read_f32(const lcat_st_header *h, const char *name,
                      lcat_f32_tensor *out, char *error, size_t error_size);
+/* Read an arbitrary tensor's raw bytes (e.g. the embedded SentencePiece
+ * protobuf). Caller frees *out with free(). */
+int lcat_st_read_bytes(const lcat_st_header *h, const char *name,
+                       uint8_t **out, size_t *out_size,
+                       char *error, size_t error_size);
+/* Read only `row_count` rows of an INT8 ConvRot weight and its F32 scale
+ * sidecar, dequantised to a row-major F32 tensor [row_count, columns].
+ * This avoids materialising the 1 GB embedding table just to look up 512 rows. */
+int lcat_st_read_convrot_rows(const lcat_st_header *h, const char *name,
+                              uint64_t row_start, uint64_t row_count,
+                              lcat_f32_tensor *out, char *error, size_t error_size);
 void lcat_f32_free(lcat_f32_tensor *t);
 
 /* --- standalone ConvRot primitive (exported for tests) ------------------ */

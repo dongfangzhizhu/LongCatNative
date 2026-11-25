@@ -88,8 +88,10 @@
 ## 当前进度
 
 - [x] M0 权重契约验证
-- [ ] M1 基础算子与 convrot 反量化 ← 进行中
-- [ ] M2 UMT5
+- [x] M1 基础算子与 convrot 反量化
+- [x] M1.5 CUDA 算子层（GPU↔CPU 数值对齐实测通过）
+- [ ] M2a UMT5 SentencePiece tokenizer ← 已完成编码 ID 对齐，待接入 forward
+- [ ] M2 UMT5 transformer forward
 - [ ] M3 DiT
 - [ ] M4 音频
 - [ ] M5 采样

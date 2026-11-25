@@ -22,8 +22,12 @@
 | 四模式阶段编排 + 进度回调 + 取消 | ✅ 真实可用（dry-run） |
 | .NET P/Invoke 封装（SafeHandle/async） | ✅ 完成，smoke 通过 |
 | WebUI（对齐 Gradio 四模式六分辨率） | ✅ 完成，HTTP 全流程验证通过 |
-| **DiT / UMT5 / Whisper / Wan VAE 推理** | ❌ **TODO**（见 `docs/ENGINE_TODO.md`） |
-| **MuseTalk UNet / RealESRGAN 推理** | ❌ **TODO** |
+| M1 基础算子层（safetensors ConvRot 读取 + CPU kernel） | ✅ 完成（真实 15.97GB 权重验证通过） |
+| **DiT / UMT5 / Whisper / Wan VAE 推理** | ❌ **TODO**（见 `docs/ROADMAP.md` M2–M6） |
+| **MuseTalk UNet / RealESRGAN 推理** | ❌ **TODO**（M7） |
+
+> 开发路线与 h3 算子复用审计见 [`docs/ROADMAP.md`](docs/ROADMAP.md)；
+> M1 之前需移植的完整算子清单见 [`docs/ENGINE_TODO.md`](docs/ENGINE_TODO.md)。
 
 **关键点**：`Generate(dry_run=false)` 在遇到引擎算子阶段时会**明确返回 `UNSUPPORTED`**
 并指出缺失的内核，绝不伪造视频。这是"完全 Python-free 深度"目标下的诚实中间态 ——
@@ -102,6 +106,8 @@ vae/wan_2.1_vae.safetensors                                      243 MB
 | GET | `/api/history` | 历史（最多 60 条） |
 | POST | `/api/upload` | 上传参考图/音频/底片（≤512MB） |
 | POST | `/api/media/probe` | ffprobe 媒体信息 |
+| POST | `/api/tensor/info` | 检查 safetensors 并验证张量可加载（M1 ConvRot 诊断） |
+| GET | `/api/config` 的 `kernel_selftest` | 原生算子自检结果（M1） |
 
 ## C ABI 用法
 

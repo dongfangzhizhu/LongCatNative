@@ -94,7 +94,7 @@
 
 ## H. M3 — LongCat DiT（13.6B / 48 层）
 
-- [ ] H1 审计 ComfyUI `model_longcat.py` 计算图与权重命名
+- [x] H1 审计 ComfyUI `model_longcat.py` 计算图与权重命名（见 `docs/DIT_AUDIT.md`）
 - [ ] H2 DiT 单层 forward：4096 维、32 头、SwiGLU 11008、adaLN 512→6×dim
 - [ ] H3 扩展到 48 层 + cond/noise 两阶段 + cond_cache + ref/speaker mask
 - [ ] H4 音频 cross-attn 与 `audio_modulation` / `MultiTalkAudioProjModel` 接口

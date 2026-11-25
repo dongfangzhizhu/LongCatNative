@@ -190,7 +190,26 @@
   回归：Windows CUDA 全量构建 + `lcat_ops_test` / `lcat_cuda_test` /
   `lcat_tokenizer_test` 全通过；CPU-only 构建 + smoke / ops 测试通过；
   H6 1 层/2 层 noise pred、H2、H3（1 层）、H4 回归全部 ALL PASS。
-- [ ] I2 `[T,5,5,1280]` → `[T,50,768]` 投影对齐
+- [x] I2 Whisper hidden → MultiTalk 音频 conditioning 投影对齐
+  核对 ComfyUI 实际计算图后修正原任务描述：`50` 是 Whisper 的 **50 Hz 帧率**，
+  不是输出 token 数。`comfy_extras/nodes_wan.py` 先把 33 层 hidden 组成
+  4 组 8 层均值 + final LayerNorm（共 5 层特征），用 `align_corners=True`
+  从 50 Hz 线性插值到 25 Hz（1500→750 帧），再由 `get_audio_embeds` 取每帧
+  ±2 邻域得到 `[frames,5,5,1280]`；`MultiTalkAudioProjModel` 最终输出
+  `[latent_frames,32,768]` context token（非 50）。
+  交付 `lcat_whisper_audio_features`（`native/engine/lcat_whisper.c/.h`）：
+  支持 `[L,1500,1280]` / `[1,L,1500,1280]` 输入，输出 `[frames,5,5,1280]`，
+  可作为 `[1,frames,5,5*1280]` 直接送入 H4 的 `lcat_dit_audio_project`。
+  新增 `work/reference_i2.py`：从 I1 的 F32 层输出转录同一计算图，在真实 DiT
+  权重上运行 `project_audio_frames`，导出 `feat_ref` / `embed_ref` / `proj_ref`。
+  新增 `native/tests/lcat_i2_test.c`，9 帧窗口端到端对齐：features
+  `n=288000 max=2.3842e-06 rms=5.5348e-08 cos=1.000000000`；projection
+  `n=73728 max=1.6689e-06 rms=1.5461e-07 cos=1.000000000`，
+  shape `[9,5,5,1280] -> [1,3,32,768]`，ALL PASS。
+  修复一个真 bug：插值源/目标曾共用只按 750 帧分配的缓冲区，却按 1500 帧源
+  下标读取导致段错误；改为独立的 `src_planes` / `res_planes` 后消失。
+  CMake 与两套构建脚本加入 `lcat_i2_test` 目标；CUDA 全量构建与基础测试、
+  CPU-only 构建、I1 1 层/32 层回归均通过。
 - [ ] I3 双人音频 concat（after 模式）
 - [ ] I4 音频编码器单测
 
@@ -243,10 +262,10 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 ## 当前焦点
 
 H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表）+ H6（单步数值对齐）
-+ I1（Whisper large-v3 编码器）已交付：time embedding、modulation、patch embedding、
-音频投影与 speaker 位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred 与
-I1 的 1 层/32 层 Whisper 输出均 cosine≈1.0，逐元素误差在 F32 GEMM 累加噪声量级。
-下一步 I2/I3/I4 完成 `[T,5,5,1280] -> [T,50,768]` 投影、双人 concat 与音频编码器
-单测，再进入 J 阶段 8 步采样与 LoRA。
++ I1（Whisper large-v3 编码器）+ I2（Whisper hidden → MultiTalk 投影）已交付：
+time embedding、modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI
+参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的
+特征与投影均 cosine≈1.0，逐元素误差在 F32 GEMM 累加噪声量级。
+下一步 I3/I4 完成双人音频 concat 与音频编码器单测，再进入 J 阶段 8 步采样与 LoRA。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

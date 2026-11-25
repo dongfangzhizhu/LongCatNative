@@ -497,3 +497,121 @@ cleanup:
     lcat_st_close(&h);
     return ok;
 }
+
+/* ------------------------------------------------------------------------ */
+/* I2: Whisper hidden states -> MultiTalk audio conditioning features        */
+/* ------------------------------------------------------------------------ */
+
+int lcat_whisper_audio_features(const lcat_f32_tensor *all_layers,
+                                int frame_start, int frame_end,
+                                lcat_f32_tensor *out,
+                                char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!all_layers || !all_layers->data || !out ||
+        frame_start < 0 || frame_end <= frame_start) {
+        failf(error, error_size, "audio_features: bad arguments");
+        return 0;
+    }
+
+    int layers, tokens, dim;
+    if (all_layers->ndim == 3) {
+        layers = (int)all_layers->shape[0];
+        tokens = (int)all_layers->shape[1];
+        dim = (int)all_layers->shape[2];
+    } else if (all_layers->ndim == 4 && all_layers->shape[0] == 1) {
+        layers = (int)all_layers->shape[1];
+        tokens = (int)all_layers->shape[2];
+        dim = (int)all_layers->shape[3];
+    } else {
+        failf(error, error_size,
+              "audio_features: expect [L,1500,1280] or [1,L,1500,1280]");
+        return 0;
+    }
+    if (layers < 33 || tokens != WH_TOKENS || dim != WH_DIM) {
+        failf(error, error_size,
+              "audio_features: expect >=33 layers, got [%d,%d,%d]",
+              layers, tokens, dim);
+        return 0;
+    }
+    int resampled_tokens = WH_TOKENS / 2;  /* 50 Hz -> 25 Hz */
+    if (frame_end > resampled_tokens) {
+        failf(error, error_size, "audio_features: frame_end %d > %d",
+              frame_end, resampled_tokens);
+        return 0;
+    }
+    int frames = frame_end - frame_start;
+    size_t src_n = (size_t)WH_TOKENS * (size_t)WH_DIM;
+    size_t res_n = (size_t)resampled_tokens * (size_t)WH_DIM;
+    float *src_planes[5] = {0}, *res_planes[5] = {0};
+    for (int i = 0; i < 5; ++i) {
+        src_planes[i] = (float *)calloc(src_n, sizeof(float));
+        res_planes[i] = (float *)calloc(res_n, sizeof(float));
+        if (!src_planes[i] || !res_planes[i]) {
+            failf(error, error_size, "audio_features: OOM");
+            goto cleanup;
+        }
+    }
+
+    /* nodes_wan.py: four 8-layer means and the final LayerNorm output. */
+    for (int f = 0; f < 4; ++f)
+        for (int t = 0; t < WH_TOKENS; ++t)
+            for (int d = 0; d < WH_DIM; ++d) {
+                double s = 0.0;
+                for (int k = 0; k < 8; ++k)
+                    s += (double)all_layers->data[
+                        (size_t)((f * 8 + k) * WH_TOKENS + t) * WH_DIM + (size_t)d];
+                src_planes[f][(size_t)t * WH_DIM + (size_t)d] = (float)(s / 8.0);
+            }
+    memcpy(src_planes[4],
+           all_layers->data + (size_t)(layers - 1) * WH_TOKENS * WH_DIM,
+           src_n * sizeof(float));
+
+    /* F.interpolate(..., size=750, align_corners=True, mode="linear"). */
+    {
+        double scale = (double)(WH_TOKENS - 1) / (double)(resampled_tokens - 1);
+        for (int f = 0; f < 5; ++f)
+            for (int i = 0; i < resampled_tokens; ++i) {
+                double pos = (double)i * scale;
+                int i0 = (int)floor(pos);
+                if (i0 < 0) i0 = 0;
+                if (i0 >= WH_TOKENS - 1) i0 = WH_TOKENS - 2;
+                double w = pos - (double)i0;
+                if (w < 0.0) w = 0.0;
+                if (w > 1.0) w = 1.0;
+                const float *a = src_planes[f] + (size_t)i0 * WH_DIM;
+                const float *b = a + WH_DIM;
+                float *dst = res_planes[f] + (size_t)i * WH_DIM;
+                for (int d = 0; d < WH_DIM; ++d)
+                    dst[d] = (float)((1.0 - w) * (double)a[d] + w * (double)b[d]);
+            }
+    }
+
+    /* get_audio_embeds: +/-2 frame window, clamped at both ends. */
+    {
+        int64_t shape[4] = {frames, 5, 5, WH_DIM};
+        if (!alloc_tensor(out, 4, shape)) {
+            failf(error, error_size, "audio_features: output OOM");
+            goto cleanup;
+        }
+    }
+    for (int fr = 0; fr < frames; ++fr) {
+        int center = frame_start + fr;
+        for (int w = 0; w < 5; ++w) {
+            int src = center + w - 2;
+            if (src < 0) src = 0;
+            if (src >= resampled_tokens) src = resampled_tokens - 1;
+            for (int l = 0; l < 5; ++l)
+                memcpy(out->data + (((size_t)fr * 5 + (size_t)w) * 5 + (size_t)l) * WH_DIM,
+                       res_planes[l] + (size_t)src * WH_DIM,
+                       (size_t)WH_DIM * sizeof(float));
+        }
+    }
+
+    for (int i = 0; i < 5; ++i) { free(src_planes[i]); free(res_planes[i]); }
+    return 1;
+
+cleanup:
+    for (int i = 0; i < 5; ++i) { free(src_planes[i]); free(res_planes[i]); }
+    lcat_f32_free(out);
+    return 0;
+}

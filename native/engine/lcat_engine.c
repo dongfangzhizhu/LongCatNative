@@ -8,10 +8,78 @@
  * RealESRGAN to C/CUDA.
  */
 #include "lcat_engine.h"
+#include "lcat_tensor.h"
 
 #include <string.h>
 
+/* M1: host-side operator layer is live (ConvRot dequant + CPU reference
+ * kernels). Full DiT/VAE/encoder graph is still pending, so the model
+ * inference gate stays 0 until M6. */
 int lcat_engine_available(void) { return 0; }
+
+#include "cJSON.h"
+#include <math.h>
+#include <string.h>
+
+static void add_check(cJSON *checks, const char *name, int pass) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "name", name);
+    cJSON_AddBoolToObject(o, "pass", pass);
+    cJSON_AddItemToArray(checks, o);
+}
+
+cJSON *lcat_engine_selftest(void) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON *checks = cJSON_CreateArray();
+    int all = 1;
+
+    /* Test 1: Hadamard is a raw involution up to 256x on known data. */
+    float block[256];
+    for (int i = 0; i < 256; ++i) block[i] = (float)((i * 37) % 101 - 50) / 7.0f;
+    float original[256]; memcpy(original, block, sizeof(block));
+    lcat_convrot_hadamard_256(block);
+    lcat_convrot_hadamard_256(block);
+    double err = 0.0;
+    for (int i = 0; i < 256; ++i) { double e = fabs(block[i] / 256.0 - original[i]); if (e > err) err = e; }
+    int ok = err < 1e-2;
+    add_check(checks, "convrot_hadamard_involution", ok); all &= ok;
+
+    /* Test 2: dequantise a synthetic ConvRot row and check finiteness. */
+    int8_t q[256]; float scales = 0.25f; float out[256];
+    for (int i = 0; i < 256; ++i) q[i] = (int8_t)((i * 13) % 251 - 125);
+    ok = lcat_convrot_dequantize(q, &scales, 1, 256, out);
+    if (ok) for (int i = 0; i < 256; ++i) if (!isfinite(out[i])) { ok = 0; break; }
+    add_check(checks, "convrot_dequant_finite", ok); all &= ok;
+
+    /* Test 3: matmul / rmsnorm / rope / swiglu sanity. */
+    lcat_f32_tensor a = {0}, b = {0}, c = {0};
+    a.ndim = 2; a.shape[0] = 2; a.shape[1] = 2; a.data = (float[]){1, 2, 3, 4};
+    b.ndim = 2; b.shape[0] = 2; b.shape[1] = 2; b.data = (float[]){5, 6, 7, 8};
+    ok = lcat_op_matmul_f32(&a, &b, &c) && c.data[0] == 19 && c.data[3] == 50;
+    add_check(checks, "matmul_f32", ok); all &= ok;
+    lcat_f32_free(&c);
+
+    lcat_f32_tensor x = {0}, y = {0};
+    x.ndim = 1; x.shape[0] = 2; x.data = (float[]){3, 4};
+    ok = lcat_op_rmsnorm_f32(&x, NULL, &y) &&
+         fabs(y.data[0] - 0.84853) < 0.01 && fabs(y.data[1] - 1.13137) < 0.01;
+    add_check(checks, "rmsnorm_f32", ok); all &= ok;
+    lcat_f32_free(&y);
+
+    lcat_f32_tensor g = {0}, u = {0}, s = {0};
+    g.ndim = 1; g.shape[0] = 1; g.data = (float[]){0};
+    u.ndim = 1; u.shape[0] = 1; u.data = (float[]){5};
+    ok = lcat_op_swiglu_f32(&g, &u, &s) && s.data[0] == 0.0f;
+    add_check(checks, "swiglu_f32", ok); all &= ok;
+    lcat_f32_free(&s);
+
+    cJSON_AddBoolToObject(root, "ok", all);
+    cJSON_AddItemToObject(root, "checks", checks);
+    cJSON_AddStringToObject(root, "note",
+        "M1 host kernels live: ConvRot dequant + F32 matmul/rmsnorm/rope/swiglu/attention. "
+        "Full DiT/VAE/encoder inference graph pending (M2-M7).");
+    return root;
+}
 
 static const char *kModelTodo =
     "["

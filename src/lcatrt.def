@@ -16,3 +16,5 @@ EXPORTS
     lcatrt_is_cancelled
     lcatrt_probe_media
     lcatrt_trim_audio
+    lcatrt_kernel_selftest
+    lcatrt_tensor_info

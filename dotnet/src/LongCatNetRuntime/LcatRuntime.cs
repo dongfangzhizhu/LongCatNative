@@ -48,6 +48,18 @@ public sealed class LcatRuntime : IDisposable
     public string PipelineInfoJson =>
         NativeMethods.TakeString(NativeMethods.PipelineInfo(Handle)) ?? "{}";
 
+    /// <summary>Run native operator self-tests; returns a JSON document.</summary>
+    public static string KernelSelftestJson =>
+        NativeMethods.TakeString(NativeMethods.KernelSelftest()) ?? "{}";
+
+    /// <summary>Inspect a safetensors file and optionally verify one tensor loads as F32.</summary>
+    public LcatMediaInfo TensorInfo(string path, string? tensorName = null)
+    {
+        int rc = NativeMethods.TensorInfo(path, tensorName, out nint json);
+        if (rc != 0) throw new LcatRuntimeException((LcatStatus)rc, NativeMethods.ReadString(NativeMethods.LastError(Handle)));
+        return new LcatMediaInfo(NativeMethods.TakeString(json) ?? "{}");
+    }
+
     public LcatMediaInfo ProbeMedia(string path)
     {
         int rc = NativeMethods.ProbeMedia(Handle, path, out nint json);

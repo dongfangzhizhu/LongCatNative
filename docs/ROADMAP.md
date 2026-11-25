@@ -1,0 +1,97 @@
+# Python-free 内核开发路线图（LongCat 1.6 Avatar）
+
+> 目标：在 `lcatrt` 里逐步实现 `native/engine/lcat_engine.h` 定义的算子，
+> 最终 `Generate(dry_run=false)` 能真正产出 MP4，**全程不改 public C ABI**。
+>
+> 本路线图基于对 `h3-dotnet-runtime/native/engine` 的逐文件审计。
+> 关键发现：**h3 的 `int8_convrot` 不是 h3 专属，而是 Comfy/WanGP 通用格式**
+> （张量名 `<name>` I8 + `<name去.weight>.weight_scale` F32，256 列 Hadamard，
+> scale×1/16），因此量化与基础 kernel 层可以大量复用，真正要新写的是
+> LongCat DiT 的计算图（音频注入、两阶段 cond/noise、48 层）。
+
+## 复用资产清单（审计结论）
+
+### A. 可直接复用（搬文件/改前缀即可）
+
+| h3 文件 | 可复用内容 |
+|---|---|
+| `h3_safetensors.c/.h` | `h3_st_read_header/find/read_f32/read_data`、convrot Hadamard 反量化（`h3_convrot_hadamard_256`、`h3_convrot_dequantize`） |
+| `h3_weights.c/.h` | `h3_weight_load_i8_convrot`、`h3_weight_load_bf16/f32`、`h3_weight_load_qkv_perhead` |
+| `h3_gpu.cu/.h` | `h3_gpu_convrot_rotate_int8`、`h3_gpu_linear_int8`、`h3_gpu_mlp_int8`、`rms_norm`/`layer_norm_adaln`/`swiglu`/`sdpa_flash`/`sdpa_cross`/`qkv_rope`/`euler`/`lora_merge_i8`/`tensor_stream_file` |
+| `h3_ffmpeg.c/.h` | `ffprobe_visual_size`、`read_video_f32`、`read_audio_f32`、`write_av_rgb24_f32` |
+| `h3_wan22_tokenizer.c` | UMT5 的 SentencePiece Unigram（Viterbi + pieces/scores） |
+| `h3_gguf.c/.h` | 可选 GGUF 编码器加载 |
+
+### B. 需改造复用
+
+| h3 文件 | 改造点 |
+|---|---|
+| `h3_wan22_dit.c/.h` | 30 层/3072/24 头 → **48 层/4096/32 头**；FFN GELU 14336 → **SwiGLU 11008**；加音频 cross-attn、`audio_modulation`、`MultiTalkAudioProjModel`、两阶段 `cond_cache`/speaker mask |
+| `h3_wan22_text.c/.h` | 结构吻合 UMT5-XXL（24 层/4096/64 头×64），只需把 quanto 加载换成 convrot |
+| `h3_wan22_vae.c` | Wan2.2 z_dim=48 → LongCat 的 **Wan2.1 VAE z_dim=16**；conv3d/group_norm 复用 |
+| `h3_lora.c` | `h3_lora_merge_block_int8` 低层可用；DMD/OPSD rank128 模块表需重写 |
+| `h3_dit_schedule.c` | 换成 SplitSigmas(4) + OPSD 4 步 + DMD 4 步 |
+
+### C. 不可复用（需新写）
+
+`h3_dit.c`（HyperFlow Flash 专属）、`h3_text_encoder.c`（Qwen3-VL）、
+`h3_video_vae.c`/`h3_audio_vae.c`（MiniMax H3 专属）、`h3_quanto.c`（Z-Image per-row BF16，**无 Hadamard**，勿混用）、
+**sol_attn**（tau/token_aug/dense_blocks，h3 没有）、
+**Whisper large-v3 编码器**（h3 无）、**MuseTalk UNet**、**RealESRGAN**。
+
+## 阶段规划（每阶段都有独立可验证产物）
+
+### M0 — 权重契约验证 ✅ 已完成
+- safetensors 头部解析、文件大小（64 位）、权重清单
+- 验证：`lcatrt_model_info` 列出 9 项权重、真实大小
+
+### M1 — 基础算子与 convrot 反量化（本次实施）
+- 从 h3 vendor `h3_safetensors.c` 的 convrot 反量化 + `h3_gpu.cu` 的线性/rmsnorm/rope/sdpa kernel
+- 填入 `lcat_ops` 函数表：`safetensors_open/tensor`、`matmul_int8_convrot`、`rmsnorm`、`rope`、`flash_attention`
+- **验证**：抽 LongCat 主模型一层的 `qkv` 权重与 `.weight_scale`，反量化后与 Python `quant_ops.py` 对照，max abs error < 1e-3；单算子 CUDA vs CPU 一致
+
+### M2 — UMT5 文本编码器
+- `h3_wan22_text.c` 换 convrot 加载 + `h3_wan22_tokenizer.c`
+- **验证**：固定 prompt 的 embedding 与 ComfyUI 输出 cos > 0.999
+
+### M3 — DiT 单层 → 48 层
+- 先做单层：48/4096/32 头、SwiGLU 11008、adaln_dim=512→6×dim、audio cross-attn 占位
+- 再扩到 48 层 + 两阶段 cond/noise + cond_cache + ref/speaker mask
+- **验证**：单 block 输出 diff < 1e-2 → 单步 noise pred 对齐 ComfyUI
+
+### M4 — 音频链路
+- Whisper large-v3 编码器 + `MultiTalkAudioProjModel`（5 窗×5 层，1280→512→768）
+- **验证**：`[T,5,5,1280]` → `[T,50,768]` 形状/数值对齐
+
+### M5 — 8 步采样 + LoRA
+- `h3_lora_merge_i8` 低层 + 重写 DMD/OPSD rank128 模块表
+- SplitSigmas(4) + OPSD4(add_noise) + DMD4，euler
+- **验证**：逐步 sigma 与 noise pred 对齐 ComfyUI 日志
+
+### M6 — Wan2.1 VAE + 分段出片
+- 改 `h3_wan22_vae.c` z_dim 48→16，复用 conv3d/group_norm；93 帧分段 overlap 13
+- `h3_ffmpeg_write_av_rgb24_f32` 封装 MP4
+- **验证**：端到端模式 1/2 出片，帧数/时长正确 → `Generate(dry_run=false)` 返回真实 MP4
+
+### M7 — 增量模式
+- sol_attn（模式 2）、RealESRGAN（模式 3）、MuseTalk 1.5（模式 4）
+- **验证**：四种模式全部真实出片，WebUI 去掉 dry-run 默认
+
+## 每阶段的工程纪律
+
+1. **ABI 冻结**：`include/lcatrt.h` 与 `lcat_engine.h` 的现有签名不改，只填充实现
+2. **数值对齐优先**：每个算子先跟 ComfyUI/PyTorch 对照再往上搭，避免误差累积到最后才发现
+3. **双平台常绿**：每阶段都在 Windows (MSVC/MinGW) 与 Linux (WSL) 编译 + smoke
+4. **显存约束**：24GB 卡不能让 DiT(16G) + VAE(9.5G) 同时常驻；保留 dynamic VRAM 语义
+5. **小步提交**：每个验证通过的算子单独 git commit，便于回滚
+
+## 当前进度
+
+- [x] M0 权重契约验证
+- [ ] M1 基础算子与 convrot 反量化 ← 进行中
+- [ ] M2 UMT5
+- [ ] M3 DiT
+- [ ] M4 音频
+- [ ] M5 采样
+- [ ] M6 VAE + 出片
+- [ ] M7 增量模式

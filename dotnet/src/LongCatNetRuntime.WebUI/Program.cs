@@ -86,7 +86,8 @@ app.MapGet("/api/config", () =>
         Modes = WebUiOptions.Modes,
         Resolutions = WebUiOptions.Resolutions.Select(r => new { label = r.Label, width = r.W, height = r.H }).ToArray(),
         DryRunDefault = options.DryRunDefault,
-        EngineKernelsAvailable = kernels
+        EngineKernelsAvailable = kernels,
+        KernelSelftest = JsonDocument.Parse(LcatRuntime.KernelSelftestJson).RootElement.Clone()
     });
 });
 
@@ -163,11 +164,26 @@ app.MapPost("/api/model/refresh", (RuntimeHost host) =>
     catch (Exception ex) { return Results.Ok(new { usable = false, error = ex.Message }); }
 });
 
-app.MapPost("/api/media/probe", (HttpContext ctx, RuntimeHost host) =>
+app.MapPost("/api/tensor/info", async (HttpContext ctx, RuntimeHost host) =>
 {
     try
     {
-        var body = JsonDocument.Parse(ctx.Request.Body).RootElement;
+        using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+        var body = doc.RootElement;
+        string? path = body.TryGetProperty("path", out var p) ? p.GetString() : null;
+        string? tensor = body.TryGetProperty("tensor", out var t) ? t.GetString() : null;
+        if (string.IsNullOrWhiteSpace(path)) return Results.BadRequest(new { error = "path required" });
+        return Results.Ok(JsonDocument.Parse(host.TensorInfo(path!, tensor).RawJson).RootElement);
+    }
+    catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+app.MapPost("/api/media/probe", async (HttpContext ctx, RuntimeHost host) =>
+{
+    try
+    {
+        using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+        var body = doc.RootElement;
         string? path = body.TryGetProperty("path", out var p) ? p.GetString() : null;
         if (string.IsNullOrWhiteSpace(path)) return Results.BadRequest(new { error = "path required" });
         return Results.Ok(JsonDocument.Parse(host.Probe(path).RawJson).RootElement);

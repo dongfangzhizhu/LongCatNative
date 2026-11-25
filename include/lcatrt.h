@@ -166,6 +166,20 @@ LCATRT_API int LCATRT_CALL lcatrt_trim_audio(lcatrt_handle *handle,
                                              double seconds, char *error,
                                              size_t error_size);
 
+/* --- M1 engine diagnostics (additive; ABI version remains 1) ------------ */
+/* Self-test the ConvRot dequantiser + CPU reference operators. Returns JSON:
+ *   { "ok":true, "checks":[{"name":"...","pass":true},...], "note":"..." }
+ * Useful for verifying the native kernel layer on a new machine without a
+ * Python toolchain. */
+LCATRT_API char *LCATRT_CALL lcatrt_kernel_selftest(void);
+/* Inspect a safetensors file: tensor count, dtypes, and (optionally) read one
+ * tensor as F32 with ConvRot dequant, returning summary statistics so callers
+ * can verify a weight is loadable without transferring it. Free the result
+ * with lcatrt_free_string(). */
+LCATRT_API int LCATRT_CALL lcatrt_tensor_info(const char *path,
+                                              const char *tensor_name,
+                                              char **out_json);
+
 #ifdef __cplusplus
 }
 #endif

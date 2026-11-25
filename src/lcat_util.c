@@ -129,14 +129,19 @@ int lcat_json_bool(cJSON *obj, const char *name, int fallback) {
 char *lcat_shell_quote(const char *path) {
     if (!path) return lcat_strdup("\"\"");
 #ifdef _WIN32
-    /* Windows cmd.exe: wrap in double quotes (paths here have no embedded "). */
+    /* MinGW popen() spawns cmd.exe. Forward-slash absolute paths work
+     * unquoted; wrapping them in quotes makes cmd.exe reject them ("文件名、
+     * 目录名或卷标语法不正确"). Only quote when the path actually contains a
+     * space, and then switch to backslashes which cmd.exe accepts quoted. */
+    if (!strchr(path, ' ')) return lcat_strdup(path);
     size_t n = strlen(path);
-    char *out = (char *)malloc(n + 3);
+    char *out = (char *)malloc(n * 2 + 3);
     if (!out) return NULL;
-    out[0] = '"';
-    memcpy(out + 1, path, n);
-    out[n + 1] = '"';
-    out[n + 2] = '\0';
+    size_t k = 0;
+    out[k++] = '"';
+    for (size_t i = 0; i < n; ++i) out[k++] = (path[i] == '/') ? '\\' : path[i];
+    out[k++] = '"';
+    out[k] = '\0';
     return out;
 #else
     /* POSIX: single-quote and escape embedded single quotes. */

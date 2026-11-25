@@ -27,6 +27,7 @@ set(LCAT_SOURCES
     "${E}/src/lcat_media.c"
     "${E}/src/lcat_pipeline.c"
     "${E}/native/engine/lcat_engine.c"
+    "${E}/native/engine/lcat_tensor.c"
     "${E}/native/third_party/cJSON.c")
 
 add_library(lcatrt SHARED ${LCAT_SOURCES})
@@ -69,6 +70,21 @@ endif()
 add_executable(lcatrt_smoke "${E}/native/tests/lcatrt_smoke.c")
 target_link_libraries(lcatrt_smoke PRIVATE lcatrt)
 set_target_properties(lcatrt_smoke PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- M1 operator unit tests: ConvRot dequant + CPU reference operators -----
+add_executable(lcat_ops_test
+    "${E}/native/tests/lcat_ops_test.c"
+    "${E}/native/engine/lcat_tensor.c"
+    "${E}/native/third_party/cJSON.c")
+target_link_libraries(lcat_ops_test PRIVATE lcatrt)
+target_compile_definitions(lcat_ops_test PRIVATE CJSON_HIDE_SYMBOLS=1)
+target_include_directories(lcat_ops_test PRIVATE
+    "${E}/native/engine" "${E}/native/third_party")
+if(NOT WIN32)
+    target_link_libraries(lcat_ops_test PRIVATE m)
+endif()
+set_target_properties(lcat_ops_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 install(TARGETS lcatrt LIBRARY DESTINATION lib RUNTIME DESTINATION bin)

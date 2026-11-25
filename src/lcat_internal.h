@@ -115,6 +115,10 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
 /* Returns a JSON array of not-yet-implemented kernels for this mode. */
 cJSON *lcat_engine_todo(const char *mode);
 
+/* --- M1 kernel diagnostics (native/engine/lcat_engine.c) --------------- */
+/* Self-test ConvRot + CPU reference operators, returning a JSON document. */
+cJSON *lcat_engine_selftest(void);
+
 /* Handle struct ---------------------------------------------------------- */
 struct lcatrt_handle {
     char model_dir[1200];

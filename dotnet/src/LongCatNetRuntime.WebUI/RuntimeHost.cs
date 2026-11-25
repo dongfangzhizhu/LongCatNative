@@ -33,6 +33,7 @@ public sealed class RuntimeHost : IDisposable
     }
 
     public LcatMediaInfo Probe(string path) { lock (_gate) return _runtime.ProbeMedia(path); }
+    public LcatMediaInfo TensorInfo(string path, string? tensor) { lock (_gate) return _runtime.TensorInfo(path, tensor); }
     public void TrimAudio(string input, string output, double seconds)
     {
         lock (_gate) _runtime.TrimAudio(input, output, seconds);

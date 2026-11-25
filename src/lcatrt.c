@@ -350,3 +350,64 @@ int LCATRT_CALL lcatrt_trim_audio(lcatrt_handle *handle, const char *input,
     if (!handle) return LCATRT_ERR_INVALID_ARGUMENT;
     return lcat_media_trim_audio(handle, input, output, seconds, error, error_size);
 }
+
+/* --- M1 kernel diagnostics ---------------------------------------------- */
+#include "lcat_tensor.h"
+#include <math.h>
+
+char *LCATRT_CALL lcatrt_kernel_selftest(void) {
+    cJSON *root = lcat_engine_selftest();
+    return lcat_json_print(root);
+}
+
+int LCATRT_CALL lcatrt_tensor_info(const char *path, const char *tensor_name,
+                                   char **out_json) {
+    if (!path || !out_json) return LCATRT_ERR_INVALID_ARGUMENT;
+    *out_json = NULL;
+    char err[512];
+    lcat_st_header h;
+    if (!lcat_st_open(path, &h, err, sizeof(err))) {
+        snprintf(err, sizeof(err), "cannot open safetensors: %s", err);
+        return LCATRT_ERR_MODEL;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "path", path);
+    cJSON_AddStringToObject(root, "status", "ok");
+    cJSON_AddNumberToObject(root, "tensor_count", (double)h.tensor_count);
+    cJSON_AddNumberToObject(root, "header_bytes", (double)h.header_size);
+    cJSON_AddNumberToObject(root, "file_bytes", (double)h.file_size);
+
+    if (tensor_name && *tensor_name) {
+        const lcat_st_tensor *t = lcat_st_find(&h, tensor_name);
+        if (!t) {
+            cJSON_AddStringToObject(root, "tensor_status", "not found");
+        } else {
+            cJSON_AddStringToObject(root, "tensor_status", "found");
+            cJSON_AddStringToObject(root, "tensor_name", t->name);
+            cJSON_AddStringToObject(root, "dtype", lcat_st_dtype_name(t->dtype));
+            cJSON_AddNumberToObject(root, "elements", (double)lcat_st_elements(t));
+            cJSON_AddNumberToObject(root, "bytes", (double)(t->data_end - t->data_begin));
+            /* Attempt an F32 read to prove ConvRot dequant works on this tensor. */
+            lcat_f32_tensor w = {0};
+            if (lcat_st_read_f32(&h, tensor_name, &w, err, sizeof(err))) {
+                double ss = 0.0; int finite = 1;
+                uint64_t n = 1; for (int i = 0; i < w.ndim; ++i) n *= (uint64_t)w.shape[i];
+                for (uint64_t i = 0; i < n; ++i) {
+                    if (!isfinite(w.data[i])) { finite = 0; break; }
+                    ss += (double)w.data[i] * w.data[i];
+                }
+                cJSON_AddBoolToObject(root, "f32_readable", 1);
+                cJSON_AddBoolToObject(root, "all_finite", finite);
+                cJSON_AddNumberToObject(root, "rms", sqrt(ss / (double)n));
+                lcat_f32_free(&w);
+            } else {
+                cJSON_AddBoolToObject(root, "f32_readable", 0);
+                cJSON_AddStringToObject(root, "read_error", err);
+            }
+        }
+    }
+    *out_json = lcat_json_print(root);
+    cJSON_Delete(root);
+    lcat_st_close(&h);
+    return LCATRT_OK;
+}

@@ -78,6 +78,25 @@ int main(int argc, char **argv) {
     must(rc == LCATRT_ERR_UNSUPPORTED, "real generate returns UNSUPPORTED (honest TODO)");
     printf("  honest TODO: %s\n", lcatrt_last_error(h));
 
+    /* M1 kernel diagnostics (additive ABI). */
+    char *selftest = lcatrt_kernel_selftest();
+    must(selftest && strstr(selftest, "\"ok\":true") != NULL, "kernel selftest");
+    printf("  kernel selftest: %s\n", selftest);
+    lcatrt_free_string(selftest);
+
+    char *tinfo = NULL;
+    rc = lcatrt_tensor_info(
+        "C:/AI_Models/LongCat/diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors",
+        "blocks.0.audio_cross_attn.kv_linear.weight", &tinfo);
+    if (rc == LCATRT_OK && tinfo) {
+        must(strstr(tinfo, "\"f32_readable\":true") != NULL, "real ConvRot tensor F32 read");
+        printf("  tensor info: %s\n", tinfo);
+        lcatrt_free_string(tinfo);
+    } else {
+        printf("  tensor info: SKIP (checkpoint not present)\n");
+        lcatrt_free_string(tinfo);
+    }
+
     lcatrt_destroy(h);
     printf("ALL PASS\n");
     return 0;

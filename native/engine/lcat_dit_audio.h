@@ -35,6 +35,15 @@ int lcat_dit_audio_project(const char *model_path,
                            lcat_f32_tensor *out,
                            char *error, size_t error_size);
 
+/* I3: "concat after" for two speakers. Each input is [frames,32,768] (or
+ * [1,frames,32,768]) projected audio tokens. Returns [1,frames,64,768] with
+ * speaker 1's 32 tokens followed by speaker 2's, matching
+ * project_audio_features' torch.cat(audio_emb.split(1), dim=2). */
+int lcat_audio_concat_after(const lcat_f32_tensor *a,
+                            const lcat_f32_tensor *b,
+                            lcat_f32_tensor *out,
+                            char *error, size_t error_size);
+
 /* speaker_attn_map: q [n,32,128] (post 3-D RoPE noise queries),
  * k_ref [hw,32,128] (the first frame of the self-attention K/V stream),
  * masks [speakers,hw] row-major. Returns [speakers,n]: head-averaged

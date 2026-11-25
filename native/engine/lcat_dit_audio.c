@@ -249,6 +249,52 @@ cleanup:
 }
 
 /* ------------------------------------------------------------------------ */
+/* I3: two-speaker concat after projection                                    */
+/* ------------------------------------------------------------------------ */
+int lcat_audio_concat_after(const lcat_f32_tensor *a,
+                            const lcat_f32_tensor *b,
+                            lcat_f32_tensor *out,
+                            char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    int fa, fb, ta, tb, da, db;
+    if (!a || !b || !out || !a->data || !b->data) goto bad;
+    if (a->ndim == 3) { fa = (int)a->shape[0]; ta = (int)a->shape[1]; da = (int)a->shape[2]; }
+    else if (a->ndim == 4 && a->shape[0] == 1) {
+        fa = (int)a->shape[1]; ta = (int)a->shape[2]; da = (int)a->shape[3];
+    } else goto bad;
+    if (b->ndim == 3) { fb = (int)b->shape[0]; tb = (int)b->shape[1]; db = (int)b->shape[2]; }
+    else if (b->ndim == 4 && b->shape[0] == 1) {
+        fb = (int)b->shape[1]; tb = (int)b->shape[2]; db = (int)b->shape[3];
+    } else goto bad;
+    if (fa != fb || ta != 32 || tb != 32 || da != 768 || db != 768) goto bad;
+
+    memset(out, 0, sizeof(*out));
+    out->ndim = 4;
+    out->shape[0] = 1;
+    out->shape[1] = fa;
+    out->shape[2] = 64;
+    out->shape[3] = 768;
+    out->data = (float *)malloc((size_t)fa * 64 * 768 * sizeof(float));
+    if (!out->data) {
+        failf(error, error_size, "audio_concat_after: output OOM");
+        return 0;
+    }
+    for (int f = 0; f < fa; ++f) {
+        const size_t row_a = (size_t)f * 32 * 768;
+        const size_t row_b = (size_t)f * 32 * 768;
+        float *dst = out->data + (size_t)f * 64 * 768;
+        memcpy(dst, a->data + row_a, 32 * 768 * sizeof(float));
+        memcpy(dst + 32 * 768, b->data + row_b, 32 * 768 * sizeof(float));
+    }
+    return 1;
+
+bad:
+    failf(error, error_size,
+          "audio_concat_after: expect matching [frames,32,768] tensors");
+    return 0;
+}
+
+/* ------------------------------------------------------------------------ */
 /* speaker_attn_map / speaker_positions                                      */
 /* ------------------------------------------------------------------------ */
 int lcat_dit_speaker_attn_map(const lcat_f32_tensor *q,

@@ -210,7 +210,23 @@
   下标读取导致段错误；改为独立的 `src_planes` / `res_planes` 后消失。
   CMake 与两套构建脚本加入 `lcat_i2_test` 目标；CUDA 全量构建与基础测试、
   CPU-only 构建、I1 1 层/32 层回归均通过。
-- [ ] I3 双人音频 concat（after 模式）
+- [x] I3 双人音频 concat（after 模式）
+  按 ComfyUI `project_audio_features` 的 `torch.cat(audio_emb.split(1), dim=2)`
+  转录：两位说话人先各自投影为 `[latent_frames,32,768]`，再沿 token 维拼成
+  `[latent_frames,64,768]`（speaker1 在前、speaker2 在后；背景行只存在于
+  `speaker_masks`，不占音频 token）。
+  交付 `lcat_audio_concat_after`（`native/engine/lcat_dit_audio.c/.h`），接受
+  `[frames,32,768]` 或 `[1,frames,32,768]`，输出 `[1,frames,64,768]`。
+  新增 `work/reference_i3.py`：用同一份 I1 F32 hidden 构造 speaker1，speaker2
+  取确定性 0.5 倍副本，从真实 DiT 权重生成 `embed_ref_s1/s2`、`proj_ref_s1/s2`
+  与 `concat_ref`。
+  新增 `native/tests/lcat_i3_test.c`，9 帧窗口端到端对齐：
+  `embed_ref_s1 max=2.3842e-06`、`embed_ref_s2 max=1.1921e-06`、
+  `proj_ref_s1 max=1.6689e-06`、`proj_ref_s2 max=1.9073e-06`，
+  `concat n=147456 max=0.0000e+00 rms=0.0000e+00 cos=1.000000000`，
+  shape `[1,3,64,768]`，ALL PASS。
+  CMake 与两套构建脚本加入 `lcat_i3_test`；CUDA 全量构建与基础测试、
+  CPU-only 构建、I2 与 H4 回归均通过。
 - [ ] I4 音频编码器单测
 
 ## J. M5 — 8 步采样与 LoRA
@@ -266,6 +282,6 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 time embedding、modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI
 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的
 特征与投影均 cosine≈1.0，逐元素误差在 F32 GEMM 累加噪声量级。
-下一步 I3/I4 完成双人音频 concat 与音频编码器单测，再进入 J 阶段 8 步采样与 LoRA。
+下一步 I4 完成音频编码器单测汇总，再进入 J 阶段 8 步采样与 LoRA。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

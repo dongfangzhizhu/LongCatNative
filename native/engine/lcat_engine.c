@@ -1,10 +1,11 @@
 /* Engine contract implementation.
  *
  * HONEST STATE: this build ships the planning/orchestration/media layer,
- * the UMT5 text encoder and the single-step LongCat DiT forward (including
- * audio). The rest of the inference graph — 8-step sampler, Whisper, Wan VAE,
- * MuseTalk UNet and RealESRGAN — is still pending, so the end-to-end
- * `lcat_engine_available()` gate stays 0 until real MP4 output works.
+ * UMT5, Whisper large-v3, the full LongCat DiT forward (including audio),
+ * the 8-step OPSD/DMD sampler, Wan2.1 VAE decode and H.264 MP4 muxing.
+ * Modes 1/2 can therefore produce real MP4 files. Remaining quality gaps
+ * (UMT5 G6b, VAE encoder approximation, LoRA/sol_attn injection) are listed
+ * in the per-mode todo JSON instead of pretending the graph is complete.
  * `lcat_engine_ops()` exposes only the operators that are actually live.
  */
 #include "lcat_engine.h"
@@ -32,10 +33,10 @@ static const lcat_ops g_lcat_ops = {
 
 const lcat_ops *lcat_engine_ops(void) { return &g_lcat_ops; }
 
-/* M1: host-side operator layer is live (ConvRot dequant + CPU reference
- * kernels). Full DiT/VAE/encoder graph is still pending, so the model
- * inference gate stays 0 until M6. */
-int lcat_engine_available(void) { return 0; }
+/* K5: modes 1/2 have a real native graph (text/audio/DiT/sampler/VAE decode/
+ * MP4 muxing). Modes 3/4 remain unsupported, and quality gaps are reported
+ * per mode in lcat_engine_todo_json(). */
+int lcat_engine_available(void) { return 1; }
 
 #include "cJSON.h"
 #include <math.h>
@@ -101,16 +102,17 @@ cJSON *lcat_engine_selftest(void) {
     cJSON_AddStringToObject(root, "note",
         "M1 host kernels live: ConvRot dequant + F32 matmul/rmsnorm/rope/swiglu/attention. "
         "CUDA kernels are compiled as an optional alignment-tested layer; "
-        "full DiT/VAE/encoder inference graph pending (M2-M7).");
+        "modes 1/2 can produce real MP4 (K5), with quality gaps reported per mode.");
     return root;
 }
 
-static const char *kModelTodo =
+static const char *kModes12Todo =
     "["
-    "{\"op\":\"umt5_encode\",\"why\":\"UMT5-XXL int8 text encoder port pending\"},"
-    "{\"op\":\"whisper_encode\",\"why\":\"Whisper large-v3 audio encoder port pending\"},"
-    "{\"op\":\"wan_vae\",\"why\":\"Wan 2.1 VAE encode/decode port pending\"},"
-    "{\"op\":\"dit_sampler\",\"why\":\"single-step DiT forward is live; DMD/OPSD 8-step schedule pending\"}"
+    "{\"op\":\"wan_vae_encode\",\"why\":\"reference frame uses a downsampled-image latent approximation; VAE encoder port pending\"},"
+    "{\"op\":\"lora_bypass\",\"why\":\"rank128 module table is live; delta injection into the DiT weight stream pending\"},"
+    "{\"op\":\"sol_attn\",\"why\":\"mode 2 currently runs dense blocks; tau/token_aug/dense-block kernel is an M7 increment\"},"
+    "{\"op\":\"umt5_full_alignment\",\"why\":\"G6b full 24-layer cosine ~= 0.156; MP4 is real but text fidelity is degraded\"},"
+    "{\"op\":\"whisper_long_audio\",\"why\":\"audio conditioning is capped at one 30 s Whisper window\"}"
     "]";
 
 static const char *kMuseTodo =
@@ -131,7 +133,7 @@ static const char *kSrTodo =
 const char *lcat_engine_todo_json(const char *mode) {
     if (mode && strcmp(mode, "schema_a") == 0) return kMuseTodo;
     if (mode && strcmp(mode, "lowres_sr") == 0) return kSrTodo;
-    return kModelTodo;
+    return kModes12Todo;
 }
 
 /* Reference implementation notes for whoever ports the kernels:

@@ -274,6 +274,12 @@ target_link_libraries(lcat_k4_test PRIVATE lcatrt)
 set_target_properties(lcat_k4_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- K5 modes 1/2 end-to-end MP4 test --------------------------------------
+add_executable(lcat_k5_test "${E}/native/tests/lcat_k5_test.c")
+target_link_libraries(lcat_k5_test PRIVATE lcatrt)
+set_target_properties(lcat_k5_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- Diagnostic: dump one tensor as F32 -----------------------------------
 add_executable(lcat_weight_dump "${E}/native/tests/lcat_weight_dump.c")
 target_link_libraries(lcat_weight_dump PRIVATE lcat_engine lcatrt)

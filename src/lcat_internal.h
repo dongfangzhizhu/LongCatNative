@@ -116,6 +116,14 @@ int lcat_media_write_mp4(lcatrt_handle *h, const char *output,
                          int width, int height, int fps,
                          const char *audio_path,
                          char *error, size_t error_size);
+/* Decode one image into [-1,1] RGB F32 at the requested size. */
+int lcat_media_decode_image(lcatrt_handle *h, const char *path,
+                            int width, int height, float *out,
+                            char *error, size_t error_size);
+/* Decode audio to mono F32 at `sample_rate`. Caller frees *out. */
+int lcat_media_decode_audio(lcatrt_handle *h, const char *path,
+                            int sample_rate, float **out, int *samples,
+                            char *error, size_t error_size);
 
 /* --- pipeline planner (lcat_pipeline.c) -------------------------------- */
 /* Build the deterministic stage plan for a request. Sets width/height on

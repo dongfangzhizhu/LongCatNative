@@ -244,3 +244,174 @@ cleanup:
     free(ff);
     return status;
 }
+
+static unsigned char *read_binary_pipe(const char *cmd, size_t *out_size,
+                                       int *out_rc) {
+    FILE *pipe = LCAT_POPEN(cmd, "rb");
+    unsigned char *buf = NULL;
+    size_t cap = 65536, len = 0;
+    int rc = -1;
+    if (out_size) *out_size = 0;
+    if (out_rc) *out_rc = -1;
+    if (!pipe) return NULL;
+    buf = (unsigned char *)malloc(cap);
+    if (!buf) { LCAT_PCLOSE(pipe); return NULL; }
+    for (;;) {
+        size_t got;
+        if (len == cap) {
+            size_t next = cap * 2;
+            unsigned char *tmp = (unsigned char *)realloc(buf, next);
+            if (!tmp) { free(buf); LCAT_PCLOSE(pipe); return NULL; }
+            buf = tmp; cap = next;
+        }
+        got = fread(buf + len, 1, cap - len, pipe);
+        if (got == 0) break;
+        len += got;
+    }
+    if (ferror(pipe)) { free(buf); LCAT_PCLOSE(pipe); return NULL; }
+    rc = LCAT_PCLOSE(pipe);
+#ifndef _WIN32
+    if (WIFEXITED(rc)) rc = WEXITSTATUS(rc);
+    else if (WIFSIGNALED(rc)) rc = 128 + WTERMSIG(rc);
+#endif
+    if (out_rc) *out_rc = rc;
+    if (out_size) *out_size = len;
+    return buf;
+}
+
+int lcat_media_decode_image(lcatrt_handle *h, const char *path,
+                            int width, int height, float *out,
+                            char *error, size_t error_size) {
+    char *ff = NULL, *qff = NULL, *qin = NULL;
+    char cmd[4096];
+    unsigned char *raw = NULL;
+    size_t size = 0, want = 0;
+    int n = 0, rc = -1, status = LCATRT_ERR_INVALID_ARGUMENT;
+
+    if (error && error_size) error[0] = '\0';
+    if (!h || !path || !*path || !out || width <= 0 || height <= 0) {
+        if (error && error_size) snprintf(error, error_size, "invalid image decode arguments");
+        goto cleanup;
+    }
+    if (!lcat_file_exists(path)) {
+        if (error && error_size) snprintf(error, error_size, "image file not found: %s", path);
+        lcat_set_error(h, "image file not found: %s", path);
+        goto cleanup;
+    }
+    ff = ff_path(h, "ffmpeg");
+    if (!ff) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+    qff = lcat_shell_quote(ff);
+    qin = lcat_shell_quote(path);
+    if (!qff || !qin) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+
+#ifdef _WIN32
+    n = snprintf(cmd, sizeof(cmd),
+        "%s -y -hide_banner -loglevel error -i %s -frames:v 1"
+        " -vf scale=%d:%d:flags=bicubic -f rawvideo -pix_fmt rgb24 pipe:1 2>NUL",
+        qff, qin, width, height);
+#else
+    n = snprintf(cmd, sizeof(cmd),
+        "%s -y -hide_banner -loglevel error -i %s -frames:v 1"
+        " -vf scale=%d:%d:flags=bicubic -f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null",
+        qff, qin, width, height);
+#endif
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+        if (error && error_size) snprintf(error, error_size, "ffmpeg image command too long");
+        goto cleanup;
+    }
+    raw = read_binary_pipe(cmd, &size, &rc);
+    want = 3 * (size_t)width * (size_t)height;
+    if (!raw || rc != 0 || size < want) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "ffmpeg image decode failed (exit=%d bytes=%zu want=%zu)",
+                     rc, size, want);
+        lcat_set_error(h, "ffmpeg image decode failed for %s (exit %d)", path, rc);
+        status = LCATRT_ERR_FFMPEG;
+        goto cleanup;
+    }
+    for (size_t i = 0; i < want; ++i)
+        out[i] = (float)raw[i] / 127.5f - 1.0f;
+    status = LCATRT_OK;
+
+cleanup:
+    free(raw);
+    free(qin);
+    free(qff);
+    free(ff);
+    return status;
+}
+
+int lcat_media_decode_audio(lcatrt_handle *h, const char *path,
+                            int sample_rate, float **out, int *samples,
+                            char *error, size_t error_size) {
+    char *ff = NULL, *qff = NULL, *qin = NULL;
+    char cmd[4096];
+    unsigned char *raw = NULL;
+    size_t size = 0;
+    int n = 0, rc = -1, status = LCATRT_ERR_INVALID_ARGUMENT;
+
+    if (error && error_size) error[0] = '\0';
+    if (out) *out = NULL;
+    if (samples) *samples = 0;
+    if (!h || !path || !*path || !out || !samples || sample_rate <= 0) {
+        if (error && error_size) snprintf(error, error_size, "invalid audio decode arguments");
+        goto cleanup;
+    }
+    if (!lcat_file_exists(path)) {
+        if (error && error_size) snprintf(error, error_size, "audio file not found: %s", path);
+        lcat_set_error(h, "audio file not found: %s", path);
+        goto cleanup;
+    }
+    ff = ff_path(h, "ffmpeg");
+    if (!ff) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+    qff = lcat_shell_quote(ff);
+    qin = lcat_shell_quote(path);
+    if (!qff || !qin) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+
+#ifdef _WIN32
+    n = snprintf(cmd, sizeof(cmd),
+        "%s -y -hide_banner -loglevel error -i %s -vn -map 0:a:0"
+        " -ac 1 -ar %d -f f32le -acodec pcm_f32le pipe:1 2>NUL",
+        qff, qin, sample_rate);
+#else
+    n = snprintf(cmd, sizeof(cmd),
+        "%s -y -hide_banner -loglevel error -i %s -vn -map 0:a:0"
+        " -ac 1 -ar %d -f f32le -acodec pcm_f32le pipe:1 2>/dev/null",
+        qff, qin, sample_rate);
+#endif
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+        if (error && error_size) snprintf(error, error_size, "ffmpeg audio command too long");
+        goto cleanup;
+    }
+    raw = read_binary_pipe(cmd, &size, &rc);
+    if (!raw || rc != 0 || size == 0 || (size % 4) != 0) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "ffmpeg audio decode failed (exit=%d bytes=%zu)", rc, size);
+        lcat_set_error(h, "ffmpeg audio decode failed for %s (exit %d)", path, rc);
+        status = LCATRT_ERR_FFMPEG;
+        goto cleanup;
+    }
+    *out = (float *)malloc(size);
+    if (!*out) {
+        status = LCATRT_ERR_OUT_OF_MEMORY;
+        if (error && error_size) snprintf(error, error_size, "out of memory decoding audio");
+        goto cleanup;
+    }
+    memcpy(*out, raw, size);
+    *samples = (int)(size / 4);
+    status = LCATRT_OK;
+
+cleanup:
+    if (status != LCATRT_OK) {
+        free(*out);
+        if (out) *out = NULL;
+        if (samples) *samples = 0;
+    }
+    free(raw);
+    free(qin);
+    free(qff);
+    free(ff);
+    return status;
+}

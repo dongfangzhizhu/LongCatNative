@@ -70,13 +70,14 @@ int main(int argc, char **argv) {
     printf("  result: %s\n", out);
     lcatrt_free_string(out);
 
-    /* Non-dry-run must fail explicitly, never silently fabricate a video. */
+    /* Real generation is live for modes 1/2, but it must fail explicitly when
+     * required image/audio inputs are absent. */
     const char *realreq =
         "{\"mode\":\"sol\",\"width\":480,\"height\":832,\"dry_run\":false}";
     out = NULL;
     rc = lcatrt_generate(h, realreq, NULL, &out);
-    must(rc == LCATRT_ERR_UNSUPPORTED, "real generate returns UNSUPPORTED (honest TODO)");
-    printf("  honest TODO: %s\n", lcatrt_last_error(h));
+    must(rc == LCATRT_ERR_INVALID_ARGUMENT, "real generate rejects missing inputs");
+    printf("  honest input check: %s\n", lcatrt_last_error(h));
 
     /* M1 kernel diagnostics (additive ABI). */
     char *selftest = lcatrt_kernel_selftest();

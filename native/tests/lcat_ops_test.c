@@ -186,7 +186,7 @@ static void test_engine_table(void) {
     if (!ops) return;
     check(ops->dit_forward_full != NULL, "full DiT forward is wired");
     check(ops->dit_forward == NULL, "coarse DiT slot remains honestly unimplemented");
-    check(!lcat_engine_available(), "end-to-end inference gate remains closed until M6");
+    check(lcat_engine_available(), "modes 1/2 end-to-end inference gate is live (K5)");
     char err[256] = {0};
     lcat_f32_tensor out = {0};
     int rc = ops->dit_forward_full(NULL, NULL, 1.0f, NULL, NULL, NULL,

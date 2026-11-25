@@ -432,7 +432,24 @@
   `duration=0.400000`，有音轨含 AAC audio stream；非法帧数、奇数宽、
   缺失音频均按 `LCATRT_ERR_INVALID_ARGUMENT` 拒绝。
   `lcatrt_smoke`/J7/K1/K2/K3 回归 ALL PASS，.NET Release 构建通过。
-- [ ] K5 模式 1/2 端到端出片，`Generate(dry_run=false)` 返回真实 MP4
+- [x] K5 模式 1/2 端到端出片，`Generate(dry_run=false)` 返回真实 MP4
+  `gen_run()` 将 premium/sol 的 `umt5+whisper+dit_forward+wan_vae_decode`
+  分派给新增的 `gen_longcat()`：ffmpeg 解码参考图/音频 → UMT5 文本编码 →
+  Whisper large-v3 音频编码 → MultiTalk 投影 → J6 分段计划 →
+  OPSD4+DMD4 采样 → Wan2.1 VAE 解码 → overlap 拼接 → K4 MP4 写入。
+  新增 `lcat_media_decode_image()` / `lcat_media_decode_audio()`，结果 JSON
+  在 `dry_run:false` 时如实列出 VAE encoder 近似、LoRA delta/sol_attn 未注入、
+  UMT5 G6b 与 Whisper 30 s 窗口缺口。
+  调试中修复两个真 bug：Wan2.1 第二个 up block 的 `BLOCK_IN[1]` 应为 192，
+  此前按 384 从上一块输出多读一倍，2×2 latent 下数值仍对齐但 8×8 会堆破坏；
+  K5 的 DiT 调用必须设置 `num_speakers=1`，否则单说话人音频投影无法进入
+  cross-attn。另将 `lcat_engine_available()` 改为 1 并更新 TODO/selftest 文案，
+  smoke 与 ops test 同步到新的真实出片状态。
+  新增 `native/tests/lcat_k5_test.c`：32×32、25 fps、0.4 s、两段生成，
+  对 mode 1/2 都验证 `status:ok`、`dry_run:false`、`video/mp4`，并用 ffprobe
+  校验 `h264`/`aac`/`32×32`/`nb_frames=10`/`duration≈0.4s`。
+  CUDA 全量构建与 K5 真出片测试 ALL PASS，CPU-only 全量构建及 smoke/K3/K4
+  回归通过，.NET Release 构建通过；实测两个 MP4 均约 9.8 KB。
 - [ ] K6 24GB 显存调度：DiT 与 VAE 不常驻同时
 
 ## L. M7 — 增量模式
@@ -474,11 +491,13 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + K1（Wan2.1 VAE 权重契约）
 + K2（VAE causal Conv3d / RMSNorm kernel）
 + K3（Wan2.1 VAE latent → RGB 与分段拼接）+ K4（FFmpeg h264 + 音轨封装）
++ K5（模式 1/2 端到端真实 MP4）
 已交付：time embedding、modulation、patch embedding、音频投影与 speaker
 位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层
 Whisper 输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样、
 J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、K2 的卷积/
-归一化算子、K3 的 RGB 解码/拼接与 K4 的真实 MP4 写入均已验证。
-下一步 K5 打通 `Generate(dry_run=false)` 的真实出片。
+归一化算子、K3 的 RGB 解码/拼接、K4 的真实 MP4 写入与 K5 的
+`Generate(dry_run=false)` 模式 1/2 端到端出片均已验证。
+下一步 K6 的 24 GB 显存调度：DiT 与 VAE 不常驻同时。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

@@ -174,7 +174,10 @@ static const int RES_IDX[VAE_UP_BLOCKS][VAE_RES_BLOCKS] = {
 static const int RES_IN[VAE_UP_BLOCKS][VAE_RES_BLOCKS] = {
     {384, 384, 384}, {192, 384, 384}, {192, 192, 192}, {96, 96, 96}};
 static const int RES_OUT[VAE_UP_BLOCKS] = {384, 384, 192, 96};
-static const int BLOCK_IN[VAE_UP_BLOCKS] = {384, 384, 192, 96};
+/* Block 1 consumes the 192-channel output of block 0; the first residual
+ * inside it then expands 192 -> 384. Using 384 here would memcpy twice the
+ * previous buffer length (harmless at 2x2 latents, fatal at 8x8). */
+static const int BLOCK_IN[VAE_UP_BLOCKS] = {384, 192, 192, 96};
 static const int BLOCK_OUT[VAE_UP_BLOCKS] = {192, 192, 96, 96};
 static const int RESAMPLE_IDX[VAE_UP_BLOCKS] = {3, 7, 11, -1};
 static const int T_UP[VAE_UP_BLOCKS] = {1, 1, 0, 0};

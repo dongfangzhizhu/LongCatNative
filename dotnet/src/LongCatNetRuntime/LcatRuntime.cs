@@ -85,6 +85,29 @@ public sealed class LcatRuntime : IDisposable
         finally { Marshal.FreeHGlobal(errorBuffer); }
     }
 
+    /// <summary>Encode [frames,3,height,width] F32 RGB frames into H.264 MP4.</summary>
+    public void WriteMp4(string outputPath, float[] rgbF32,
+                         int frames, int width, int height, int fps,
+                         string? audioPath = null)
+    {
+        if (rgbF32 is null) throw new ArgumentNullException(nameof(rgbF32));
+        int expected = checked(frames * 3 * height * width);
+        if (rgbF32.Length < expected)
+            throw new ArgumentException($"RGB buffer has {rgbF32.Length} floats, need {expected}", nameof(rgbF32));
+
+        nint errorBuffer = Marshal.AllocHGlobal(1024);
+        try
+        {
+            Marshal.WriteByte(errorBuffer, 0, 0);
+            int rc = NativeMethods.WriteMp4(Handle, outputPath, rgbF32,
+                frames, width, height, fps, audioPath, errorBuffer, 1024);
+            if (rc != 0)
+                throw new LcatRuntimeException((LcatStatus)rc,
+                    Marshal.PtrToStringUTF8(errorBuffer) ?? "ffmpeg encode failed");
+        }
+        finally { Marshal.FreeHGlobal(errorBuffer); }
+    }
+
     /// <summary>Encode a prompt with UMT5-XXL into [maxLen, 4096] floats.
     /// This is a long-running CUDA operation; callers should run it off the UI thread.</summary>
     public float[] EncodeText(string modelPath, string text, int maxLen = 512)

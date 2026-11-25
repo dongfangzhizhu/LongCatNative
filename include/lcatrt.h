@@ -165,6 +165,18 @@ LCATRT_API int LCATRT_CALL lcatrt_trim_audio(lcatrt_handle *handle,
                                              const char *input, const char *output,
                                              double seconds, char *error,
                                              size_t error_size);
+/* Encode decoded frames into an MP4 with libx264 (+ optional AAC audio).
+ * `rgb_f32` is row-major [frames,3,height,width] in [-1,1], matching the
+ * Wan2.1 VAE decoder output; values are clamped and converted to RGB24.
+ * `audio_path` may be NULL/"" for a silent video. When supplied, audio is
+ * padded or truncated to exactly frames/fps seconds. Width/height must be
+ * even (yuv420p). This is an additive ABI; LCATRT_ABI_VERSION stays 1. */
+LCATRT_API int LCATRT_CALL lcatrt_write_mp4(lcatrt_handle *handle,
+                                            const char *output_path,
+                                            const float *rgb_f32,
+                                            int frames, int width, int height,
+                                            int fps, const char *audio_path,
+                                            char *error, size_t error_size);
 
 /* --- M1 engine diagnostics (additive; ABI version remains 1) ------------ */
 /* Self-test the ConvRot dequantiser + CPU reference operators. Returns JSON:

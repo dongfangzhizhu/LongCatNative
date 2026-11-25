@@ -413,7 +413,25 @@
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_vae_decoder.c` 与
   `lcat_k3_test`；CUDA 全量构建及 K1/K2/K3/J7/CUDA 回归通过，
   CPU-only 构建与 K3 测试通过。
-- [ ] K4 FFmpeg 写 MP4（h264 + 音轨）
+- [x] K4 FFmpeg 写 MP4（h264 + 音轨）
+  新增可加性 C ABI `lcatrt_write_mp4(handle, output, rgb_f32, frames, width,
+  height, fps, audio_path, error, error_size)`，`LCATRT_ABI_VERSION` 仍为 1。
+  输入是 K3 VAE 解码后的 `[frames,3,H,W]` F32（范围 [-1,1]），native 端
+  clamp/量化成 RGB24，经 `ffmpeg -f rawvideo -pix_fmt rgb24 -i pipe:0`
+  写入 stdin，以 libx264 + `yuv420p` + CRF 18 编码 MP4。可选音轨走
+  `-c:a aac -af apad -t frames/fps`，短音频补静音、长音频截断，确保封装
+  时长与视频帧严格一致。`lcatrt_probe_media()` 的 ffprobe 字段新增
+  `nb_frames`，便于真实文件验证。
+  `include/lcatrt.h`、`src/lcatrt.def`、.NET `NativeMethods/LcatRuntime/
+  RuntimeHost` 同步补齐；`src/lcat_media.c` 复用现有 `ff_path()` 解析
+  ffmpeg/ffprobe 路径。
+  新增 `native/tests/lcat_k4_test.c`：生成 32×24、10 帧、25 fps 渐变帧，
+  并写出 0.8 秒 WAV 验证音轨截断。CUDA/CPU-only 两次全量构建通过；
+  `lcat_k4_test` 在无音轨和有音轨两种情况下均 ALL PASS，ffprobe 校验
+  `codec_name=h264`、`width=32`、`height=24`、`nb_frames=10`、
+  `duration=0.400000`，有音轨含 AAC audio stream；非法帧数、奇数宽、
+  缺失音频均按 `LCATRT_ERR_INVALID_ARGUMENT` 拒绝。
+  `lcatrt_smoke`/J7/K1/K2/K3 回归 ALL PASS，.NET Release 构建通过。
 - [ ] K5 模式 1/2 端到端出片，`Generate(dry_run=false)` 返回真实 MP4
 - [ ] K6 24GB 显存调度：DiT 与 VAE 不常驻同时
 
@@ -455,12 +473,12 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + J7（逐步 sigma / noise pred 日志）
 + K1（Wan2.1 VAE 权重契约）
 + K2（VAE causal Conv3d / RMSNorm kernel）
-+ K3（Wan2.1 VAE latent → RGB 与分段拼接）已交付：time embedding、
-modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量
-对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征
-与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量、J6 的分段表、
-J7 的逐步日志、K1 的 VAE 配置、K2 的卷积/归一化算子与 K3 的 RGB 解码/拼接
-均逐元素对齐。下一步 K4 实现 FFmpeg h264 + 音轨封装，随后 K5 打通
-Generate(dry_run=false) 的真实出片。
++ K3（Wan2.1 VAE latent → RGB 与分段拼接）+ K4（FFmpeg h264 + 音轨封装）
+已交付：time embedding、modulation、patch embedding、音频投影与 speaker
+位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层
+Whisper 输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样、
+J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、K2 的卷积/
+归一化算子、K3 的 RGB 解码/拼接与 K4 的真实 MP4 写入均已验证。
+下一步 K5 打通 `Generate(dry_run=false)` 的真实出片。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

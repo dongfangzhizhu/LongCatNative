@@ -111,6 +111,11 @@ int lcat_media_probe(lcatrt_handle *h, const char *path, char **out_json);
 int lcat_media_trim_audio(lcatrt_handle *h, const char *input,
                           const char *output, double seconds,
                           char *error, size_t error_size);
+int lcat_media_write_mp4(lcatrt_handle *h, const char *output,
+                         const float *rgb_f32, int frames,
+                         int width, int height, int fps,
+                         const char *audio_path,
+                         char *error, size_t error_size);
 
 /* --- pipeline planner (lcat_pipeline.c) -------------------------------- */
 /* Build the deterministic stage plan for a request. Sets width/height on

@@ -356,6 +356,18 @@ int LCATRT_CALL lcatrt_trim_audio(lcatrt_handle *handle, const char *input,
     return lcat_media_trim_audio(handle, input, output, seconds, error, error_size);
 }
 
+int LCATRT_CALL lcatrt_write_mp4(lcatrt_handle *handle,
+                                 const char *output_path,
+                                 const float *rgb_f32,
+                                 int frames, int width, int height, int fps,
+                                 const char *audio_path,
+                                 char *error, size_t error_size) {
+    if (!handle) return LCATRT_ERR_INVALID_ARGUMENT;
+    return lcat_media_write_mp4(handle, output_path, rgb_f32, frames,
+                                width, height, fps, audio_path,
+                                error, error_size);
+}
+
 /* --- M1 kernel diagnostics ---------------------------------------------- */
 #include "lcat_tensor.h"
 #include <math.h>

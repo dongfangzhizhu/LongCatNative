@@ -158,6 +158,13 @@ internal static class NativeMethods
         [MarshalAs(UnmanagedType.LPUTF8Str)] string output,
         double seconds, nint errorBuffer, nuint errorSize);
 
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "lcatrt_write_mp4")]
+    internal static extern int WriteMp4(nint handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string outputPath,
+        [In] float[] rgbF32, int frames, int width, int height, int fps,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? audioPath,
+        nint errorBuffer, nuint errorSize);
+
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "lcatrt_kernel_selftest")]
     internal static extern nint KernelSelftest();
 

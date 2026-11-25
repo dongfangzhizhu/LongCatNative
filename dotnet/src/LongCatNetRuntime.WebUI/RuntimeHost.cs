@@ -74,5 +74,11 @@ public sealed class RuntimeHost : IDisposable
         lock (_gate) _runtime.TrimAudio(input, output, seconds);
     }
 
+    public void WriteMp4(string output, float[] rgbF32, int frames,
+                         int width, int height, int fps, string? audioPath = null)
+    {
+        lock (_gate) _runtime.WriteMp4(output, rgbF32, frames, width, height, fps, audioPath);
+    }
+
     public void Dispose() => _runtime.Dispose();
 }

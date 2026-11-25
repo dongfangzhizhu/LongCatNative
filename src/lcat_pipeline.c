@@ -1,0 +1,144 @@
+#include "lcat_internal.h"
+#include "lcat_engine.h"
+
+static const char *normalize_mode(const char *m) {
+    if (!m || !*m) return "sol";
+    if (strstr(m, "premium") || strcmp(m, "1") == 0) return "premium";
+    if (strstr(m, "sol") || strcmp(m, "2") == 0) return "sol";
+    if (strstr(m, "lowres") || strstr(m, "sr") || strcmp(m, "3") == 0) return "lowres_sr";
+    if (strstr(m, "schema") || strstr(m, "scheme") || strstr(m, "a") || strcmp(m, "4") == 0)
+        return "schema_a";
+    return "sol";
+}
+
+static cJSON *stage(const char *phase, const char *label, double weight,
+                    const char *engine_call, cJSON *params) {
+    cJSON *s = cJSON_CreateObject();
+    cJSON_AddStringToObject(s, "phase", phase);
+    cJSON_AddStringToObject(s, "label", label);
+    cJSON_AddNumberToObject(s, "weight", weight);
+    cJSON_AddStringToObject(s, "engine_call", engine_call);
+    if (params) cJSON_AddItemToObject(s, "params", params);
+    else cJSON_AddObjectToObject(s, "params");
+    return s;
+}
+
+/* Build a real, deterministic stage plan mirroring webui_fast.py. This is the
+ * same structure lcatrt_generate walks when emitting progress callbacks. */
+cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
+                          int *width_out, int *height_out) {
+    const char *mode_raw = lcat_json_str(request, "mode", "sol");
+    const char *mode = normalize_mode(mode_raw);
+    if (mode_out) snprintf(mode_out, mode_size, "%s", mode);
+
+    int width  = lcat_json_int(request, "width", 480);
+    int height = lcat_json_int(request, "height", 832);
+    int dual   = lcat_json_bool(request, "dual", 0);
+    int bypass = lcat_json_bool(request, "use_bypass_lora", 1);
+    int sr     = lcat_json_bool(request, "enable_sr_after", 0);
+    int overlap= lcat_json_int(request, "overlap_frames", 13);
+    double tau = lcat_json_double(request, "sol_tau", 1.3);
+    double sol_start = lcat_json_double(request, "sol_start_percent", 0.15);
+    double base_sec = lcat_json_double(request, "base_clip_sec", 8.0);
+    if (base_sec < 4.0) base_sec = 4.0;
+    if (base_sec > 20.0) base_sec = 20.0;
+
+    int use_sol = (strcmp(mode, "sol") == 0 || strcmp(mode, "lowres_sr") == 0
+                   || strcmp(mode, "schema_a") == 0);
+    int do_sr   = (strcmp(mode, "lowres_sr") == 0) || sr;
+
+    /* Mode 3 drops to the fast canvas then upscales 2x (webui_fast.py line 598). */
+    if (strcmp(mode, "lowres_sr") == 0 && width * height > 384 * 672) {
+        if (height >= width) { width = 384; height = 672; }
+        else { width = 672; height = 384; }
+    }
+    if (width_out) *width_out = width;
+    if (height_out) *height_out = height;
+
+    cJSON *stages = cJSON_CreateArray();
+
+    /* ---- Mode 4: schema A (base clip -> optional SR -> MuseTalk) -------- */
+    if (strcmp(mode, "schema_a") == 0) {
+        const char *base = lcat_json_str(request, "base_video_path", "");
+        int reuse = base && *base;
+        if (!reuse) {
+            cJSON *p = cJSON_CreateObject();
+            cJSON_AddNumberToObject(p, "seconds", base_sec);
+            cJSON_AddNumberToObject(p, "sample_rate", 24000);
+            cJSON_AddNumberToObject(p, "channels", 1);
+            cJSON_AddItemToArray(stages, stage("trim_base_audio", "截取底片音频", 0.05,
+                                               "lcat_media_trim_audio", p));
+            cJSON *g = cJSON_CreateObject();
+            cJSON_AddNumberToObject(g, "width", width);
+            cJSON_AddNumberToObject(g, "height", height);
+            cJSON_AddNumberToObject(g, "steps", 8);
+            cJSON_AddNumberToObject(g, "segments_estimate",
+                                    (int)((base_sec * 25 + (93 - overlap) - 1) / (93 - overlap)));
+            cJSON_AddBoolToObject(g, "sol_attn", 1);
+            cJSON_AddBoolToObject(g, "bypass_lora", bypass);
+            cJSON_AddItemToArray(stages, stage("longcat_generate", "LongCat 生成动作底片", 0.55,
+                                               "dit_forward+wan_vae_decode", g));
+        }
+        if (do_sr) {
+            cJSON *s2 = cJSON_CreateObject();
+            cJSON_AddNumberToObject(s2, "scale", 2);
+            cJSON_AddNumberToObject(s2, "batch_size", 8);
+            cJSON_AddStringToObject(s2, "model", "RealESRGAN_x2plus");
+            cJSON_AddItemToArray(stages, stage("upscale_2x", "底片 2× 超分", 0.10,
+                                               "esrgan_forward", s2));
+        }
+        cJSON *mt = cJSON_CreateObject();
+        cJSON_AddNumberToObject(mt, "batch_size", 16);
+        cJSON_AddStringToObject(mt, "parsing_mode", "jaw");
+        cJSON_AddNumberToObject(mt, "extra_margin", 10);
+        cJSON_AddBoolToObject(mt, "fp16", 1);
+        cJSON_AddBoolToObject(mt, "nvenc", 1);
+        cJSON_AddItemToArray(stages, stage("musetalk_drive", "MuseTalk 1.5 口型驱动", 0.30,
+                                           "musetalk_unet+sd_vae+nvenc_pipe", mt));
+    } else {
+        /* ---- Modes 1/2/3: LongCat end-to-end --------------------------- */
+        cJSON *g = cJSON_CreateObject();
+        cJSON_AddNumberToObject(g, "width", width);
+        cJSON_AddNumberToObject(g, "height", height);
+        cJSON_AddNumberToObject(g, "steps", 8);
+        cJSON_AddNumberToObject(g, "segment_frames", 93);
+        cJSON_AddNumberToObject(g, "overlap_frames", overlap);
+        cJSON_AddNumberToObject(g, "fps", 25);
+        cJSON_AddNumberToObject(g, "seed", lcat_json_int(request, "seed", 42));
+        cJSON_AddBoolToObject(g, "dual_speaker", dual);
+        cJSON_AddBoolToObject(g, "bypass_lora", bypass);
+        cJSON_AddBoolToObject(g, "sol_attn", use_sol);
+        if (use_sol) {
+            cJSON_AddNumberToObject(g, "sol_tau", tau);
+            cJSON_AddNumberToObject(g, "sol_start_percent", sol_start);
+            cJSON_AddStringToObject(g, "sol_dense_blocks", "0,1,46,47");
+            cJSON_AddNumberToObject(g, "sol_min_tokens", 12288);
+        }
+        cJSON_AddItemToArray(stages, stage("longcat_generate", "LongCat 1.6 端到端生成", 0.85,
+                                           "umt5+whisper+dit_forward+wan_vae_decode", g));
+        if (do_sr) {
+            cJSON *s2 = cJSON_CreateObject();
+            cJSON_AddNumberToObject(s2, "scale", 2);
+            cJSON_AddNumberToObject(s2, "batch_size", 8);
+            cJSON_AddNumberToObject(s2, "render_width", width * 2);
+            cJSON_AddNumberToObject(s2, "render_height", height * 2);
+            cJSON_AddItemToArray(stages, stage("upscale_2x", "2× RealESRGAN 超分", 0.15,
+                                               "esrgan_forward", s2));
+        }
+    }
+
+    /* Wrap into a plan document. */
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "status", "ok");
+    cJSON_AddStringToObject(root, "mode", mode);
+    cJSON_AddNumberToObject(root, "width", width);
+    cJSON_AddNumberToObject(root, "height", height);
+    cJSON_AddStringToObject(root, "engine", "lcatrt");
+    cJSON_AddStringToObject(root, "engine_version", LCATRT_VERSION);
+    cJSON_AddBoolToObject(root, "engine_kernels_available", lcat_engine_available() != 0);
+    cJSON_AddItemToObject(root, "stages", stages);
+    cJSON *todo = cJSON_Parse(lcat_engine_todo_json(mode));
+    if (todo) cJSON_AddItemToObject(root, "todo", todo);
+    else cJSON_AddArrayToObject(root, "todo");
+    return root;
+}

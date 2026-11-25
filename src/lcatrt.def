@@ -1,0 +1,18 @@
+LIBRARY lcatrt
+EXPORTS
+    lcatrt_version
+    lcatrt_abi_version
+    lcatrt_status_text
+    lcatrt_build_info
+    lcatrt_free_string
+    lcatrt_create
+    lcatrt_destroy
+    lcatrt_last_error
+    lcatrt_device_info
+    lcatrt_model_info
+    lcatrt_pipeline_info
+    lcatrt_generate
+    lcatrt_cancel
+    lcatrt_is_cancelled
+    lcatrt_probe_media
+    lcatrt_trim_audio

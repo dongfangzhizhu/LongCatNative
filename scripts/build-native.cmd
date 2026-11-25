@@ -1,0 +1,25 @@
+@echo off
+chcp 65001 >nul
+setlocal
+pushd "%~dp0.."
+set ROOT=%CD%
+
+rem Build the native lcatrt.dll with MSVC or MinGW through CMake/Ninja.
+rem Unlike h3rt this layer needs no CUDA toolkit: device info uses nvidia-smi
+rem at runtime and the operator contract is pure C.
+if exist build\ninja rd /s /q build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+if errorlevel 1 goto :fail
+cmake --build build --target lcatrt lcatrt_smoke --parallel
+if errorlevel 1 goto :fail
+
+if not exist dist\win-x64 mkdir dist\win-x64
+copy /Y build\bin\lcatrt.dll dist\win-x64\ >nul
+copy /Y build\bin\lcatrt_smoke.exe dist\win-x64\ >nul
+echo [OK] native: dist\win-x64\lcatrt.dll
+popd
+exit /b 0
+:fail
+echo [FAIL] native build failed
+popd
+exit /b 1

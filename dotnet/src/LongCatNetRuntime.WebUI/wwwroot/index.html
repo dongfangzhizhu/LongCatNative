@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LongCat-Video-Avatar · Native Runtime</title>
+<link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <strong>LongCat-Video-Avatar</strong>
+    <span class="sub">Python-free Native Runtime · lcatrt</span>
+  </div>
+  <div class="topmeta">
+    <span id="gpuName" class="chip">检测中…</span>
+    <span id="abiBadge" class="chip">ABI -</span>
+    <button id="btnRefresh" class="btn ghost">刷新状态</button>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main class="layout">
+  <section class="panel composer">
+    <h1>LongCat Avatar 极速全能版 <span class="native-tag">NATIVE</span></h1>
+    <p class="muted">保留 LongCat 1.6 顶配画质入口 · Bypass LoRA 常驻加速 · sol_attn 稀疏注意力 · 2× 超分 · MuseTalk 1.5 极速口播</p>
+
+    <div id="statusBox" class="status-box">运行环境与引擎状态读取中…</div>
+
+    <label class="lbl">选择生成模式</label>
+    <div id="modeGroup" class="radio-grid"></div>
+
+    <div class="row two">
+      <div>
+        <label class="lbl">人物参考图（模式 1/2/3 必选）</label>
+        <div class="drop" id="dropImage">
+          <input type="file" id="fileImage" accept="image/*" hidden />
+          <span id="imageName">点击或拖拽上传图片</span>
+          <img id="imagePreview" class="thumb hidden" alt="preview" />
+        </div>
+      </div>
+      <div>
+        <label class="lbl">完整语音音频（支持 2 分钟及以上）</label>
+        <div class="drop" id="dropAudio">
+          <input type="file" id="fileAudio" accept="audio/*" hidden />
+          <span id="audioName">点击或拖拽上传音频</span>
+          <audio id="audioPreview" controls class="hidden"></audio>
+        </div>
+      </div>
+    </div>
+
+    <div class="row three">
+      <div>
+        <label class="lbl">分辨率</label>
+        <select id="res"></select>
+      </div>
+      <div>
+        <label class="lbl">随机种子</label>
+        <input id="seed" type="number" value="42" step="1" />
+      </div>
+      <div>
+        <label class="lbl">底片时长（秒，4~20）</label>
+        <input id="baseClipSec" type="number" value="8" min="4" max="20" step="1" />
+      </div>
+    </div>
+
+    <div class="checks">
+      <label><input type="checkbox" id="bypass" checked /> Bypass LoRA 显存常驻加速</label>
+      <label><input type="checkbox" id="sr" /> 额外开启 2× RealESRGAN 超分</label>
+      <label><input type="checkbox" id="dryRun" checked /> 计划模式（dry-run，内核未就绪时仅输出阶段计划）</label>
+    </div>
+
+    <details class="accordion" open>
+      <summary>方案 A（极速口播）专属设置 · 复用底片可 &lt;1 分钟出 2 分钟视频</summary>
+      <div class="row two">
+        <div>
+          <label class="lbl">已有动作底片（上传后跳过 LongCat）</label>
+          <div class="drop small" id="dropBase"><input type="file" id="fileBase" accept="video/*" hidden /><span id="baseName">点击上传底片视频</span></div>
+        </div>
+        <div class="hint">若未提供底片，将用 LongCat 1.6 自动生成 4~20 秒短动作底片，再经 MuseTalk 1.5 驱动完整音频。</div>
+      </div>
+    </details>
+
+    <details class="accordion">
+      <summary>双人对话模式（仅模式 1/2/3 适用）</summary>
+      <label><input type="checkbox" id="dual" /> 启用双人模式（需两个音频）</label>
+      <div class="drop small" id="dropAudio2"><input type="file" id="fileAudio2" accept="audio/*" hidden /><span id="audio2Name">点击上传第二人语音</span></div>
+    </details>
+
+    <div class="actions">
+      <button id="btnGenerate" class="btn primary">开始生成视频</button>
+      <button id="btnCancel" class="btn danger" disabled>取消</button>
+    </div>
+  </section>
+
+  <section class="panel stage">
+    <div class="stage-head">
+      <h2>生成结果</h2>
+      <span id="jobId" class="chip muted">尚无任务</span>
+    </div>
+    <div class="preview-wrap">
+      <video id="resultVideo" controls playsinline class="hidden"></video>
+      <div id="planView" class="plan hidden"></div>
+      <div id="placeholder" class="placeholder">等待生成…</div>
+    </div>
+    <div class="progress-block">
+      <div class="bar"><div id="barFill" class="bar-fill"></div></div>
+      <div class="progress-meta">
+        <span id="phaseText" class="muted">就绪</span>
+        <span id="progressText" class="muted">0%</span>
+      </div>
+      <div id="stageStrip" class="stage-strip"></div>
+    </div>
+    <label class="lbl">执行日志与耗时统计</label>
+    <textarea id="logBox" class="log" readonly rows="12"></textarea>
+  </section>
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

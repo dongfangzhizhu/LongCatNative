@@ -1,0 +1,34 @@
+# Build artifacts
+build/
+build-*/
+dist/nuget/
+*.obj
+*.o
+*.a
+*.lib
+*.exp
+*.pdb
+*.dll
+*.so
+*.exe
+
+# .NET intermediates / outputs
+**/bin/
+**/obj/
+*.user
+
+# Runtime state (generated at run time)
+work/
+*.log
+!work/.gitkeep
+
+# Editor / OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Python caches (reference project is symlinked nearby, not in this repo)
+__pycache__/
+*.pyc

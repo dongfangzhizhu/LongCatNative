@@ -1,0 +1,96 @@
+using System.Text.Json.Serialization;
+
+namespace LongCatNetRuntime.WebUI;
+
+/// <summary>POST /api/generate body — mirrors webui_fast.py's Gradio inputs.</summary>
+public sealed class GenerateApiRequest
+{
+    public string Mode { get; set; } = "sol";
+    public string? ImagePath { get; set; }
+    public string? AudioPath { get; set; }
+    public string? Audio2Path { get; set; }
+    public string? BaseVideoPath { get; set; }
+    public double BaseClipSec { get; set; } = 8.0;
+    public int Width { get; set; } = 480;
+    public int Height { get; set; } = 832;
+    public long Seed { get; set; } = 42;
+    public bool Dual { get; set; }
+    public bool UseBypassLora { get; set; } = true;
+    public bool EnableSrAfter { get; set; }
+    public int OverlapFrames { get; set; } = 13;
+    public double SolTau { get; set; } = 1.3;
+    public bool DryRun { get; set; } = true;
+
+    public LcatGenerateRequest ToNative(string outputPath) => new()
+    {
+        Mode = Mode, ImagePath = ImagePath, AudioPath = AudioPath,
+        Audio2Path = Audio2Path, BaseVideoPath = BaseVideoPath,
+        BaseClipSec = BaseClipSec, Width = Width, Height = Height, Seed = Seed,
+        Dual = Dual, UseBypassLora = UseBypassLora, EnableSrAfter = EnableSrAfter,
+        OverlapFrames = OverlapFrames, SolTau = SolTau,
+        OutputPath = outputPath, DryRun = DryRun
+    };
+}
+
+public sealed class JobProgressView
+{
+    [JsonPropertyName("phase")] public string Phase { get; set; } = "";
+    [JsonPropertyName("completed")] public int Completed { get; set; }
+    [JsonPropertyName("total")] public int Total { get; set; }
+    [JsonPropertyName("fraction")] public double Fraction { get; set; }
+    [JsonPropertyName("overall")] public double Overall { get; set; }
+    [JsonPropertyName("elapsedMs")] public long ElapsedMs { get; set; }
+    [JsonPropertyName("etaMs")] public long? EtaMs { get; set; }
+}
+
+public sealed class JobView
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";  // queued/running/completed/failed/cancelled
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "";
+    [JsonPropertyName("request")] public GenerateApiRequest Request { get; set; } = new();
+    [JsonPropertyName("createdAt")] public string CreatedAt { get; set; } = "";
+    [JsonPropertyName("startedAt")] public string? StartedAt { get; set; }
+    [JsonPropertyName("finishedAt")] public string? FinishedAt { get; set; }
+    [JsonPropertyName("progress")] public JobProgressView Progress { get; set; } = new();
+    [JsonPropertyName("result")] public object? Result { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+    [JsonPropertyName("videoUrl")] public string? VideoUrl { get; set; }
+    [JsonPropertyName("log")] public List<string> Log { get; set; } = [];
+    [JsonPropertyName("queuePosition")] public int QueuePosition { get; set; }
+}
+
+public sealed class JobSummary
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "";
+    [JsonPropertyName("createdAt")] public string CreatedAt { get; set; } = "";
+    [JsonPropertyName("videoUrl")] public string? VideoUrl { get; set; }
+}
+
+public sealed class UploadResponse
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("url")] public string Url { get; set; } = "";
+}
+
+public sealed class ConfigResponse
+{
+    [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("abi")] public int Abi { get; set; }
+    [JsonPropertyName("modes")] public string[] Modes { get; set; } = [];
+    [JsonPropertyName("resolutions")] public object[] Resolutions { get; set; } = [];
+    [JsonPropertyName("dry_run_default")] public bool DryRunDefault { get; set; }
+    [JsonPropertyName("engine_kernels_available")] public bool EngineKernelsAvailable { get; set; }
+}
+
+public sealed class StatusResponse
+{
+    [JsonPropertyName("device")] public object Device { get; set; } = new();
+    [JsonPropertyName("models")] public object Models { get; set; } = new();
+    [JsonPropertyName("pipeline")] public object Pipeline { get; set; } = new();
+    [JsonPropertyName("busy")] public bool Busy { get; set; }
+}

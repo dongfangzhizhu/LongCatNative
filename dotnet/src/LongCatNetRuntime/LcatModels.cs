@@ -1,0 +1,136 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace LongCatNetRuntime;
+
+/// <summary>Native runtime creation options.</summary>
+public sealed class LcatRuntimeOptions
+{
+    public string? ModelDir { get; init; }
+    public string? MuseTalkDir { get; init; }
+    public string? WorkDir { get; init; }
+    public string? Ffmpeg { get; init; }
+    public string Device { get; init; } = "cuda";
+    public bool Verbose { get; init; }
+
+    public string ToJson()
+    {
+        var d = new Dictionary<string, object?> { ["device"] = Device, ["verbose"] = Verbose };
+        if (!string.IsNullOrWhiteSpace(ModelDir)) d["model_dir"] = ModelDir;
+        if (!string.IsNullOrWhiteSpace(MuseTalkDir)) d["musetalk_dir"] = MuseTalkDir;
+        if (!string.IsNullOrWhiteSpace(WorkDir)) d["work_dir"] = WorkDir;
+        if (!string.IsNullOrWhiteSpace(Ffmpeg)) d["ffmpeg"] = Ffmpeg;
+        return JsonSerializer.Serialize(d, JsonOpts);
+    }
+
+    internal static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+}
+
+/// <summary>One generation request; field names match webui_fast.py.</summary>
+public sealed class LcatGenerateRequest
+{
+    public string Mode { get; set; } = "sol";           // premium | sol | lowres_sr | schema_a
+    public string? ImagePath { get; set; }
+    public string? AudioPath { get; set; }
+    public string? Audio2Path { get; set; }
+    public string? BaseVideoPath { get; set; }
+    public double BaseClipSec { get; set; } = 8.0;
+    public int Width { get; set; } = 480;
+    public int Height { get; set; } = 832;
+    public long Seed { get; set; } = 42;
+    public bool Dual { get; set; }
+    public bool UseBypassLora { get; set; } = true;
+    public bool EnableSrAfter { get; set; }
+    public int OverlapFrames { get; set; } = 13;
+    public double SolTau { get; set; } = 1.3;
+    public double SolStartPercent { get; set; } = 0.15;
+    public string? OutputPath { get; set; }
+    public bool DryRun { get; set; }
+
+    public string ToJson()
+    {
+        var d = new Dictionary<string, object?>
+        {
+            ["mode"] = Mode,
+            ["width"] = Width,
+            ["height"] = Height,
+            ["seed"] = Seed,
+            ["dual"] = Dual,
+            ["use_bypass_lora"] = UseBypassLora,
+            ["enable_sr_after"] = EnableSrAfter,
+            ["base_clip_sec"] = BaseClipSec,
+            ["overlap_frames"] = OverlapFrames,
+            ["sol_tau"] = SolTau,
+            ["sol_start_percent"] = SolStartPercent,
+            ["dry_run"] = DryRun
+        };
+        if (ImagePath is not null) d["image_path"] = ImagePath;
+        if (AudioPath is not null) d["audio_path"] = AudioPath;
+        if (Audio2Path is not null) d["audio2_path"] = Audio2Path;
+        if (BaseVideoPath is not null) d["base_video_path"] = BaseVideoPath;
+        if (OutputPath is not null) d["output_path"] = OutputPath;
+        return JsonSerializer.Serialize(d, LcatRuntimeOptions.JsonOpts);
+    }
+}
+
+/// <summary>Result returned by <c>LcatRuntime.Generate</c>.</summary>
+public sealed class LcatGenerateResult
+{
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "";
+    [JsonPropertyName("output")] public string Output { get; set; } = "";
+    [JsonPropertyName("width")] public int Width { get; set; }
+    [JsonPropertyName("height")] public int Height { get; set; }
+    [JsonPropertyName("seed")] public long Seed { get; set; }
+    [JsonPropertyName("elapsed_ms")] public double ElapsedMs { get; set; }
+    [JsonPropertyName("bytes")] public long Bytes { get; set; }
+    [JsonPropertyName("content_type")] public string ContentType { get; set; } = "";
+    [JsonPropertyName("dry_run")] public bool DryRun { get; set; }
+    [JsonPropertyName("stages")] public List<LcatStage> Stages { get; set; } = new();
+    [JsonPropertyName("todo")] public List<LcatTodo> Todo { get; set; } = new();
+
+    [JsonIgnore] public string RawJson { get; private set; } = "";
+
+    public static LcatGenerateResult Parse(string json)
+    {
+        var result = JsonSerializer.Deserialize<LcatGenerateResult>(json, JsonOpts)
+                     ?? throw new LcatRuntimeException("empty generate result");
+        result.RawJson = json;
+        return result;
+    }
+
+    internal static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+}
+
+public sealed class LcatStage
+{
+    [JsonPropertyName("phase")] public string Phase { get; set; } = "";
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("weight")] public double Weight { get; set; }
+    [JsonPropertyName("engine_call")] public string EngineCall { get; set; } = "";
+    [JsonPropertyName("params")] public JsonElement Params { get; set; }
+}
+
+public sealed class LcatTodo
+{
+    [JsonPropertyName("op")] public string Op { get; set; } = "";
+    [JsonPropertyName("why")] public string Why { get; set; } = "";
+}
+
+/// <summary>A progress update from a native stage callback.</summary>
+public readonly record struct LcatProgress(string Phase, int Completed, int Total)
+{
+    public double Fraction => Total > 0
+        ? Math.Clamp(Completed / (double)Total, 0.0, 1.0)
+        : 0.0;
+}
+
+/// <summary>ffprobe result (kept as raw JSON so callers can pick fields).</summary>
+public sealed record LcatMediaInfo(string RawJson);

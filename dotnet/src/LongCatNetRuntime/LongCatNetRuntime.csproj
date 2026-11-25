@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <LangVersion>latest</LangVersion>
+    <PackageId>LongCatNetRuntime</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>LongCatNative</Authors>
+    <Description>Python-free .NET P/Invoke wrapper for the LongCat 1.6 Avatar native runtime (lcatrt).</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>PACKAGE.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <Deterministic>true</Deterministic>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)..\..\..\dist\nuget</PackageOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="PACKAGE.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\..\include\lcatrt.h" Pack="true" PackagePath="build\native\include\lcatrt.h" Visible="false" />
+    <None Include="..\..\..\dist\win-x64\lcatrt.dll" Pack="true" PackagePath="runtimes\win-x64\native\lcatrt.dll" Visible="false" Condition="Exists('..\..\..\dist\win-x64\lcatrt.dll')" />
+    <None Include="..\..\..\dist\linux-x64\liblcatrt.so" Pack="true" PackagePath="runtimes\linux-x64\native\liblcatrt.so" Visible="false" Condition="Exists('..\..\..\dist\linux-x64\liblcatrt.so')" />
+  </ItemGroup>
+
+</Project>

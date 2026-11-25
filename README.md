@@ -1,0 +1,151 @@
+# LongCatNative (`lcatrt`)
+
+参照 [`h3-dotnet-runtime`](../h3-dotnet-runtime) 的架构，把 `ComfyUI_LongCat-Video-Avatar`
+重新实现为 **不依赖 Python 的原生 C 动态库 + .NET P/Invoke 封装 + ASP.NET Core WebUI**。
+
+```
+浏览器 ──HTTP──▶ ASP.NET Core WebUI ──P/Invoke──▶ lcatrt.dll / liblcatrt.so ──▶ CUDA / FFmpeg
+              (四模式表单/作业队列)   (JSON ABI)   (C11, 无 Python/PyTorch/Gradio)
+```
+
+## ⚠️ 交付边界（务必先读）
+
+本项目**目前是一个可运行、可编译、跨平台的原生运行时骨架**，不是端到端出片的成品。
+
+| 层 | 状态 |
+|---|---|
+| C ABI (`include/lcatrt.h`) | ✅ 完成，稳定 JSON 契约 |
+| 跨平台构建（Win MSVC/MinGW + Linux gcc） | ✅ 双平台实测编译 + smoke 通过 |
+| 生命周期 / 设备发现（nvidia-smi） | ✅ 真实可用（实测识别 RTX 4090 24GB） |
+| safetensors 头部解析 / 权重清单 | ✅ 真实可用（实测列出 15.97GB 主模型等 9 项） |
+| FFmpeg 探测 / 24kHz 音频裁剪 | ✅ 真实可用 |
+| 四模式阶段编排 + 进度回调 + 取消 | ✅ 真实可用（dry-run） |
+| .NET P/Invoke 封装（SafeHandle/async） | ✅ 完成，smoke 通过 |
+| WebUI（对齐 Gradio 四模式六分辨率） | ✅ 完成，HTTP 全流程验证通过 |
+| **DiT / UMT5 / Whisper / Wan VAE 推理** | ❌ **TODO**（见 `docs/ENGINE_TODO.md`） |
+| **MuseTalk UNet / RealESRGAN 推理** | ❌ **TODO** |
+
+**关键点**：`Generate(dry_run=false)` 在遇到引擎算子阶段时会**明确返回 `UNSUPPORTED`**
+并指出缺失的内核，绝不伪造视频。这是"完全 Python-free 深度"目标下的诚实中间态 ——
+把 h3 那样的 13.6B int8-convrot DiT + 三个编码器 + VAE + MuseTalk + 超分完整移植到 C/CUDA
+是数人月的核心算子工程，本次先交付可扩展的完整外壳与算子契约。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `include/lcatrt.h` | 稳定 C ABI：JSON 进/出、进度回调、取消、媒体工具 |
+| `src/` | ABI 实现、模型发现、设备查询、FFmpeg 工具、流水线规划 |
+| `native/engine/lcat_engine.h` | **算子契约**：DiT/编码器/VAE/超分/基础 kernel 的函数表 |
+| `native/engine/lcat_engine.c` | 算子 TODO 清单（诚实标注） |
+| `native/third_party/cJSON` | MIT 许可 JSON 库 |
+| `dotnet/src/LongCatNetRuntime` | P/Invoke 封装 + NuGet 包 |
+| `dotnet/src/LongCatNetRuntime.WebUI` | ASP.NET Core WebUI + 原生 JS 前端 |
+| `scripts/` | Windows / Linux 构建与启动脚本 |
+| `dist/win-x64`, `dist/linux-x64` | 平台原生产物 |
+
+## 快速开始
+
+### Windows
+
+```bat
+scripts\build.cmd
+scripts\run-webui.cmd
+```
+
+### Linux / WSL
+
+```bash
+bash scripts/build.sh
+bash scripts/run-webui.sh
+```
+
+WebUI 默认 `http://127.0.0.1:7868/`。命令行参数：`--port`、`--host`、`--model-dir`、
+`--musetalk-dir`、`--work-dir`、`--ffmpeg`。
+
+### 权重发现
+
+默认查找 `C:/AI_Models/LongCat`，缺失时回退到
+`D:/AI/convert/digitalhuman/ComfyUI_LongCat-Video-Avatar/ComfyUI/models`。
+可用 `--model-dir` 或环境变量 `LCATRT_MODEL_DIR` 覆盖。必需组件：
+
+```
+diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors   15.9 GB
+text_encoders/umt5_xxl_int8_convrot.safetensors                 5.3 GB
+audio_encoders/whisper_large_v3_encoder_fp16.safetensors         1.2 GB
+loras/longcat-avatar-1.6_{dmd,opsd}_lora_rank128_bf16           各 1.2 GB
+vae/wan_2.1_vae.safetensors                                      243 MB
+```
+
+运行时会逐项打印解析路径与大小。MuseTalk 与 RealESRGAN 模型用各自目录。
+
+## WebUI（对齐现有 Gradio）
+
+四模式（与 `webui_fast.py` 一一对应）：
+
+1. 模式 1：LongCat 1.6 顶配画质（8 步 Dense）
+2. 模式 2：LongCat 1.6 均衡加速（8 步 + sol_attn）
+3. 模式 3：低分极速 + 2× 超分（自动降 384×672 / 672×384）
+4. 模式 4：极速口播（LongCat 短底片 + MuseTalk 1.5）
+
+六分辨率、种子、Bypass LoRA、2× 超分、方案 A 底片复用/时长、双人双音频、
+日志区全部对齐。同时具备 h3 风格的作业队列、进度/ETA、取消、历史、上传 API。
+
+### JSON API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health`、`/api/config`、`/api/status` | 健康/配置/设备+模型+流水线 |
+| POST | `/api/generate` | 入队，返回 `JobView`（202） |
+| GET | `/api/jobs`、`/api/jobs/{id}` | 作业列表/详情（进度、日志、阶段） |
+| POST | `/api/jobs/{id}/cancel` | 取消 |
+| GET | `/api/history` | 历史（最多 60 条） |
+| POST | `/api/upload` | 上传参考图/音频/底片（≤512MB） |
+| POST | `/api/media/probe` | ffprobe 媒体信息 |
+
+## C ABI 用法
+
+```c
+lcatrt_handle *h = NULL;
+lcatrt_create("{\"work_dir\":\"./work\"}", &h, err, sizeof(err));
+char *dev = lcatrt_device_info(h);   // 真实 GPU 信息
+char *mdl = lcatrt_model_info(h);    // 权重清单
+char *plan = lcatrt_pipeline_info(h);// 四模式阶段计划
+lcatrt_callbacks cb = {on_progress, NULL, NULL};
+char *out = NULL;
+lcatrt_generate(h, "{\"mode\":\"sol\",\"dry_run\":true}", &cb, &out);
+lcatrt_free_string(out); lcatrt_free_string(plan);
+lcatrt_destroy(h);
+```
+
+## .NET 用法
+
+```csharp
+using var rt = LcatRuntime.Create(new LcatRuntimeOptions { WorkDir = "./work" });
+Console.WriteLine(rt.DeviceInfoJson);
+var progress = new Progress<LcatProgress>(p => Console.WriteLine($"{p.Phase} {p.Completed}/{p.Total}"));
+var result = await rt.GenerateAsync(new LcatGenerateRequest
+{
+    Mode = "schema_a", Width = 480, Height = 832,
+    AudioPath = "speech.wav", DryRun = true
+}, progress);
+Console.WriteLine(result.RawJson);   // 含 stages / todo
+```
+
+原生库查找顺序：`LCATRT_NATIVE_DIR` → 程序目录 → `runtimes/<rid>/native/` →
+上级 `dist/<rid>/` → CWD → 系统加载器。
+
+## 验证记录
+
+- Windows（MinGW-w64 + Ninja）：`lcatrt.dll` / smoke `ALL PASS`
+- Linux（WSL Debian + gcc）：`liblcatrt.so` / smoke `ALL PASS`
+- .NET：`LongCatSmoke` `DOTNET SMOKE ALL PASS`（含 P/Invoke 进度回调 + 诚实 TODO）
+- WebUI：`/`、`/app.css` 200；`/api/config`、`/api/status` 正常；
+  POST `/api/generate` → 作业完成 → 阶段计划/日志/历史全部正确
+
+## 许可与来源
+
+- 本项目代码：Apache-2.0
+- `native/third_party/cJSON.c/.h`：MIT（来自 h3-dotnet-runtime 的 vendored 副本）
+- 架构参考：`h3-dotnet-runtime`；功能参考：`ComfyUI_LongCat-Video-Avatar`
+- 模型权重不在仓库中，遵循各自上游许可

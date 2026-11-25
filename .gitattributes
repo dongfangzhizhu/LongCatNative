@@ -1,0 +1,18 @@
+# Normalize text files to LF in the repository; check out with native endings.
+* text=auto eol=crlf
+
+# Scripts must keep LF on Linux/WSL.
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.cs text eol=crlf
+*.c text eol=crlf
+*.h text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.dll binary
+*.so binary
+*.pdb binary
+*.exe binary
+*.nupkg binary

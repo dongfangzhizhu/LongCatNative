@@ -49,6 +49,8 @@ int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
 /* Elementwise gated GELU: out = gelu_tanh(a) * b. */
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out);
+/* Exact elementwise GELU used by Whisper: 0.5*x*(1+erf(x/sqrt(2))). */
+int lcat_cuda_gelu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
 
 /* --- LongCat DiT primitives --------------------------------------------- */
 /* LayerNorm over the last dimension. gain/bias may be NULL (no affine). */

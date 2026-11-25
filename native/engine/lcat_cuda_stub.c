@@ -50,6 +50,9 @@ int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     (void)a; (void)b; (void)out; return 0;
 }
+int lcat_cuda_gelu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
+    (void)x; (void)out; return 0;
+}
 
 int lcat_cuda_layernorm_f32(const lcat_f32_tensor *x, const float *gain,
                             const float *bias, float eps, lcat_f32_tensor *out) {

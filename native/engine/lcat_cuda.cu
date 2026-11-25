@@ -653,6 +653,34 @@ __global__ void lcat_gelu_mul_kernel(const float *a, const float *b,
     out[i] = gelu * b[i];
 }
 
+__global__ void lcat_gelu_kernel(const float *x, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    /* erff keeps Whisper's exact GELU close to PyTorch's F.gelu; the tanh
+     * approximation used by lcat_gelu_mul_kernel is noticeably different. */
+    out[i] = 0.5f * x[i] * (1.0f + erff(x[i] * 0.7071067811865476f));
+}
+
+int lcat_cuda_gelu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
+    if (!x || !out || !x->data) return 0;
+    size_t n = 1;
+    for (int i = 0; i < x->ndim && i < 4; ++i) n *= (size_t)x->shape[i];
+    if (!n || n > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, x->ndim, x->shape, n)) return 0;
+    float *d_x = NULL, *d_o = NULL;
+    if (!upload_array(x->data, n, &d_x)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, n * sizeof(float)));
+    lcat_gelu_kernel<<<(int)((n + 255) / 256), 256>>>(d_x, d_o, (int)n);
+    if (!finish_kernel() || !download_output(d_o, out, n)) goto fail;
+    cudaFree(d_x); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_x); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}
+
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     if (!a || !b || !out || !a->data || !b->data) return 0;

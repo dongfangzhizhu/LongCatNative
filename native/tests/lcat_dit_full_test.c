@@ -1,0 +1,121 @@
+/* H3 smoke: full two-stream LongCat DiT forward on real weights.
+ *
+ * Usage: lcat_dit_full_test [model] [layers]
+ *   layers defaults to 2 (a full 48-layer pass streams ~53 GB of weights and
+ *   takes minutes; pass 48 for the complete graph).
+ *
+ * Verifies patch embedding -> cond/noise streams -> N blocks -> head produce a
+ * correctly shaped, finite noise prediction at [16, T, H, W], and that the
+ * condition K/V cache yields identical output on a repeated forward.
+ */
+#include "lcat_cuda.h"
+#include "lcat_dit.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* minimal latent: T=2 frames of 2x2, patch_size (1,2,2) -> 1 token/frame.
+ * One condition frame + one noise frame, so cond_len=1, noise_len=1. */
+#define T_FRAMES 2
+#define LAT_H 2
+#define LAT_W 2
+#define CTX_TOKENS 4
+
+static double tensor_rms(const lcat_f32_tensor *t) {
+    double ss = 0.0;
+    for (int64_t i = 0; i < t->shape[0] * t->shape[1] * (t->ndim > 2 ? t->shape[2] : 1) *
+                           (t->ndim > 3 ? t->shape[3] : 1); ++i)
+        ss += (double)t->data[i] * t->data[i];
+    return sqrt(ss);
+}
+
+int main(int argc, char **argv) {
+    const char *model = argc > 1 ? argv[1]
+        : "C:/AI_Models/LongCat/diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors";
+    int layers = argc > 2 ? atoi(argv[2]) : 2;
+    if (layers < 1 || layers > 48) layers = 2;
+    printf("lcatrt H3 full DiT test\n  model: %s\n  layers: %d\n", model, layers);
+    if (!lcat_cuda_build_enabled()) {
+        printf("SKIP: full DiT requires a CUDA build.\n");
+        return 0;
+    }
+
+    lcat_f32_tensor x = {0}, cond = {0}, context = {0}, out = {0}, out2 = {0};
+    x.ndim = 4; x.shape[0] = 16; x.shape[1] = T_FRAMES; x.shape[2] = LAT_H; x.shape[3] = LAT_W;
+    x.data = (float *)malloc(sizeof(float) * 16 * T_FRAMES * LAT_H * LAT_W);
+    for (int64_t i = 0; i < 16 * T_FRAMES * LAT_H * LAT_W; ++i)
+        x.data[i] = 0.1f * (float)((i * 13) % 21 - 10) / 10.0f;
+
+    /* one clean condition frame */
+    cond.ndim = 4; cond.shape[0] = 16; cond.shape[1] = 1; cond.shape[2] = LAT_H; cond.shape[3] = LAT_W;
+    cond.data = (float *)malloc(sizeof(float) * 16 * LAT_H * LAT_W);
+    for (int64_t i = 0; i < 16 * LAT_H * LAT_W; ++i)
+        cond.data[i] = 0.05f * (float)((i * 7) % 11 - 5) / 5.0f;
+
+    context.ndim = 2; context.shape[0] = CTX_TOKENS; context.shape[1] = 4096;
+    context.data = (float *)malloc(sizeof(float) * CTX_TOKENS * 4096);
+    for (int64_t i = 0; i < CTX_TOKENS * 4096; ++i)
+        context.data[i] = 0.01f * (float)((i * 17) % 97 - 48) / 48.0f;
+
+    lcat_dit_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.num_layers = layers;
+    opts.ffn_chunk = 8192;
+
+    /* condition K/V cache: first call populates, second reuses */
+    lcat_dit_cond_cache cache;
+    memset(&cache, 0, sizeof(cache));
+    if (!lcat_dit_cache_init(&cache, layers, 1)) {
+        printf("FAIL cache init\n"); return 1;
+    }
+    opts.cond_cache = &cache;
+
+    { const char *dd = getenv("LCAT_DIT_DUMP");
+      if (dd) { char pth[512];
+        snprintf(pth,sizeof(pth),"%s/test_x.bin",dd); FILE*f=fopen(pth,"wb"); if(f){fwrite(x.data,sizeof(float),16*T_FRAMES*LAT_H*LAT_W,f);fclose(f);}
+        snprintf(pth,sizeof(pth),"%s/test_cond.bin",dd); f=fopen(pth,"wb"); if(f){fwrite(cond.data,sizeof(float),16*LAT_H*LAT_W,f);fclose(f);} } }
+
+    char error[1024];
+    int ok = lcat_dit_forward(model, &x, 1.0f, &context, &cond, NULL,
+                              &opts, &out, error, sizeof(error));
+    if (!ok) { printf("FAIL forward: %s\n", error); lcat_dit_cache_free(&cache); return 1; }
+
+    int shape_ok = out.ndim == 4 && out.shape[0] == 16 &&
+                   out.shape[1] == T_FRAMES && out.shape[2] == LAT_H && out.shape[3] == LAT_W;
+    int finite = 1, nonzero = 0;
+    int64_t n = 16 * T_FRAMES * LAT_H * LAT_W;
+    for (int64_t i = 0; i < n; ++i) {
+        if (!isfinite(out.data[i])) { finite = 0; break; }
+        if (fabsf(out.data[i]) > 1e-10f) nonzero++;
+    }
+    printf("  output shape [%lld,%lld,%lld,%lld] finite=%d nonzero=%lld rms=%.6f\n",
+           (long long)out.shape[0], (long long)out.shape[1],
+           (long long)out.shape[2], (long long)out.shape[3],
+           finite, (long long)nonzero, tensor_rms(&out));
+    if (!shape_ok || !finite || nonzero == 0) {
+        printf("FAILED\n"); return 1;
+    }
+
+    /* second call reuses the cache -> output should be identical */
+    ok = lcat_dit_forward(model, &x, 1.0f, &context, &cond, NULL,
+                          &opts, &out2, error, sizeof(error));
+    if (!ok) { printf("FAIL cached forward: %s\n", error); lcat_dit_cache_free(&cache); return 1; }
+    if (!cache.filled) { printf("FAIL cache not filled\n"); lcat_dit_cache_free(&cache); return 1; }
+    double max_diff = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        double d = fabs((double)out.data[i] - (double)out2.data[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    printf("  cond cache reuse max abs diff = %.3g (filled=%d)\n", max_diff, cache.filled);
+    /* Cache reuses post-RoPE K/V from step 1; outputs should match closely. */
+    int cache_ok = max_diff < 1e-3;
+    lcat_dit_cache_free(&cache);
+
+    lcat_f32_free(&x); lcat_f32_free(&cond); lcat_f32_free(&context);
+    lcat_f32_free(&out); lcat_f32_free(&out2);
+    int pass = shape_ok && finite && nonzero > 0 && cache_ok;
+    printf("\n%s\n", pass ? "ALL PASS" : "FAILED");
+    return pass ? 0 : 1;
+}

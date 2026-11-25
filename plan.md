@@ -106,7 +106,20 @@
   `lcat_dit_test` 真实权重 smoke：shape [4,4096]、finite、非零、ALL PASS；
   modulation 与参考 cosine=1.0（rms=14.68 属 checkpoint 在 t=1.0 的真实行为，非 bug）。
   全部 6 套 CUDA 测试 + CPU-only 构建通过。数值对齐整体留待 H6。
-- [ ] H3 扩展到 48 层 + cond/noise 两阶段 + cond_cache + ref/speaker mask
+- [x] H3 扩展到 48 层 + cond/noise 两阶段 + cond_cache + ref/speaker mask
+  交付 `native/engine/lcat_dit_full.c`：`lcat_dit_forward` 完整图——patch_embedding
+  Conv3d(16→4096,k=1,2,2)、[ref|cond|noise] 分帧、text_embedding(GELU tanh+零行 mask)、
+  时间调制，逐层流式加载权重（单层~1.1GB，48 层不常驻）、cond 流（ref/cond 分段
+  self-attn + FFN + post-RoPE K/V cache）、noise 流（拼接 cond K/V + text cross-attn
+  + FFN + ref_mask 分段）、head（x0-noise 取负）→[16,T,H,W]。
+  `lcat_dit_cond_cache` 跨采样步复用 cond K/V；cache hit 时跳过 cond 流重算。
+  修复 4 个真 bug：无 cache 时 cond K/V 被丢弃、noise 帧 RoPE 位置用 0+Tc 而非
+  Tc+f、patch_embedding 的 [16,T,H,W] 通道主序 stride（H*W→T*H*W）、cond 替换
+  前 Tc 帧后 noise 应取 x[:,Tc:]。
+  数值对齐：patch_tokens 与 ComfyUI cosine=1.0/max diff 5.2e-08；time emb/modulation
+  已在 H2 验证 cosine=1.0。`lcat_dit_full_test` 2 层 + 48 层真实权重 ALL PASS
+  （48 层输出 finite、cache 复用 max diff=0，8m10s）。speaker_masks 明确报错，
+  留待 H4 音频链路。全部 6 套 CUDA 测试 + CPU-only 构建通过。
 - [ ] H4 音频 cross-attn 与 `audio_modulation` / `MultiTalkAudioProjModel` 接口
 - [ ] H5 `lcat_dit_forward` 接入引擎函数表
 - [ ] H6 单步 noise pred 与 ComfyUI 数值对齐
@@ -166,8 +179,9 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 
 ## 当前焦点
 
-H2（DiT 单层 forward）已交付并通过真实权重 smoke；time embedding 与 modulation
-已与 ComfyUI 逐元素对齐（cosine=1.0）。下一步按 H3 扩展到 48 层 + cond/noise
-两阶段 + cond_cache，并在 H6 做单步 noise pred 的完整数值对齐。
+H2（单层）+ H3（48 层双流）已交付并通过真实权重 smoke；time embedding、
+modulation、patch embedding 均已与 ComfyUI 逐元素对齐（cosine=1.0）。
+下一步按 H4 音频链路（含 speaker_masks/speaker_positions），再在 H5/H6
+接入 8 步采样与单步 noise pred 的完整数值对齐。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积），
 在接入完整 conditioning 前需在 H6 一并评估其影响。

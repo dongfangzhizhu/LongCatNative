@@ -41,6 +41,63 @@ int lcat_dit_block_forward(const char *model_path, int layer,
                            lcat_f32_tensor *out,
                            char *error, size_t error_size);
 
+/* --- H3: full 48-layer two-stream forward ------------------------------- */
+/* Cache of condition-stream K/V, reused across sampling steps. The clean
+ * condition frames are computed once at t=0 and stay constant, so their
+ * self-attention keys/values can be cached for the whole sampling run.
+ * All tensors are [cond_len, heads, head_dim] = [cond_len, 32, 128]. */
+typedef struct {
+    lcat_f32_tensor *k;        /* array of num_layers tensors, NULL if unfilled */
+    lcat_f32_tensor *v;
+    int num_layers;
+    int cond_len;
+    int filled;                /* 1 once all layers have been written */
+} lcat_dit_cond_cache;
+
+int lcat_dit_cache_init(lcat_dit_cond_cache *cache, int num_layers, int cond_len);
+void lcat_dit_cache_free(lcat_dit_cond_cache *cache);
+
+/* Options for lcat_dit_forward. Zero-initialise for sensible defaults. */
+typedef struct {
+    int num_layers;        /* 1..48, 0 means 48 */
+    int ref_len;           /* number of leading reference frames (0 or 1) */
+    int ref_frame_index;   /* temporal slot of the reference frame (default 10) */
+    int ref_mask_range;    /* >0 enables ref_mask (start/end around ref slot) */
+    int ffn_chunk;         /* token chunk for SwiGLU, 0 means 8192 */
+    /* speaker_masks: [speakers, T_noise] row-major floats; NULL disables
+     * speaker-conditioned RoPE (audio chain, H4). */
+    const float *speaker_masks;
+    int num_speakers;
+    /* When non-NULL, condition K/V are read from / written to this cache.
+     * Pass the same cache across all 8 sampling steps. */
+    lcat_dit_cond_cache *cond_cache;
+} lcat_dit_options;
+
+/* Full LongCat DiT forward (single batch item, B=1).
+ *
+ * x:        [16, T, H, W] noisy latent, H/W must be even (patch_size 1,2,2)
+ * timestep: flow-matching sigma (condition frames are always t=0)
+ * context:  [ctx, 4096] text conditioning from UMT5 + text_embedding
+ * cond:     optional [16, Tc, H, W] clean condition latents (replace leading
+ *           Tc frames of x); num_cond_latents = cond ? Tc : 0
+ * ref:      optional [16, 1, H, W] identity reference frame (prepended)
+ * out:      [16, T_out, H, W] malloc'd noise prediction, where
+ *           T_out = T - num_cond_latents (LongCat only predicts noisy frames)
+ *
+ * Implements the complete graph: patch_embedding -> [cond|noise] tokens ->
+ * time/text embedding -> 48 blocks (cond stream with per-block K/V cache,
+ * noise stream with cond K/V + text cross-attn + FFN) -> head (x0-noise).
+ * Requires a CUDA build. */
+int lcat_dit_forward(const char *model_path,
+                     const lcat_f32_tensor *x,
+                     float timestep,
+                     const lcat_f32_tensor *context,
+                     const lcat_f32_tensor *cond,
+                     const lcat_f32_tensor *ref,
+                     const lcat_dit_options *opts,
+                     lcat_f32_tensor *out,
+                     char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

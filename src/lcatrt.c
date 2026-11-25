@@ -177,6 +177,7 @@ typedef struct {
     char output_path[1400];
     int64_t bytes;
     cJSON *phases;
+    cJSON *vram_plan;     /* K6 residency budget, also emitted in result JSON */
 } gen_job;
 
 static void gen_progress(gen_job *job, const char *phase, int done, int total) {
@@ -212,6 +213,49 @@ static void k5_phase(gen_job *job, const char *phase, double at_ms) {
     cJSON_AddStringToObject(p, "phase", phase);
     cJSON_AddNumberToObject(p, "at_ms", at_ms);
     cJSON_AddItemToArray(job->phases, p);
+}
+
+/* --- K6: 24 GB residency plan ------------------------------------------- */
+/* The DiT base is the 15-16 GB resident working set. The Wan2.1 VAE expands
+ * to roughly 9.5 GB of runtime tensors; ComfyUI also needs activation
+ * headroom. Both together cannot fit a 24 GB card, so the VAE decoder is
+ * loaded only around decode and released before the next sampling segment. */
+#define K6_VAE_RUNTIME_MB 9728.0
+#define K6_HEADROOM_MB    2048.0
+
+static cJSON *k6_vram_plan(lcatrt_handle *h, char *error, size_t error_size) {
+    cJSON *dev = lcat_device_json(h);
+    cJSON *plan = cJSON_CreateObject();
+    cJSON *total = dev ? cJSON_GetObjectItemCaseSensitive(dev, "vram_total_mb") : NULL;
+    double budget_mb = (dev && cJSON_IsNumber(total)) ? total->valuedouble : 0.0;
+    double dit_mb = (double)h->models.diffusion.bytes / 1048576.0;
+    double simultaneous_mb = dit_mb + K6_VAE_RUNTIME_MB + K6_HEADROOM_MB;
+    double peak_mb = dit_mb + K6_HEADROOM_MB;
+    int exclusive = simultaneous_mb > budget_mb;
+
+    cJSON_AddStringToObject(plan, "strategy", "dit_streaming_vae_ephemeral");
+    cJSON_AddBoolToObject(plan, "exclusive_required", exclusive);
+    cJSON_AddNumberToObject(plan, "budget_mb", budget_mb);
+    cJSON_AddNumberToObject(plan, "dit_resident_mb", dit_mb);
+    cJSON_AddNumberToObject(plan, "vae_runtime_mb", K6_VAE_RUNTIME_MB);
+    cJSON_AddNumberToObject(plan, "simultaneous_mb", simultaneous_mb);
+    cJSON_AddNumberToObject(plan, "peak_resident_mb", peak_mb);
+    cJSON_AddStringToObject(plan, "vae_lifetime",
+        "loaded after sampling, freed before the next segment");
+    cJSON_AddStringToObject(plan, "note",
+        "DiT layers and UMT5/Whisper weights are streamed from safetensors; "
+        "the Wan2.1 VAE decoder never co-resides with the DiT working set.");
+    if (budget_mb > 0.0 && peak_mb > budget_mb) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "VRAM plan exceeds %0.0f MB budget: peak %.0f MB",
+                     budget_mb, peak_mb);
+        cJSON_Delete(dev);
+        cJSON_Delete(plan);
+        return NULL;
+    }
+    cJSON_Delete(dev);
+    return plan;
 }
 
 static uint64_t k5_rng_next(uint64_t *state) {
@@ -364,6 +408,9 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         !h->models.audio_encoder.present || !h->models.vae.present)
         return k5_fail(job, LCATRT_ERR_MODEL,
                        "modes 1/2 need diffusion/text/audio/VAE weights; run model_info first");
+    job->vram_plan = k6_vram_plan(h, job->error, sizeof(job->error));
+    if (!job->vram_plan) return LCATRT_ERR_OUT_OF_MEMORY;
+    k5_phase(job, "vram_plan", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
 
     /* The default prompt tokenises to 154 ids; SentencePiece Viterbi needs a
      * buffer at least as long as the tokenised text. */
@@ -460,9 +507,6 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         status = k5_fail(job, LCATRT_ERR_GENERATE, "empty segment schedule");
         goto cleanup;
     }
-    decoder = lcat_wan21_vae_decoder_load(h->models.vae.path,
-                                          job->error, sizeof(job->error));
-    if (!decoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
     segments = (const float **)calloc((size_t)sched.count, sizeof(float *));
     stitched = (float *)malloc((size_t)sched.total_frames * 3 *
                                (size_t)width * (size_t)height * sizeof(float));
@@ -529,6 +573,15 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         }
         gen_progress(job, "sample_segment", 100, 100);
 
+        /* K6: the VAE working set is loaded only after DiT sampling has fully
+         * released the sampler scratch, and freed before the next segment. */
+        gen_progress(job, "vae_load", 0, 100);
+        decoder = lcat_wan21_vae_decoder_load(h->models.vae.path,
+                                              job->error, sizeof(job->error));
+        if (!decoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
+        gen_progress(job, "vae_load", 100, 100);
+        k5_phase(job, "vae_load", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+
         frame_elems = 3 * (size_t)width * (size_t)height;
         seg_rgb = (float *)malloc(frame_elems * (size_t)dec_frames * sizeof(float));
         trimmed = (float *)malloc(frame_elems * (size_t)frames * sizeof(float));
@@ -539,6 +592,11 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
             status = LCATRT_ERR_GENERATE; goto cleanup;
         }
         gen_progress(job, "vae_decode_done", 100, 100);
+        lcat_wan21_vae_decoder_free(decoder);
+        decoder = NULL;
+        gen_progress(job, "vae_release", 100, 100);
+        k5_phase(job, "vae_release", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+
         memcpy(trimmed, seg_rgb, frame_elems * (size_t)frames * sizeof(float));
         gen_progress(job, "vae_decode_segment", 100, 100);
         ((float **)segments)[i] = trimmed;
@@ -696,6 +754,8 @@ static void gen_run(gen_job *job) {
         cJSON_AddItemToObject(result, "stages", stages ? cJSON_Duplicate(stages, 1) : cJSON_CreateArray());
         cJSON_AddItemToObject(result, "phases", job->phases ? cJSON_Duplicate(job->phases, 1)
                                                            : cJSON_CreateArray());
+        if (job->vram_plan)
+            cJSON_AddItemToObject(result, "vram_plan", cJSON_Duplicate(job->vram_plan, 1));
         job->result_json = lcat_json_print(result);
         cJSON_Delete(result);
     }
@@ -703,6 +763,8 @@ static void gen_run(gen_job *job) {
     cJSON_Delete(req);
     cJSON_Delete(job->phases);
     job->phases = NULL;
+    cJSON_Delete(job->vram_plan);
+    job->vram_plan = NULL;
 }
 
 #ifdef _WIN32

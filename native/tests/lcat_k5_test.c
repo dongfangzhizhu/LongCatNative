@@ -15,12 +15,17 @@
 #define DURATION 0.4
 #define TARGET_FRAMES 10
 
+static int saw_vae_load = 0;
+static int saw_vae_release = 0;
+
 static void must(int cond, const char *msg) {
     if (!cond) { fprintf(stderr, "FAIL: %s\n", msg); exit(1); }
 }
 
 static int on_progress(const char *phase, int done, int total, void *opaque) {
     (void)opaque;
+    if (phase && strcmp(phase, "vae_load") == 0) saw_vae_load = 1;
+    if (phase && strcmp(phase, "vae_release") == 0) saw_vae_release = 1;
     printf("  progress %s %d/%d\n", phase, done, total);
     return 0;
 }
@@ -154,6 +159,7 @@ static int run_mode(lcatrt_handle *h, const char *mode, const char *image,
     lcatrt_callbacks cb = { on_progress, NULL, NULL };
     int rc;
     int pass = 1;
+    saw_vae_load = saw_vae_release = 0;
     snprintf(request, sizeof(request),
         "{\"mode\":\"%s\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
         "\"width\":%d,\"height\":%d,\"fps\":%d,\"seed\":42,"
@@ -169,6 +175,16 @@ static int run_mode(lcatrt_handle *h, const char *mode, const char *image,
     if (!has(json, "\"status\":\"ok\"") || !has(json, "\"dry_run\":false") ||
         !has(json, "\"content_type\":\"video/mp4\"")) {
         printf("  unexpected result: %s\n", json);
+        pass = 0;
+    }
+    if (!has(json, "\"vram_plan\"") ||
+        !has(json, "dit_streaming_vae_ephemeral")) {
+        printf("  missing K6 VRAM residency plan\n");
+        pass = 0;
+    }
+    if (!saw_vae_load || !saw_vae_release) {
+        printf("  VAE was not loaded/released per segment: load=%d release=%d\n",
+               saw_vae_load, saw_vae_release);
         pass = 0;
     }
     printf("K5 %s result: %s\n", mode, json);

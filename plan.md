@@ -450,7 +450,21 @@
   校验 `h264`/`aac`/`32×32`/`nb_frames=10`/`duration≈0.4s`。
   CUDA 全量构建与 K5 真出片测试 ALL PASS，CPU-only 全量构建及 smoke/K3/K4
   回归通过，.NET Release 构建通过；实测两个 MP4 均约 9.8 KB。
-- [ ] K6 24GB 显存调度：DiT 与 VAE 不常驻同时
+- [x] K6 24GB 显存调度：DiT 与 VAE 不常驻同时
+  新增内部 `k6_vram_plan()`：读取 `lcatrt_device_info()` 的真实显存预算，
+  按 DiT 权重文件与文档化的 9.5 GB VAE 运行时张力估算常驻集合。RTX 4090
+  实测预算 24564 MB，DiT 15234 MB，VAE 9728 MB，激活余量 2048 MB；
+  三者同时需要 27010 MB，明确标记 `exclusive_required:true`，换入换出后的
+  峰值驻留为 17282 MB，低于预算。策略名 `dit_streaming_vae_ephemeral`
+  随真实生成结果以 additive JSON 的 `vram_plan` 字段返回，dry-run 不变。
+  执行侧把 VAE decoder 从分段循环外移到每段采样结束之后才加载，并在
+  `lcat_wan21_vae_decode()` 返回后立即释放，下一段采样前 VAE 不再驻留；
+  UMT5/Whisper/DiT 权重仍按 safetensors 逐层流式读取。新增 `vae_load` /
+  `vae_release` 进度与 phase 时间点，`lcat_k5_test` 对两段都验证成对出现，
+  同时检查 `vram_plan` 与驻留策略。
+  CUDA 全量构建 + K5/K6 真出片测试 ALL PASS（两模式 MP4 仍是 10 帧/
+  0.4 s/H.264/AAC），CPU-only 构建与 smoke/K3/K4 回归通过，
+  .NET Release 构建通过。
 
 ## L. M7 — 增量模式
 
@@ -491,13 +505,15 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + K1（Wan2.1 VAE 权重契约）
 + K2（VAE causal Conv3d / RMSNorm kernel）
 + K3（Wan2.1 VAE latent → RGB 与分段拼接）+ K4（FFmpeg h264 + 音轨封装）
-+ K5（模式 1/2 端到端真实 MP4）
++ K5（模式 1/2 端到端真实 MP4）+ K6（24 GB 显存调度）
 已交付：time embedding、modulation、patch embedding、音频投影与 speaker
 位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层
 Whisper 输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样、
 J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、K2 的卷积/
-归一化算子、K3 的 RGB 解码/拼接、K4 的真实 MP4 写入与 K5 的
-`Generate(dry_run=false)` 模式 1/2 端到端出片均已验证。
-下一步 K6 的 24 GB 显存调度：DiT 与 VAE 不常驻同时。
+归一化算子、K3 的 RGB 解码/拼接、K4 的真实 MP4 写入、K5 的
+`Generate(dry_run=false)` 模式 1/2 端到端出片与 K6 的 DiT/VAE 互斥驻留
+均已验证。
+下一步 L1 实现模式 2 的 sol_attn（tau=1.3、token_aug=256、
+dense_blocks=0,1,46,47）。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

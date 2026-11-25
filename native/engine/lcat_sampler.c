@@ -1,6 +1,7 @@
 /* J1: ComfyUI BasicScheduler("simple") + SplitSigmas. */
 #include "lcat_sampler.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,4 +74,105 @@ int lcat_sigma_split(const float *sigmas, int count, int step,
 
 void lcat_sigma_free(float *sigmas) {
     free(sigmas);
+}
+
+/* ------------------------------------------------------------------------ */
+/* J2/J3: CONST-flow Euler sampling                                          */
+/* ------------------------------------------------------------------------ */
+static size_t tensor_count(const lcat_f32_tensor *t) {
+    size_t n = 1;
+    for (int i = 0; i < t->ndim && i < 4; ++i) n *= (size_t)t->shape[i];
+    return n;
+}
+
+static int euler_run(const float *sigmas, int count,
+                     const float *noise, const float *latent, size_t n,
+                     int add_noise, const lcat_f32_tensor *shape_src,
+                     lcat_sigma_predict_fn predict, void *user,
+                     lcat_f32_tensor *out, char *error, size_t error_size) {
+    float *x = (float *)malloc(n * sizeof(float));
+    float *next = (float *)malloc(n * sizeof(float));
+    if (!x || !next) {
+        free(x); free(next);
+        sigma_fail(error, error_size, "euler: OOM");
+        return 0;
+    }
+    float *noise_zero = NULL;
+    if (!add_noise) {
+        noise_zero = (float *)calloc(n, sizeof(float));
+        if (!noise_zero) {
+            free(x); free(next);
+            sigma_fail(error, error_size, "euler: OOM");
+            return 0;
+        }
+        noise = noise_zero;
+    }
+    {
+        float s = sigmas[0];
+        for (size_t i = 0; i < n; ++i)
+            x[i] = s * noise[i] + (1.0f - s) * latent[i];
+    }
+
+    lcat_f32_tensor xt = *shape_src;
+    xt.data = x;
+    for (int step = 0; step < count - 1; ++step) {
+        lcat_f32_tensor v = {0};
+        xt.data = x;
+        if (!predict(&xt, sigmas[step], &v, user, error, error_size) || !v.data) {
+            free(v.data);
+            free(x); free(next); free(noise_zero);
+            if (error && error_size && !error[0])
+                sigma_fail(error, error_size, "euler: denoiser failed");
+            return 0;
+        }
+        float dt = sigmas[step + 1] - sigmas[step];
+        for (size_t i = 0; i < n; ++i)
+            next[i] = x[i] + v.data[i] * dt;
+        free(v.data);
+        float *tmp = x; x = next; next = tmp;
+    }
+
+    /* CONST.inverse_noise_scaling: /(1-sigma); sigma[-1] is 0 here. */
+    float last = sigmas[count - 1];
+    if (fabsf(1.0f - last) > 1e-12f)
+        for (size_t i = 0; i < n; ++i) x[i] /= (1.0f - last);
+
+    memset(out, 0, sizeof(*out));
+    out->ndim = shape_src->ndim;
+    for (int i = 0; i < 4; ++i) out->shape[i] = shape_src->shape[i];
+    out->data = (float *)malloc(n * sizeof(float));
+    if (!out->data) {
+        free(x); free(next); free(noise_zero);
+        sigma_fail(error, error_size, "euler: output OOM");
+        return 0;
+    }
+    memcpy(out->data, x, n * sizeof(float));
+    free(x); free(next); free(noise_zero);
+    return 1;
+}
+
+int lcat_sample_opsd4(const lcat_f32_tensor *noise,
+                      const lcat_f32_tensor *latent,
+                      lcat_sigma_predict_fn predict, void *user,
+                      lcat_f32_tensor *out,
+                      char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!noise || !noise->data || !latent || !latent->data || !predict || !out ||
+        noise->ndim != latent->ndim || tensor_count(noise) != tensor_count(latent)) {
+        sigma_fail(error, error_size, "sample_opsd4: bad arguments");
+        return 0;
+    }
+    float *all = NULL, *s1 = NULL, *s2 = NULL;
+    int count = 0, n1 = 0, n2 = 0;
+    if (!lcat_sigma_simple(8, &all, &count, error, error_size) ||
+        !lcat_sigma_split(all, count, 4, &s1, &n1, &s2, &n2, error, error_size)) {
+        lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
+        return 0;
+    }
+    int ok = euler_run(s1, n1, noise->data, latent->data,
+                       tensor_count(latent), 1, latent, predict, user,
+                       out, error, error_size);
+    lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
+    if (!ok) lcat_f32_free(out);
+    return ok;
 }

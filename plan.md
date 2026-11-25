@@ -256,7 +256,20 @@
   测试 `sigmas/split1/split2` 三项均 `max=0.0000e+00 rms=0.0000e+00 ALL PASS`，
   验证 overlap 与长度（5+5）。CMake、CUDA/CPU-only 构建脚本加入
   `lcat_sampler.c` 与 `lcat_j1_test`；两套构建与 CUDA 基础测试通过。
-- [ ] J2 OPSD 4 步（`add_noise=True`, cfg=1）
+- [x] J2 OPSD 4 步（`add_noise=True`, cfg=1）
+  交付 `lcat_sigma_predict_fn` 与 `lcat_sample_opsd4`：在 `lcat_sampler.c/.h`
+  中用 J1 的 split1（`[1.0, 0.98, 0.95454544, 0.92105263, 0.875]`）
+  做 CONST/FLOW Euler。初值 `x = sigma_0*noise + (1-sigma_0)*latent`，
+  每步调用 velocity 回调并按 `x += v*(sigma_next-sigma)` 更新，
+  最后按 ComfyUI `KSAMPLER.sample()` 补上 `inverse_noise_scaling`，
+  即 `x/(1-0.875)`（×8）；该缩放使输出可直接作为 DMD 阶段的 latent 输入。
+  新增 `work/reference_j2.py` 调用 ComfyUI `sample_euler` 生成参考；
+  调试发现参考最初漏掉 `inverse_noise_scaling`，造成固定 8 倍差
+  （`got=-0.8755699` vs `ref=-0.1094462`），补齐后差值归零。
+  `native/tests/lcat_j2_test.c` 对齐结果：
+  `opsd4 n=16 max=0.0000e+00 rms=0.0000e+00 ALL PASS`。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_j2_test`；两套构建及
+  CUDA/CPU 测试均通过。
 - [ ] J3 DMD 4 步（`add_noise=False`, cfg=1）
 - [ ] J4 Euler sampler
 - [ ] J5 LoRA rank128 模块表（DMD/OPSD）+ BypassModelOnly
@@ -302,12 +315,12 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 ## 当前焦点
 
 H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表）+ H6（单步数值对齐）
-+ I1（Whisper large-v3 编码器）+ I2（Whisper hidden → MultiTalk 投影）已交付：
-time embedding、modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI
-参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的
-特征与投影均 cosine≈1.0，逐元素误差在 F32 GEMM 累加噪声量级。
-下一步 J2/J3 分别实现 OPSD 4 步（`add_noise=True`, cfg=1）与 DMD 4 步
-（`add_noise=False`, cfg=1），再接 J4 Euler sampler、J5 LoRA rank128 与
-J6 分段采样。
++ I1（Whisper large-v3 编码器）+ I2（Whisper hidden → MultiTalk 投影）
++ I3（双人 concat after）+ I4（音频套件）+ J1（sigma/split）+ J2（OPSD 4 步）
+已交付：time embedding、modulation、patch embedding、音频投影与 speaker 位置均与
+ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、
+I2 的特征与投影、J1 的 sigma/split、J2 的 OPSD 4 步均逐元素对齐。
+下一步 J3 实现 DMD 4 步（`add_noise=False`, cfg=1），再接 J4 Euler sampler、
+J5 LoRA rank128 与 J6 分段采样。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

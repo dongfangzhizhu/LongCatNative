@@ -2,6 +2,8 @@
 #ifndef LCAT_SAMPLER_H
 #define LCAT_SAMPLER_H
 
+#include "lcat_tensor.h"
+
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -22,6 +24,21 @@ int lcat_sigma_split(const float *sigmas, int count, int step,
                      char *error, size_t error_size);
 
 void lcat_sigma_free(float *sigmas);
+
+/* Denoiser callback for the sampler. It receives the current noisy tensor and
+ * sigma and writes the raw model output (velocity / noise prediction), which
+ * is what LongCat's DiT produces and what CONST flow sampling's to_d returns. */
+typedef int (*lcat_sigma_predict_fn)(const lcat_f32_tensor *x, float sigma,
+                                     lcat_f32_tensor *out, void *user,
+                                     char *error, size_t error_size);
+
+/* J2: OPSD stage, 4 Euler steps on sigmas[0..4] with real random noise.
+ * x0 = sigma*noise + (1-sigma)*latent, matching CONST.noise_scaling. */
+int lcat_sample_opsd4(const lcat_f32_tensor *noise,
+                      const lcat_f32_tensor *latent,
+                      lcat_sigma_predict_fn predict, void *user,
+                      lcat_f32_tensor *out,
+                      char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

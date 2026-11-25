@@ -55,6 +55,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_dit_full.c"
     "${E}/native/engine/lcat_dit_audio.c"
     "${E}/native/engine/lcat_whisper.c"
+    "${E}/native/engine/lcat_sampler.c"
     "${E}/native/third_party/cJSON.c")
 
 if(LCAT_CUDA_FOUND)
@@ -200,6 +201,12 @@ set_target_properties(lcat_i2_test PROPERTIES
 add_executable(lcat_i3_test "${E}/native/tests/lcat_i3_test.c")
 target_link_libraries(lcat_i3_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_i3_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- J1 scheduler / split sigmas test ---------------------------------------
+add_executable(lcat_j1_test "${E}/native/tests/lcat_j1_test.c")
+target_link_libraries(lcat_j1_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_j1_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- Diagnostic: dump one tensor as F32 -----------------------------------

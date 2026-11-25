@@ -242,7 +242,20 @@
 
 ## J. M5 — 8 步采样与 LoRA
 
-- [ ] J1 `BasicScheduler(simple, steps=8)` + `SplitSigmas(step=4)`
+- [x] J1 `BasicScheduler(simple, steps=8)` + `SplitSigmas(step=4)`
+  交付 `native/engine/lcat_sampler.c/.h`：`lcat_sigma_simple` 按长猫 flow 模型
+  `shift=7.0` 的 1000 步 sigma 表实现 ComfyUI `simple_scheduler`，
+  `sigma_i = t*7 / (1 + 6*t)`、`t=(i+1)/1000`，`steps=8` 输出 9 个 sigma；
+  `lcat_sigma_split` 按 `sigmas[:step+1]` / `sigmas[step:]` 切分，`step=4`
+  时两段各 5 个值且共享 `sigma[4]`。
+  新增 `work/reference_j1.py` 直接从 ComfyUI `LongCatVideo` 的
+  `model_sampling` 与 `calculate_sigmas(..., "simple", 8)` 导出 reference，
+  避免手工猜测调度表。新增 `native/tests/lcat_j1_test.c` 逐元素对齐：
+  `sigmas = [1.0, 0.98, 0.95454544, 0.92105263, 0.875, 0.80769229,
+  0.7, 0.5, 0.0]`；split1/split2 在 `0.875` 处重叠。
+  测试 `sigmas/split1/split2` 三项均 `max=0.0000e+00 rms=0.0000e+00 ALL PASS`，
+  验证 overlap 与长度（5+5）。CMake、CUDA/CPU-only 构建脚本加入
+  `lcat_sampler.c` 与 `lcat_j1_test`；两套构建与 CUDA 基础测试通过。
 - [ ] J2 OPSD 4 步（`add_noise=True`, cfg=1）
 - [ ] J3 DMD 4 步（`add_noise=False`, cfg=1）
 - [ ] J4 Euler sampler
@@ -293,7 +306,8 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 time embedding、modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI
 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的
 特征与投影均 cosine≈1.0，逐元素误差在 F32 GEMM 累加噪声量级。
-下一步进入 J 阶段：J1 scheduler/split sigmas、J2 OPSD 4 步、J3 DMD 4 步与
-J4 Euler sampler，再接入 LoRA rank128 与分段采样。
+下一步 J2/J3 分别实现 OPSD 4 步（`add_noise=True`, cfg=1）与 DMD 4 步
+（`add_noise=False`, cfg=1），再接 J4 Euler sampler、J5 LoRA rank128 与
+J6 分段采样。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

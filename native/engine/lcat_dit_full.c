@@ -96,21 +96,26 @@ static int build_rope(const int32_t *positions, int n, int heads,
     float *sin = (float *)malloc(count * sizeof(float));
     if (!cos || !sin) { free(cos); free(sin); *cos_out = *sin_out = NULL; return 0; }
     for (int tok = 0; tok < n; ++tok) {
-        float values[LCAT_DIT_HEAD_DIM];
+        /* lcat_apply_rope_kernel reads cos/sin at the even index of every
+         * interleaved (x0,x1) pair. Keep both arrays [head_dim] and place
+         * cos/sin there; the odd lanes are unused. */
+        float cos_values[LCAT_DIT_HEAD_DIM] = {0};
+        float sin_values[LCAT_DIT_HEAD_DIM] = {0};
         int off = 0;
         for (int a = 0; a < 3; ++a) {
             int pairs = axes[a] / 2;
             for (int j = 0; j < pairs; ++j) {
                 double omega = 1.0 / pow(10000.0, (double)(2 * j) / (double)axes[a]);
                 double angle = (double)positions[tok * 3 + a] * omega;
-                values[off++] = cosf((float)angle);
-                values[off++] = sinf((float)angle);
+                cos_values[off] = cosf((float)angle);
+                sin_values[off] = sinf((float)angle);
+                off += 2;  /* interleaved pair: even lane holds cos/sin */
             }
         }
         for (int h = 0; h < heads; ++h) {
             size_t off_row = ((size_t)tok * heads + h) * LCAT_DIT_HEAD_DIM;
-            memcpy(cos + off_row, values, sizeof(values));
-            memcpy(sin + off_row, values, sizeof(values));
+            memcpy(cos + off_row, cos_values, sizeof(cos_values));
+            memcpy(sin + off_row, sin_values, sizeof(sin_values));
         }
     }
     *cos_out = cos; *sin_out = sin;
@@ -227,6 +232,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         goto cleanup;
     }
     if (!linear_fwd(&silu_e, &modw, &modb, &mod, error, size, "modulation")) goto cleanup;
+    dump_dit("mod", &mod);
     lcat_f32_free(&ev); lcat_f32_free(&silu_e);
     if (mod.shape[0] != 2 || mod.shape[1] != 6 * LCAT_DIT_DIM) {
         failf(error, size, "L%d modulation shape", layer); goto cleanup;
@@ -244,6 +250,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     LOAD("self_attn.q.weight", qw, 1);  LOAD("self_attn.q.bias", qb, 0);
     LOAD("self_attn.k.weight", kw, 1);  LOAD("self_attn.k.bias", kb, 0);
     LOAD("self_attn.v.weight", vw, 1);  LOAD("self_attn.v.bias", vb, 0);
+    dump_dit("v_wt", &vw); dump_dit("v_b", &vb);
     LOAD("self_attn.o.weight", ow, 1);  LOAD("self_attn.o.bias", ob, 0);
     LOAD("self_attn.norm_q.weight", qn, 0);
     LOAD("self_attn.norm_k.weight", kn, 0);
@@ -254,7 +261,9 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     int cache_hit = cache && cache->filled && cache->k[layer].data;
     if (cond_len > 0 && !cache_hit) {
         CALL(lcat_cuda_layernorm_f32(x_cond, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 cond");
+        dump_dit("c_norm", &normed);
         CALL(lcat_cuda_affine_f32(&normed, m_cond[1], m_cond[0], &ada), "adaLN cond");
+        dump_dit("c_ada", &ada);
         if (!linear_fwd(&ada, &qw, &qb, &q, error, size, "self.q cond") ||
             !linear_fwd(&ada, &kw, &kb, &k, error, size, "self.k cond") ||
             !linear_fwd(&ada, &vw, &vb, &v, error, size, "self.v cond")) goto cleanup;
@@ -268,9 +277,14 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         as_heads(&qn_out, cond_len, LCAT_DIT_HEADS, LCAT_DIT_HEAD_DIM);
         as_heads(&kn_out, cond_len, LCAT_DIT_HEADS, LCAT_DIT_HEAD_DIM);
         as_heads(&v, cond_len, LCAT_DIT_HEADS, LCAT_DIT_HEAD_DIM);
+        dump_dit("c_qnorm", &qn_out);
+        dump_dit("c_knorm", &kn_out);
+        dump_dit("c_v", &v);
         /* pe_cond holds [cos(n,dim), sin(n,dim)] back to back. */
         CALL(lcat_cuda_apply_rope_f32(&qn_out, &kn_out,
               pe_cond, pe_cond + cond_len * LCAT_DIT_DIM), "rope cond");
+        dump_dit("c_qrope", &qn_out);
+        dump_dit("c_krope", &kn_out);
 
         /* forward_cond: reference frames and condition frames attend separately */
         lcat_f32_tensor qseg, kseg, vseg, aseg, oseg;
@@ -287,8 +301,10 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                 !slice_tokens(&kn_out, a, b, &kseg) ||
                 !slice_tokens(&v, a, b, &vseg)) goto cleanup;
             CALL(lcat_cuda_attention_f32(&qseg, &kseg, &vseg, 0, &aseg), "self attn cond");
+            dump_dit("c_att", &aseg);
             as_flat(&aseg, b - a);
             if (!linear_fwd(&aseg, &ow, &ob, &oseg, error, size, "self.o cond")) goto cleanup;
+            dump_dit("c_oproj", &oseg);
             for (int64_t t = 0; t < (b - a) * LCAT_DIT_DIM; ++t)
                 oacc.data[(size_t)a * LCAT_DIT_DIM + t] += oseg.data[t];
             lcat_f32_free(&aseg); lcat_f32_free(&oseg);
@@ -318,6 +334,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     {
         CALL(lcat_cuda_layernorm_f32(x_noise, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 noise");
         CALL(lcat_cuda_affine_f32(&normed, m_noise[1], m_noise[0], &ada), "adaLN noise");
+        dump_dit("n_ada", &ada);
         if (!linear_fwd(&ada, &qw, &qb, &q, error, size, "self.q noise") ||
             !linear_fwd(&ada, &kw, &kb, &k, error, size, "self.k noise") ||
             !linear_fwd(&ada, &vw, &vb, &v, error, size, "self.v noise")) goto cleanup;
@@ -331,8 +348,13 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         as_heads(&qn_out, noise_len, LCAT_DIT_HEADS, LCAT_DIT_HEAD_DIM);
         as_heads(&kn_out, noise_len, LCAT_DIT_HEADS, LCAT_DIT_HEAD_DIM);
         as_heads(&v, noise_len, LCAT_DIT_HEADS, LCAT_DIT_HEAD_DIM);
+        dump_dit("n_qnorm", &qn_out);
+        dump_dit("n_knorm", &kn_out);
+        dump_dit("n_v", &v);
         CALL(lcat_cuda_apply_rope_f32(&qn_out, &kn_out,
               pe_noise, pe_noise + noise_len * LCAT_DIT_DIM), "rope noise");
+        dump_dit("n_qrope", &qn_out);
+        dump_dit("n_krope", &kn_out);
 
         /* concatenate cached condition K/V in front of noise K/V */
         lcat_f32_tensor kall = {0}, vall = {0};
@@ -410,8 +432,10 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             }
         } else {
             CALL(lcat_cuda_attention_f32(&qn_out, &kall, &vall, 0, &att), "self attn noise");
+            dump_dit("n_att", &att);
             as_flat(&att, noise_len);
             if (!linear_fwd(&att, &ow, &ob, &oproj, error, size, "self.o noise")) goto cleanup;
+            dump_dit("n_oproj", &oproj);
             for (int64_t t = 0; t < (int64_t)noise_len * LCAT_DIT_DIM; ++t)
                 oacc.data[t] = oproj.data[t];
         }
@@ -511,6 +535,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             lcat_f32_free(&gs);  lcat_f32_free(&fs);
         }
         lcat_f32_free(&cfn); lcat_f32_free(&cada);
+        dump_dit("cond_final", x_cond);
     }
 
     ok = 1;
@@ -899,6 +924,7 @@ int lcat_dit_forward(const char *model_path,
     }
     if (!load_linear(&h, "head.head.weight", &hmw, &hmb, error, error_size)) goto cleanup;
     if (!linear_fwd(&hada, &hmw, &hmb, &hout, error, error_size, "head.head")) goto cleanup;
+    dump_dit("head_out", &hout);
     if (hout.shape[1] != 64) { failf(error, error_size, "head output shape"); goto cleanup; }
 
     /* reshape [n_noise,64] -> [16, T_noise, H, W], pad Tc leading frames */
@@ -914,8 +940,11 @@ int lcat_dit_forward(const char *model_path,
                     for (int kw = 0; kw < 2; ++kw) {
                         const float *v = tok + (size_t)(kh * 2 + kw) * 16;
                         for (int c = 0; c < 16; ++c) {
-                            /* LongCat predicts x0 - noise: negate the head output. */
-                            out->data[((size_t)(Tc + f) * 16 + c) * H * W +
+                            /* LongCat predicts x0 - noise: negate the head output.
+                             * x/out layout is channel-major [16,T,H,W], so the
+                             * channel stride is T*H*W (not 16*H*W). */
+                            out->data[(size_t)c * T * H * W +
+                                      (size_t)(Tc + f) * H * W +
                                       (2 * hh + kh) * W + (2 * ww + kw)] = -v[c];
                         }
                     }

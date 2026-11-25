@@ -1,0 +1,188 @@
+/* H6: single-step DiT noise-prediction alignment against ComfyUI.
+ *
+ * work/reference_dit_step.py writes F32 inputs and the reference noise to
+ * work/h6/. This test feeds the same bytes to lcat_dit_forward and compares
+ * the predicted (non-condition) frames element by element.
+ *
+ * Usage:
+ *   lcat_dit_align_test [model]
+ *   LCAT_H6_DIR=/path/to/h6 H6_LAYERS=1 lcat_dit_align_test [model]
+ */
+#include "lcat_cuda.h"
+#include "lcat_dit.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define T_FRAMES 2
+#define TC_FRAMES 1
+#define LAT_H 2
+#define LAT_W 2
+#define CTX_TOKENS 4
+#define DIM 4096
+
+static float *read_f32(const char *dir, const char *name, size_t count) {
+    char path[1024];
+    FILE *f;
+    float *data;
+    snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
+    f = fopen(path, "rb");
+    if (!f) { printf("FAIL cannot open %s\n", path); return NULL; }
+    data = (float *)malloc(count * sizeof(float));
+    if (!data) { fclose(f); printf("FAIL OOM %s\n", name); return NULL; }
+    if (fread(data, sizeof(float), count, f) != count) {
+        fclose(f); free(data);
+        printf("FAIL short read %s\n", path);
+        return NULL;
+    }
+    fclose(f);
+    return data;
+}
+
+static void init_tensor(lcat_f32_tensor *t, float *data, int ndim,
+                        int64_t a, int64_t b, int64_t c, int64_t d) {
+    memset(t, 0, sizeof(*t));
+    t->ndim = ndim;
+    t->shape[0] = a; t->shape[1] = b; t->shape[2] = c; t->shape[3] = d;
+    t->data = data;
+}
+
+static void report_match(const char *name, const float *ref, const float *got,
+                         size_t n) {
+    double max_abs = 0.0, ss = 0.0, ss_ref = 0.0, dot = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double d = (double)got[i] - (double)ref[i];
+        double r = (double)ref[i];
+        if (fabs(d) > max_abs) max_abs = fabs(d);
+        ss += d * d; ss_ref += r * r; dot += (double)got[i] * r;
+    }
+    double rms = sqrt(ss / (double)n), ref_rms = sqrt(ss_ref / (double)n);
+    double ng = 0.0, nr = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        ng += (double)got[i] * got[i];
+        nr += (double)ref[i] * ref[i];
+    }
+    double cos = dot / (sqrt(ng * nr) + 1e-30);
+    printf("  %-12s n=%d max=%.6e rms=%.6e ref_rms=%.6e cosine=%.9f\n",
+           name, (int)n, max_abs, rms, ref_rms, cos);
+}
+
+int main(int argc, char **argv) {
+    const char *model = argc > 1 ? argv[1]
+        : "C:/AI_Models/LongCat/diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors";
+    const char *dir = getenv("LCAT_H6_DIR");
+    if (!dir || !*dir) dir = "D:/AI/convert/digitalhuman/work/h6";
+    int layers = 1;
+    const char *env_layers = getenv("H6_LAYERS");
+    if (env_layers && *env_layers) {
+        int v = atoi(env_layers);
+        if (v > 0 && v <= 48) layers = v;
+    }
+
+    printf("lcatrt H6 DiT alignment\n  model: %s\n  ref:   %s\n  layers: %d\n",
+           model, dir, layers);
+    if (!lcat_cuda_build_enabled()) {
+        printf("SKIP: full DiT requires a CUDA build.\n");
+        return 0;
+    }
+
+    const size_t n_x = 16 * T_FRAMES * LAT_H * LAT_W;
+    const size_t n_cond = 16 * TC_FRAMES * LAT_H * LAT_W;
+    const size_t n_ctx = (size_t)CTX_TOKENS * DIM;
+    const size_t n_ref = 16 * (T_FRAMES - TC_FRAMES) * LAT_H * LAT_W;
+
+    float *x_data = read_f32(dir, "x", n_x);
+    float *cond_data = read_f32(dir, "cond", n_cond);
+    float *ctx_data = read_f32(dir, "context", n_ctx);
+    float *sigma_data = read_f32(dir, "sigma", 1);
+    float *ref_data = read_f32(dir, "noise_ref", n_ref);
+    float *te_data = read_f32(dir, "time_emb", 2 * LCAT_DIT_ADALN);
+    if (!x_data || !cond_data || !ctx_data || !sigma_data || !ref_data ||
+        !te_data) return 1;
+
+    {
+        float e_noise[LCAT_DIT_ADALN], e_cond[LCAT_DIT_ADALN];
+        char te_error[1024];
+        if (!lcat_dit_time_embedding(model, sigma_data[0], e_noise,
+                                     te_error, sizeof(te_error)) ||
+            !lcat_dit_time_embedding(model, 0.0f, e_cond,
+                                     te_error, sizeof(te_error))) {
+            printf("FAIL time embedding: %s\n", te_error);
+            return 1;
+        }
+        report_match("time_noise", te_data, e_noise, LCAT_DIT_ADALN);
+        report_match("time_cond", te_data + LCAT_DIT_ADALN, e_cond,
+                     LCAT_DIT_ADALN);
+    }
+
+    lcat_f32_tensor x, cond, ctx, out;
+    init_tensor(&x, x_data, 4, 16, T_FRAMES, LAT_H, LAT_W);
+    init_tensor(&cond, cond_data, 4, 16, TC_FRAMES, LAT_H, LAT_W);
+    init_tensor(&ctx, ctx_data, 2, CTX_TOKENS, DIM, 0, 0);
+    memset(&out, 0, sizeof(out));
+
+    lcat_dit_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.num_layers = layers;
+    opts.ffn_chunk = 8192;
+
+    char error[1024];
+    int ok = lcat_dit_forward(model, &x, sigma_data[0], &ctx, &cond, NULL,
+                              &opts, &out, error, sizeof(error));
+    if (!ok) {
+        printf("FAIL forward: %s\n", error);
+        return 1;
+    }
+    int shape_ok = out.ndim == 4 && out.shape[0] == 16 &&
+                   out.shape[1] == T_FRAMES &&
+                   out.shape[2] == LAT_H && out.shape[3] == LAT_W;
+    if (!shape_ok) {
+        printf("FAIL output shape [%lld,%lld,%lld,%lld]\n",
+               (long long)out.shape[0], (long long)out.shape[1],
+               (long long)out.shape[2], (long long)out.shape[3]);
+        return 1;
+    }
+
+    double max_abs = 0.0, ss_diff = 0.0, ss_ref = 0.0, ss_out = 0.0;
+    double dot = 0.0;
+    int finite = 1;
+    const size_t plane = (size_t)LAT_H * LAT_W;
+    for (int c = 0; c < 16; ++c) {
+        for (int f = 0; f < T_FRAMES - TC_FRAMES; ++f) {
+            for (size_t s = 0; s < plane; ++s) {
+                /* reference is [16, T_noise, H, W]; native is [16, T, H, W]. */
+                double r = (double)ref_data[((size_t)c * (T_FRAMES - TC_FRAMES) + f) * plane + s];
+                double o = (double)out.data[(size_t)c * T_FRAMES * plane +
+                                            (size_t)(TC_FRAMES + f) * plane + s];
+                double d = o - r;
+                if (!isfinite(o)) finite = 0;
+                if (fabs(d) > max_abs) max_abs = fabs(d);
+                ss_diff += d * d;
+                ss_ref += r * r;
+                ss_out += o * o;
+                dot += o * r;
+            }
+        }
+    }
+    double rms_diff = sqrt(ss_diff / (double)n_ref);
+    double rms_ref = sqrt(ss_ref / (double)n_ref);
+    double rms_out = sqrt(ss_out / (double)n_ref);
+    double cosine = dot / (sqrt(ss_ref * ss_out) + 1e-30);
+
+    printf("  noise pred n=%d max=%.6e rms=%.6e ref_rms=%.6e out_rms=%.6e cosine=%.9f\n",
+           (int)n_ref, max_abs, rms_diff, rms_ref, rms_out, cosine);
+
+    /* F32 GEMM accumulation in a 48-layer stack is the known source of small
+     * drift. The one-layer reference must already agree to 2% of ref RMS and
+     * cosine 0.999; deeper runs are diagnostic (H6_LAYERS>1). */
+    int pass = finite && cosine > 0.999 && max_abs < 0.02 * rms_ref;
+    lcat_f32_free(&out);
+    /* lcat_f32_free owns the buffers handed to init_tensor; only the
+     * scratch reads with no owning tensor need an explicit free. */
+    lcat_f32_free(&x); lcat_f32_free(&cond); lcat_f32_free(&ctx);
+    free(sigma_data); free(ref_data); free(te_data);
+    printf("\n%s\n", pass ? "ALL PASS" : "FAILED");
+    return pass ? 0 : 1;
+}

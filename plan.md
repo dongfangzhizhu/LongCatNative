@@ -139,7 +139,24 @@
   `lcat_engine_available()` 保持 0 直到 M6 真实出片；todo JSON 把已完成的单步 DiT
   改为仍待办的 `dit_sampler`（DMD/OPSD 8 步）。
   `lcat_ops_test` 通过表分发验证参数校验路径；Windows CPU/CUDA 两套构建与测试通过。
-- [ ] H6 单步 noise pred 与 ComfyUI 数值对齐
+- [x] H6 单步 noise pred 与 ComfyUI 数值对齐
+  交付 `work/reference_dit_step.py`：从 ComfyUI 计算图 transcribed 出 F32 参考实现，
+  使用真实 ConvRot 反量化权重与固定输入（同一批 `.bin` 由 C 测试读取），支持
+  `H6_LAYERS` 控制深度、`H6_DEVICE` 选择 CPU/CUDA 参考、`H6_OUT` 分离输出目录。
+  新增 `native/tests/lcat_dit_align_test.c`：读取参考输入/`noise_ref.bin`，调用
+  `lcat_dit_forward`，逐元素比较 max abs / RMS / cosine，并单独比较 time embedding
+  两行（sigma 与 t=0）。1 层：`max=5.81e-03, rms=2.20e-03, ref_rms=14.11,
+  cosine=0.999999988`；2 层：`max=6.11e-03, rms=2.16e-03, ref_rms=10.44,
+  cosine=0.999999984`，均 ALL PASS。
+  修复 4 个真 bug：输出 `[16,T,H,W]` 的通道 stride 写成 `16*H*W`（应为 `T*H*W`）；
+  `build_rope` 把 sin 数组填成 cos/sin 交错值且 LayerNorm  kernel 漏减均值；
+  参考脚本先前把 block/head modulation 的 `SiLU -> Linear` 写反、head patch
+  permute 漏掉 `pt` 维导致 2×2 patch 转置。修正前 noise pred cosine 仅 0.64，
+  修正后逐元素收敛到 F32 GEMM 累加噪声量级。
+  G6b 影响：H6 两侧使用完全相同的 context 字节，DiT 数值与 UMT5 深残差偏差解耦；
+  G6b 仍作为文本编码器的独立未收敛项保留。
+  Windows CUDA / CPU-only 构建通过；`lcat_cuda_test`、`lcat_dit_test`、
+  `lcat_dit_full_test`（1 层）、`lcat_audio_test`、`lcat_ops_test` 与 CPU smoke 全通过。
 
 ## I. M4 — 音频链路
 
@@ -196,10 +213,10 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 
 ## 当前焦点
 
-H2（单层）+ H3（48 层双流）+ H4（音频链路）已交付并通过真实权重 smoke；
-time embedding、modulation、patch embedding 均已与 ComfyUI 逐元素对齐（cosine=1.0），
-音频投影与 speaker 位置已与 ComfyUI 参考向量对齐。
-H5 已把单步 DiT 暴露到内部引擎函数表。下一步 H6 做单步 noise pred 与
-ComfyUI 的完整数值对齐（含 G6b 的 UMT5 深残差累积偏差影响评估）。
-已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积），
-在接入完整 conditioning 前需在 H6 一并评估其影响。
+H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表）+ H6（单步数值对齐）
+已交付：time embedding、modulation、patch embedding、音频投影与 speaker 位置均与
+ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred cosine≈1.0，逐元素误差在
+F32 GEMM 累加噪声量级。下一步 I1 实现 Whisper large-v3 编码器（fp16），随后
+I2/I3/I4 完成 `[T,5,5,1280] -> [T,50,768]` 投影、双人 concat 与音频编码器单测。
+已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
+H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

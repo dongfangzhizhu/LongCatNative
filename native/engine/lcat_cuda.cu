@@ -694,18 +694,33 @@ __global__ void lcat_layernorm_kernel(const float *x, const float *gain,
     int tid = threadIdx.x;
     int64_t row = blockIdx.x;
     const float *src = x + row * dim;
-    float ss = 0.0f;
-    for (int i = tid; i < dim; i += blockDim.x) ss += src[i] * src[i];
-    scratch[tid] = ss;
+    /* LayerNorm needs the mean as well as the second moment. The previous
+     * implementation skipped the mean subtraction and quietly computed a
+     * zero-centred RMS norm, which biased every adaLN branch. */
+    float sum = 0.0f, sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        sum += src[i];
+        sq += src[i] * src[i];
+    }
+    scratch[tid] = sum;
     __syncthreads();
     for (int off = 128; off > 0; off >>= 1) {
         if (tid < off) scratch[tid] += scratch[tid + off];
         __syncthreads();
     }
-    float inv = rsqrtf(scratch[0] / (float)dim + eps);
+    float mean = scratch[0] / (float)dim;
+    __syncthreads();
+    scratch[tid] = sq;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) scratch[tid] += scratch[tid + off];
+        __syncthreads();
+    }
+    float var = fmaxf(scratch[0] / (float)dim - mean * mean, 0.0f);
+    float inv = rsqrtf(var + eps);
     __syncthreads();
     for (int i = tid; i < dim; i += blockDim.x) {
-        float v = src[i] * inv;
+        float v = (src[i] - mean) * inv;
         if (has_gain) v *= gain[i];
         if (has_bias) v += bias[i];
         out[row * dim + i] = v;

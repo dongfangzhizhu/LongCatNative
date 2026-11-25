@@ -177,6 +177,12 @@ target_link_libraries(lcat_audio_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_audio_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- H6 single-step DiT alignment test -------------------------------------
+add_executable(lcat_dit_align_test "${E}/native/tests/lcat_dit_align_test.c")
+target_link_libraries(lcat_dit_align_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_dit_align_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- Diagnostic: dump one tensor as F32 -----------------------------------
 add_executable(lcat_weight_dump "${E}/native/tests/lcat_weight_dump.c")
 target_link_libraries(lcat_weight_dump PRIVATE lcat_engine lcatrt)

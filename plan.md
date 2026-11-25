@@ -1,0 +1,159 @@
+# LongCatNative 项目规划与任务状态
+
+> 目标：把 `ComfyUI_LongCat-Video-Avatar` 的四种生成模式改写为 **Python-free** 的
+> C/CUDA 推理引擎 + .NET P/Invoke 封装 + .NET WebUI，最终 `Generate(dry_run=false)`
+> 能真正产出 MP4。全程保持公共 C ABI（`include/lcatrt.h`）向后兼容。
+>
+> 维护规则：**每完成一个任务，先在本文把状态改成 `[x]`，再做 git commit。**
+
+## 状态图例
+
+| 标记 | 含义 |
+|---|---|
+| `[x]` | 已完成，且有可复现的验证记录 |
+| `[~]` | 进行中 / 部分完成（功能可跑，但存在已知缺口） |
+| `[ ]` | 未开始 |
+| `[!]` | 阻塞（依赖未解决） |
+
+---
+
+## A. 工程骨架与构建体系
+
+- [x] A1 仓库初始化（git、`.gitignore`、`.gitattributes`，work/ 缓存排除）
+- [x] A2 CMake 双平台构建：Windows MinGW / MSVC+NVCC、Linux WSL gcc
+- [x] A3 公共 C ABI `include/lcatrt.h`（JSON in/out、进度回调、取消、媒体工具）
+- [x] A4 构建脚本：`build.cmd` / `build-native.cmd` / `build-native-cuda.cmd` / `build.sh` / `run-webui.*`
+- [x] A5 NuGet 打包（win-x64 / linux-x64 native + header）
+- [x] A6 第三方声明 `THIRD_PARTY_NOTICES.md`（cJSON、h3 ConvRot 算法 MIT）
+- [x] A7 本规划文件 `plan.md`
+
+## B. 原生运行时 `src/`
+
+- [x] B1 `lcatrt_create/destroy/last_error/version/build_info`
+- [x] B2 `lcatrt_device_info`（nvidia-smi 真实 GPU/显存）
+- [x] B3 `lcatrt_model_info`（9 项权重发现、64 位文件大小）
+- [x] B4 `lcatrt_probe_media` / `lcatrt_trim_audio`（ffprobe/ffmpeg）
+- [x] B5 `lcatrt_pipeline_info`（四种模式、六分辨率阶段计划）
+- [x] B6 `lcatrt_generate` 工作线程、进度回调、取消、dry-run 诚实 TODO
+- [x] B7 `lcatrt_kernel_selftest`（ConvRot + CPU 参考算子自检）
+- [x] B8 `lcatrt_cuda_info`（编译/运行时/设备/错误状态）
+- [x] B9 `lcatrt_tensor_info`（safetensors 张量可加载性验证）
+- [x] B10 `lcatrt_encode_text`（M2 UMT5 文本编码，additive ABI）
+
+## C. .NET SDK `dotnet/src/LongCatNetRuntime`
+
+- [x] C1 `DllImportResolver` + `NativeMethods` P/Invoke 层
+- [x] C2 `SafeHandle`、Options/Request/Result、异常映射
+- [x] C3 进度回调、异步 `GenerateAsync`
+- [x] C4 NuGet 包 `LongCatNetRuntime.0.1.0.nupkg`
+- [x] C5 `LongCatSmoke` 集成测试
+- [x] C6 `LcatRuntime.EncodeText` 封装
+
+## D. .NET WebUI `dotnet/src/LongCatNetRuntime.WebUI`
+
+- [x] D1 ASP.NET Core 宿主 + 静态前端资源
+- [x] D2 对齐 Gradio：四模式、六分辨率、seed、BypassLoRA、超分、方案 A 底片、双人、日志
+- [x] D3 作业队列、进度、取消、历史、上传 API
+- [x] D4 `/api/config`、`/api/status`、`/api/health`、`/api/model/refresh`
+- [x] D5 `/api/tensor/info`、`/api/media/probe`
+- [x] D6 `/api/text/encode`（返回形状/统计，不回传 8MB 原始张量）
+- [ ] D7 真实出片后移除 dry-run 默认值并接入播放器/下载
+- [ ] D8 前端增加 M2 编码器自检按钮与数值对齐报告
+
+## E. M0 — 权重契约
+
+- [x] E1 safetensors 头部解析、F16/BF16/F32/I8 dtype、64 位偏移
+- [x] E2 9 项权重发现与真实大小（主模型 15.97GB）
+- [x] E3 真实权重读取单测（3480 tensors）
+
+## F. M1 — 基础算子与 CUDA 层
+
+- [x] F1 ConvRot Hadamard-256 + 反量化（从 h3 MIT 干净移植）
+- [x] F2 CPU 参考算子：matmul / rmsnorm / rope / swiglu / attention
+- [x] F3 `lcat_ops_test`（含真实权重逐行反量化验证）
+- [x] F4 CUDA ConvRot dequant、F32 matmul（cuBLAS SGEMM）、RMSNorm、RoPE、SwiGLU、attention
+- [x] F5 `lcat_cuda_test` GPU↔CPU 数值对齐（最大误差 < 3e-6）
+- [x] F6 T5 注意力 kernel（relative bias + padding mask）
+- [x] F7 Gated GELU kernel
+- [ ] F8 safetensors mmap / 流式权重加载（降低 5.3GB 模型冷启动时间）
+- [ ] F9 数值稳定性收敛（见 G6）
+
+## G. M2 — UMT5 文本编码器
+
+- [x] G1 SentencePiece protobuf 解析、Unigram Viterbi、metaspace 预处理
+- [x] G2 `lcat_tokenizer_test`：中英文 token ID 与参考实现一致
+- [x] G3 UMT5 24 层 forward（4096/64 头×64、FFN 10240、T5 RMSNorm、gated GELU、padding mask）
+- [x] G4 修复线性权重转置、relative bucket 折半、3-D 输出形状校验
+- [x] G5 `lcat_umt5_test`：真实权重、形状/有限性/padding 全通过
+- [x] G7 ABI / .NET / WebUI 集成（B10、C6、D6）
+- [~] G6 **数值对齐收敛**：逐元素 embedding/位置 bias 一致、block0 cosine≈1.0、
+  单层注入 cosine≈1.0001；但完整 24 层全局 cosine≈0.156（F32 舍入累积）
+- [ ] G8 编码性能优化（当前约 100 秒/次，目标 < 10 秒）
+
+## H. M3 — LongCat DiT（13.6B / 48 层）
+
+- [ ] H1 审计 ComfyUI `model_longcat.py` 计算图与权重命名
+- [ ] H2 DiT 单层 forward：4096 维、32 头、SwiGLU 11008、adaLN 512→6×dim
+- [ ] H3 扩展到 48 层 + cond/noise 两阶段 + cond_cache + ref/speaker mask
+- [ ] H4 音频 cross-attn 与 `audio_modulation` / `MultiTalkAudioProjModel` 接口
+- [ ] H5 `lcat_dit_forward` 接入引擎函数表
+- [ ] H6 单步 noise pred 与 ComfyUI 数值对齐
+
+## I. M4 — 音频链路
+
+- [ ] I1 Whisper large-v3 编码器（fp16）
+- [ ] I2 `[T,5,5,1280]` → `[T,50,768]` 投影对齐
+- [ ] I3 双人音频 concat（after 模式）
+- [ ] I4 音频编码器单测
+
+## J. M5 — 8 步采样与 LoRA
+
+- [ ] J1 `BasicScheduler(simple, steps=8)` + `SplitSigmas(step=4)`
+- [ ] J2 OPSD 4 步（`add_noise=True`, cfg=1）
+- [ ] J3 DMD 4 步（`add_noise=False`, cfg=1）
+- [ ] J4 Euler sampler
+- [ ] J5 LoRA rank128 模块表（DMD/OPSD）+ BypassModelOnly
+- [ ] J6 分段采样：93 帧/段、overlap 13、25 fps
+- [ ] J7 逐步 sigma / noise pred 与 ComfyUI 日志对齐
+
+## K. M6 — Wan2.1 VAE 与真实出片
+
+- [ ] K1 Wan2.1 VAE（z_dim=16，非 Wan2.2 的 48）
+- [ ] K2 conv3d / group_norm CUDA kernel
+- [ ] K3 latent → RGB 解码，分段 overlap 拼接
+- [ ] K4 FFmpeg 写 MP4（h264 + 音轨）
+- [ ] K5 模式 1/2 端到端出片，`Generate(dry_run=false)` 返回真实 MP4
+- [ ] K6 24GB 显存调度：DiT 与 VAE 不常驻同时
+
+## L. M7 — 增量模式
+
+- [ ] L1 模式 2 sol_attn（tau=1.3、token_aug=256、dense_blocks=0,1,46,47）
+- [ ] L2 模式 3 RealESRGAN x2 超分
+- [ ] L3 模式 4 MuseTalk 1.5 唇形同步 UNet
+- [ ] L4 双人 SAM3 文本掩码分离（若需外部模型则明确边界）
+- [ ] L5 四种模式全部真实出片，WebUI 去掉 dry-run 默认
+
+## M. 验证与交付纪律
+
+- [x] M1 README / ROADMAP / ENGINE_TODO 文档
+- [x] M2 每阶段 Windows + Linux 双平台编译与 smoke
+- [ ] M3 四模式端到端回归测试（真实 MP4、帧数/时长正确）
+- [ ] M4 发布说明与最终验收清单
+
+---
+
+## 里程碑依赖
+
+```
+A 工程骨架 → B 运行时 → C .NET / D WebUI
+      ↓
+E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
+                                                   ↓
+                                        J M5 采样 → K M6 VAE 出片 → L M7 四模式
+```
+
+## 当前焦点
+
+G6（M2 数值对齐收敛）是当前唯一已知的质量缺口；单行算子已逐项对齐，
+下一步先做一次“导出参考反量化权重做 bit-level 对比”的诊断实验，
+若确认仅是 F32 累积误差则记录可接受阈值并转入 H1（DiT 计算图审计）。

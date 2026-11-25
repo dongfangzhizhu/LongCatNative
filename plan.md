@@ -227,7 +227,18 @@
   shape `[1,3,64,768]`，ALL PASS。
   CMake 与两套构建脚本加入 `lcat_i3_test`；CUDA 全量构建与基础测试、
   CPU-only 构建、I2 与 H4 回归均通过。
-- [ ] I4 音频编码器单测
+- [x] I4 音频编码器单测
+  新增 `scripts/test-audio.cmd`，一次性运行 I1（1 层 + 32 层 Whisper）、I2
+  （hidden → MultiTalk 投影）、I3（双人 concat after）与 H4（speaker map /
+  positions / audio cross-attn）回归；参考数据由仓库外 ComfyUI 脚本离线生成，
+  原生测试本身不依赖 Python。
+  实测套件输出 `[OK] audio encoder suite passed`：1 层 Whisper
+  `final max=4.2071e-03 cos=0.999999989`；32 层 `final max=1.9728e-01
+  rms=5.8418e-04 cos=0.999999715`，全层 OK；I2 features/projection 与 I3
+  concat 均 ALL PASS；H4 投影 `max=1.192e-06`、speaker map `max=2.980e-08`、
+  q_pos `max=1.907e-06`，端到端 shape/finite/cache 复用通过。
+  `lcat_whisper_test` / `lcat_i2_test` / `lcat_i3_test` 已加入 CUDA 与
+  CPU-only 两套构建目标，Windows 双平台构建均通过。
 
 ## J. M5 — 8 步采样与 LoRA
 
@@ -282,6 +293,7 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 time embedding、modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI
 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的
 特征与投影均 cosine≈1.0，逐元素误差在 F32 GEMM 累加噪声量级。
-下一步 I4 完成音频编码器单测汇总，再进入 J 阶段 8 步采样与 LoRA。
+下一步进入 J 阶段：J1 scheduler/split sigmas、J2 OPSD 4 步、J3 DMD 4 步与
+J4 Euler sampler，再接入 LoRA rank128 与分段采样。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

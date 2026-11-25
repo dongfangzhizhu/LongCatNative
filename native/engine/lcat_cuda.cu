@@ -10,9 +10,11 @@
 #include "lcat_cuda.h"
 
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +39,27 @@ static int set_cuda_error(const char *op, cudaError_t err) {
         cudaError_t lcat_cuda_err__ = (call);                                  \
         if (!set_cuda_error(#call, lcat_cuda_err__)) return 0;                 \
     } while (0)
+
+static int set_error_msg(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(g_last_error, sizeof(g_last_error), fmt, args);
+    va_end(args);
+    return 0;
+}
+
+static cublasHandle_t g_cublas = NULL;
+
+static int set_cublas_error(const char *op, cublasStatus_t status) {
+    if (status == CUBLAS_STATUS_SUCCESS) {
+        g_last_error[0] = 0;
+        strcat(g_last_error, "no CUDA operation has failed");
+        return 1;
+    }
+    snprintf(g_last_error, sizeof(g_last_error), "%s: cuBLAS status %d", op,
+             (int)status);
+    return 0;
+}
 
 static int query_devices(void) {
     if (g_device_count >= 0) return g_device_count;
@@ -207,26 +230,38 @@ __global__ void lcat_matmul_f32_kernel(const float *a, const float *b, float *c,
 
 int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                          lcat_f32_tensor *out) {
-    if (!a || !b || !out || a->ndim != 2 || b->ndim != 2 || !a->data || !b->data) return 0;
+    if (!a || !b || !out || a->ndim != 2 || b->ndim != 2 || !a->data || !b->data)
+        return set_error_msg("matmul: invalid tensor arguments (ndim %d/%d)",
+                             a ? a->ndim : -1, b ? b->ndim : -1);
     int64_t m = a->shape[0], k = a->shape[1], n = b->shape[1];
-    if (k != b->shape[0] || m <= 0 || n <= 0 || k <= 0) return 0;
-    if (m > INT_MAX || n > INT_MAX || k > INT_MAX) return 0;
+    if (k != b->shape[0] || m <= 0 || n <= 0 || k <= 0)
+        return set_error_msg("matmul: shape mismatch [%lld,%lld] x [%lld,%lld]",
+                             (long long)m, (long long)k,
+                             (long long)b->shape[0], (long long)n);
+    if (m > INT_MAX || n > INT_MAX || k > INT_MAX)
+        return set_error_msg("matmul: dimension exceeds INT_MAX");
     memset(out, 0, sizeof(*out));
     size_t elements = (size_t)m * (size_t)n;
     int64_t shape[2] = {m, n};
-    if (!alloc_output(out, 2, shape, elements)) return 0;
+    if (!alloc_output(out, 2, shape, elements))
+        return set_error_msg("matmul: output allocation failed (%llu floats)",
+                             (unsigned long long)elements);
 
     float *d_a = NULL, *d_b = NULL, *d_c = NULL;
-    dim3 grid(1, 1);
-    dim3 block(1, 1);
     if (!upload_array(a->data, (size_t)(m * k), &d_a)) goto fail;
     if (!upload_array(b->data, (size_t)(k * n), &d_b)) goto fail;
     LCAT_CUDA_CHECK(cudaMalloc((void **)&d_c, elements * sizeof(float)));
 
-    grid = dim3((int)((n + LCAT_MATMUL_TILE - 1) / LCAT_MATMUL_TILE),
-                (int)((m + LCAT_MATMUL_TILE - 1) / LCAT_MATMUL_TILE));
-    block = dim3(LCAT_MATMUL_TILE, LCAT_MATMUL_TILE);
-    lcat_matmul_f32_kernel<<<grid, block>>>(d_a, d_b, d_c, (int)m, (int)n, (int)k);
+    /* Row-major C[m,n] = A[m,k] * B[k,n] is column-major
+     * C^T[n,m] = B^T[n,k] * A^T[k,m], which is a plain cuBLAS SGEMM. */
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas))) goto fail;
+    {
+        const float alpha = 1.0f, beta = 0.0f;
+        if (!set_cublas_error("cublasSgemm",
+                cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            (int)n, (int)m, (int)k, &alpha,
+                            d_b, (int)n, d_a, (int)k, &beta, d_c, (int)n))) goto fail;
+    }
     if (!finish_kernel() || !download_output(d_c, out, elements)) goto fail;
 
     cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
@@ -508,6 +543,143 @@ int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
 
 fail:
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* T5 attention with relative-position bias and key padding mask.            */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_attention_bias_kernel(const float *q, const float *k,
+                                           const float *v, const float *bias,
+                                           const uint8_t *mask, float *out,
+                                           int heads, int dim, int seq) {
+    __shared__ float scratch[128];
+    int query = blockIdx.x;
+    int head = blockIdx.y;
+    int tid = threadIdx.x;
+    const float *qv = q + ((int64_t)query * heads + head) * dim;
+
+    float local_max = -INFINITY;
+    for (int j = tid; j < seq; j += blockDim.x) {
+        if (mask && !mask[j]) continue;
+        const float *kv = k + ((int64_t)j * heads + head) * dim;
+        float dot = 0.0f;
+        for (int d = 0; d < dim; ++d) dot += qv[d] * kv[d];
+        if (bias) dot += bias[((int64_t)head * seq + query) * seq + j];
+        local_max = fmaxf(local_max, dot);
+    }
+    float maxv = block_reduce_max(local_max, scratch);
+
+    float local_sum = 0.0f;
+    for (int j = tid; j < seq; j += blockDim.x) {
+        if (mask && !mask[j]) continue;
+        const float *kv = k + ((int64_t)j * heads + head) * dim;
+        float dot = 0.0f;
+        for (int d = 0; d < dim; ++d) dot += qv[d] * kv[d];
+        if (bias) dot += bias[((int64_t)head * seq + query) * seq + j];
+        local_sum += __expf(dot - maxv);
+    }
+    float sum = block_reduce_sum(local_sum, scratch);
+    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+
+    float *dst = out + ((int64_t)query * heads + head) * dim;
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < seq; ++j) {
+            if (mask && !mask[j]) continue;
+            const float *kv = k + ((int64_t)j * heads + head) * dim;
+            float dot = 0.0f;
+            for (int p = 0; p < dim; ++p) dot += qv[p] * kv[p];
+            if (bias) dot += bias[((int64_t)head * seq + query) * seq + j];
+            acc += __expf(dot - maxv) *
+                   v[((int64_t)j * heads + head) * dim + d];
+        }
+        dst[d] = acc * inv_sum;
+    }
+}
+
+int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
+                                 const lcat_f32_tensor *k,
+                                 const lcat_f32_tensor *v,
+                                 const float *bias, const uint8_t *mask,
+                                 lcat_f32_tensor *out) {
+    if (!q || !k || !v || !out || q->ndim != 3 || k->ndim != 3 || v->ndim != 3) return 0;
+    if (!q->data || !k->data || !v->data) return 0;
+    int64_t seq = q->shape[0], heads = q->shape[1], dim = q->shape[2];
+    if (k->shape[0] != seq || v->shape[0] != seq ||
+        k->shape[1] != heads || v->shape[1] != heads ||
+        k->shape[2] != dim || v->shape[2] != dim) return 0;
+    if (seq <= 0 || heads <= 0 || dim <= 0 || seq > INT_MAX || heads > INT_MAX || dim > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    size_t elements = (size_t)seq * (size_t)heads * (size_t)dim;
+    int64_t shape[3] = {seq, heads, dim};
+    if (!alloc_output(out, 3, shape, elements)) return 0;
+
+    float *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_bias = NULL, *d_out = NULL;
+    uint8_t *d_mask = NULL;
+    if (!upload_array(q->data, elements, &d_q)) goto fail;
+    if (!upload_array(k->data, elements, &d_k)) goto fail;
+    if (!upload_array(v->data, elements, &d_v)) goto fail;
+    if (bias && !upload_array(bias, (size_t)heads * (size_t)seq * (size_t)seq, &d_bias)) goto fail;
+    if (mask && !upload_array(mask, (size_t)seq, &d_mask)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_out, elements * sizeof(float)));
+
+    lcat_attention_bias_kernel<<<dim3((int)seq, (int)heads), 128>>>(
+        d_q, d_k, d_v, d_bias, d_mask, d_out, (int)heads, (int)dim, (int)seq);
+    if (!finish_kernel() || !download_output(d_out, out, elements)) goto fail;
+
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_bias);
+    cudaFree(d_mask); cudaFree(d_out);
+    return 1;
+
+fail:
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_bias);
+    cudaFree(d_mask); cudaFree(d_out);
+    lcat_f32_free(out);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* T5 gated FFN activation: gelu_tanh(a) * b                                 */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_gelu_mul_kernel(const float *a, const float *b,
+                                     float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = a[i];
+    float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    float gelu = 0.5f * x * (1.0f + tanhf(inner));
+    out[i] = gelu * b[i];
+}
+
+int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                           lcat_f32_tensor *out) {
+    if (!a || !b || !out || !a->data || !b->data) return 0;
+    size_t n = 1;
+    int ndim = a->ndim < 4 ? a->ndim : 4;
+    for (int i = 0; i < ndim; ++i) {
+        if (b->ndim != a->ndim || b->shape[i] != a->shape[i]) return 0;
+        n *= (size_t)a->shape[i];
+    }
+    if (!n || n > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, a->ndim, a->shape, n)) return 0;
+
+    float *d_a = NULL, *d_b = NULL, *d_o = NULL;
+    int threads = 256, blocks = 1;
+    if (!upload_array(a->data, n, &d_a)) goto fail;
+    if (!upload_array(b->data, n, &d_b)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, n * sizeof(float)));
+    blocks = (int)((n + threads - 1) / threads);
+    lcat_gelu_mul_kernel<<<blocks, threads>>>(d_a, d_b, d_o, (int)n);
+    if (!finish_kernel() || !download_output(d_o, out, n)) goto fail;
+
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_o);
+    return 1;
+
+fail:
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_o);
     lcat_f32_free(out);
     return 0;
 }

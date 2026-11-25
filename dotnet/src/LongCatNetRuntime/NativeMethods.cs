@@ -170,6 +170,12 @@ internal static class NativeMethods
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? tensorName,
         out nint outJson);
 
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "lcatrt_encode_text")]
+    internal static extern int EncodeText(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string modelPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string text,
+        int maxLen, nint outFloats, nint errorBuffer, nuint errorSize);
+
     internal static string ReadString(nint p) => p == nint.Zero ? "" : Marshal.PtrToStringUTF8(p) ?? "";
 
     internal static string? TakeString(nint p)

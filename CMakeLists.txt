@@ -50,6 +50,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_engine.c"
     "${E}/native/engine/lcat_tensor.c"
     "${E}/native/engine/lcat_spiece.c"
+    "${E}/native/engine/lcat_umt5.c"
     "${E}/native/third_party/cJSON.c")
 
 if(LCAT_CUDA_FOUND)
@@ -147,6 +148,12 @@ set_target_properties(lcat_cuda_test PROPERTIES
 add_executable(lcat_tokenizer_test "${E}/native/tests/lcat_tokenizer_test.c")
 target_link_libraries(lcat_tokenizer_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_tokenizer_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- M2 UMT5 encoder smoke test -------------------------------------------
+add_executable(lcat_umt5_test "${E}/native/tests/lcat_umt5_test.c")
+target_link_libraries(lcat_umt5_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_umt5_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 install(TARGETS lcatrt LIBRARY DESTINATION lib RUNTIME DESTINATION bin)

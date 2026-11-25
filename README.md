@@ -118,6 +118,7 @@ vae/wan_2.1_vae.safetensors                                      243 MB
 | POST | `/api/upload` | 上传参考图/音频/底片（≤512MB） |
 | POST | `/api/media/probe` | ffprobe 媒体信息 |
 | POST | `/api/tensor/info` | 检查 safetensors 并验证张量可加载（M1 ConvRot 诊断） |
+| POST | `/api/text/encode` | 原生 UMT5-XXL 文本编码（`{"text":...,"maxLen":512}`，返回形状/统计） |
 | GET | `/api/config` 的 `kernel_selftest` / `cuda_info` | 原生算子自检与 CUDA 编译/设备状态 |
 
 ## C ABI 用法
@@ -147,6 +148,11 @@ var result = await rt.GenerateAsync(new LcatGenerateRequest
     AudioPath = "speech.wav", DryRun = true
 }, progress);
 Console.WriteLine(result.RawJson);   // 含 stages / todo
+
+// M2：CUDA 构建上可用原生 UMT5 编码器（CPU fallback 返回 UNSUPPORTED）
+float[] cond = rt.EncodeText(
+    "C:/AI_Models/LongCat/text_encoders/umt5_xxl_int8_convrot.safetensors",
+    "a smiling woman in a red dress", maxLen: 512);   // [512,4096]
 ```
 
 原生库查找顺序：`LCATRT_NATIVE_DIR` → 程序目录 → `runtimes/<rid>/native/` →
@@ -163,6 +169,9 @@ Console.WriteLine(result.RawJson);   // 含 stages / todo
   （含 P/Invoke 进度回调、`cuda_info`、诚实 TODO）
 - WebUI：`/`、`/app.css` 200；`/api/config`、`/api/status` 正常；
   POST `/api/generate` → 作业完成 → 阶段计划/日志/历史全部正确
+- M2：`lcat_tokenizer_test` ALL PASS（token ID 与 SentencePiece 参考一致）；
+  `lcat_umt5_test` 真实权重 ALL PASS（约 100 s，形状/有限性/padding 检查）；
+  逐层与 ComfyUI 对齐详见 `docs/ROADMAP.md`（完整 24 层数值尚未收敛）
 
 ## 许可与来源
 

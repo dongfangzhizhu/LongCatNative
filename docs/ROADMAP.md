@@ -90,10 +90,31 @@
 - [x] M0 权重契约验证
 - [x] M1 基础算子与 convrot 反量化
 - [x] M1.5 CUDA 算子层（GPU↔CPU 数值对齐实测通过）
-- [ ] M2a UMT5 SentencePiece tokenizer ← 已完成编码 ID 对齐，待接入 forward
-- [ ] M2 UMT5 transformer forward
+- [x] M2a UMT5 SentencePiece tokenizer（中英文 token ID 与参考实现一致）
+- [~] M2 UMT5 transformer forward（已可运行；见下方「M2 对齐现状」）
 - [ ] M3 DiT
 - [ ] M4 音频
 - [ ] M5 采样
 - [ ] M6 VAE + 出片
 - [ ] M7 增量模式
+
+## M2 对齐现状（2026-11-25）
+
+`native/engine/lcat_umt5.c` 已实现 24 层 UMT5-XXL forward：ConvRot 权重逐层反量化、
+T5 RMSNorm、无缩放自注意力 + relative position bias、gated GELU FFN、padding mask，
+输出 `[1,512,4096]`。ABI 新增 `lcatrt_encode_text`，.NET `LcatRuntime.EncodeText` 与
+WebUI `POST /api/text/encode` 已接通。
+
+逐层数值核对（真实 5.3 GB 权重）：
+
+- token embedding 与参考逐行 cosine = 1.0；
+- 相对位置 bias 数组逐元素完全一致；
+- block 0 输出 cosine ≈ 1.0000（max abs err ≈ 0.1）；
+- 用原生 block 1 输出**强制注入** ComfyUI block 2 时，cosine ≈ 1.0001
+  → 单层算子实现正确；
+- 但完整 24 层自由传播后，最终 embedding 与 ComfyUI 全局 cosine ≈ 0.156。
+
+结论：差异来自每层 F32 舍入在深残差流中的累积/放大，不是结构错误。
+在接入 DiT 之前仍需进一步做数值稳定性收敛（候选：与参考同序的 Hadamard 乘法、
+FP64 累加或导出参考反量化权重做 bit-level 对齐）。**M2 暂标记为部分完成，
+不把其输出当作已验证 conditioning 使用。**

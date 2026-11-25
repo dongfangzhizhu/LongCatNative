@@ -426,3 +426,44 @@ int LCATRT_CALL lcatrt_tensor_info(const char *path, const char *tensor_name,
     lcat_st_close(&h);
     return LCATRT_OK;
 }
+
+/* --- M2 UMT5 text encoder (additive; ABI version remains 1) ------------- */
+#include "lcat_umt5.h"
+
+int LCATRT_CALL lcatrt_encode_text(const char *model_path, const char *text,
+                                   int max_len, float *out_floats,
+                                   char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!model_path || !text || !out_floats || max_len < 2)
+        return LCATRT_ERR_INVALID_ARGUMENT;
+    if (!lcat_cuda_runtime_available()) {
+        if (error && error_size)
+            snprintf(error, error_size, "%s", lcat_cuda_last_error());
+        return LCATRT_ERR_UNSUPPORTED;
+    }
+    int32_t *ids = (int32_t *)malloc((size_t)max_len * sizeof(int32_t));
+    uint8_t *mask = (uint8_t *)malloc((size_t)max_len);
+    lcat_f32_tensor emb = {0};
+    if (!ids || !mask) {
+        free(ids); free(mask);
+        if (error && error_size)
+            snprintf(error, error_size, "out of memory for UMT5 token buffers");
+        return LCATRT_ERR_OUT_OF_MEMORY;
+    }
+    if (!lcat_umt5_encode_text(model_path, text, ids, mask, max_len,
+                               &emb, error, error_size)) {
+        free(ids); free(mask);
+        return LCATRT_ERR_MODEL;
+    }
+    size_t count = (size_t)max_len * (size_t)4096;
+    if (emb.ndim != 3 || emb.shape[0] != 1 || emb.shape[1] != max_len ||
+        emb.shape[2] != 4096 || (size_t)emb.shape[1] * (size_t)emb.shape[2] != count) {
+        lcat_f32_free(&emb); free(ids); free(mask);
+        if (error && error_size)
+            snprintf(error, error_size, "unexpected UMT5 output shape");
+        return LCATRT_ERR_MODEL;
+    }
+    memcpy(out_floats, emb.data, count * sizeof(float));
+    lcat_f32_free(&emb); free(ids); free(mask);
+    return LCATRT_OK;
+}

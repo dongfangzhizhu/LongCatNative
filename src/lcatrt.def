@@ -19,3 +19,4 @@ EXPORTS
     lcatrt_kernel_selftest
     lcatrt_cuda_info
     lcatrt_tensor_info
+    lcatrt_encode_text

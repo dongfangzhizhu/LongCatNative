@@ -38,6 +38,17 @@ int lcat_cuda_swiglu_f32(const lcat_f32_tensor *gate, const lcat_f32_tensor *up,
 int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
                             const lcat_f32_tensor *v, int causal,
                             lcat_f32_tensor *out);
+/* T5 self-attention: q/k/v [seq, heads, dim], bias [heads, seq, seq] (may be
+ * NULL), mask [seq] (may be NULL). Scores are unscaled because ComfyUI's T5
+ * cancels SDPA's 1/sqrt(dim) by pre-scaling K by sqrt(dim). */
+int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
+                                 const lcat_f32_tensor *k,
+                                 const lcat_f32_tensor *v,
+                                 const float *bias, const uint8_t *mask,
+                                 lcat_f32_tensor *out);
+/* Elementwise gated GELU: out = gelu_tanh(a) * b. */
+int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                           lcat_f32_tensor *out);
 
 #ifdef __cplusplus
 }

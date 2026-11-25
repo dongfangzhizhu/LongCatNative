@@ -68,7 +68,8 @@ int main(int argc, char **argv) {
     };
     check_ids(tok, "a smiling woman in a red dress, cinematic lighting",
               english, (int)(sizeof(english) / sizeof(english[0])));
-    check_ids(tok, "一位穿红色连衣裙的女士在微笑，电影感光照",
+    /* U+ escapes keep the source valid under MSVC's codepage-936 build. */
+    check_ids(tok, "\xE4\xB8\x80\xE4\xBD\x8D\xE7\xA9\xBF\xE7\xBA\xA2\xE8\x89\xB2\xE8\xBF\x9E\xE8\xA1\xA3\xE8\xA3\x99\xE7\x9A\x84\xE5\xA5\xB3\xE5\xA3\xAB\xE5\x9C\xA8\xE5\xBE\xAE\xE7\xAC\x91\xEF\xBC\x8C\xE7\x94\xB5\xE5\xBD\xB1\xE6\x84\x9F\xE5\x85\x89\xE7\x85\xA7",
               chinese, (int)(sizeof(chinese) / sizeof(chinese[0])));
 
     lcat_spiece_free(tok);

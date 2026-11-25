@@ -73,6 +73,9 @@ int lcat_st_read_convrot_rows(const lcat_st_header *h, const char *name,
                               uint64_t row_start, uint64_t row_count,
                               lcat_f32_tensor *out, char *error, size_t error_size);
 void lcat_f32_free(lcat_f32_tensor *t);
+/* Row-major transpose of a 2-D tensor (used for PyTorch Linear weights,
+ * whose safetensors layout is [out_features, in_features]). */
+int lcat_f32_transpose(const lcat_f32_tensor *in, lcat_f32_tensor *out);
 
 /* --- standalone ConvRot primitive (exported for tests) ------------------ */
 /* Convert one I8 ConvRot matrix [rows x columns] (columns multiple of 256)

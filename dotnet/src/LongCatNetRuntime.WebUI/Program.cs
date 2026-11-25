@@ -192,6 +192,24 @@ app.MapPost("/api/media/probe", async (HttpContext ctx, RuntimeHost host) =>
     catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
 });
 
+app.MapPost("/api/text/encode", async (HttpContext ctx, RuntimeHost host, WebUiOptions opt) =>
+{
+    try
+    {
+        using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+        var body = doc.RootElement;
+        string text = body.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
+        if (string.IsNullOrWhiteSpace(text)) return Results.BadRequest(new { error = "text required" });
+        string model = body.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(m.GetString())
+            ? m.GetString()!
+            : Path.Combine(string.IsNullOrWhiteSpace(opt.ModelDir) ? "C:/AI_Models/LongCat" : opt.ModelDir,
+                           "text_encoders/umt5_xxl_int8_convrot.safetensors");
+        int maxLen = body.TryGetProperty("maxLen", out var l) && l.TryGetInt32(out int n) ? n : 512;
+        return Results.Ok(await Task.Run(() => host.EncodeText(model, text, maxLen)));
+    }
+    catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
 Console.WriteLine($"LongCatNative WebUI -> http://{options.Host}:{options.Port}/");
 Console.WriteLine($"  workdir : {options.WorkDir}");
 Console.WriteLine($"  modeldir: {options.ModelDir} (native auto-discovers the rest)");

@@ -85,6 +85,35 @@ public sealed class LcatRuntime : IDisposable
         finally { Marshal.FreeHGlobal(errorBuffer); }
     }
 
+    /// <summary>Encode a prompt with UMT5-XXL into [maxLen, 4096] floats.
+    /// This is a long-running CUDA operation; callers should run it off the UI thread.</summary>
+    public float[] EncodeText(string modelPath, string text, int maxLen = 512)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
+        ArgumentNullException.ThrowIfNull(text);
+        if (maxLen < 2) throw new ArgumentOutOfRangeException(nameof(maxLen));
+        const int dim = 4096;
+        var result = new float[maxLen * dim];
+        nint buffer = Marshal.AllocHGlobal(result.Length * sizeof(float));
+        nint errorBuffer = Marshal.AllocHGlobal(1024);
+        try
+        {
+            Marshal.WriteByte(errorBuffer, 0, 0);
+            int rc = NativeMethods.EncodeText(modelPath, text, maxLen,
+                buffer, errorBuffer, 1024);
+            if (rc != 0)
+                throw new LcatRuntimeException((LcatStatus)rc,
+                    Marshal.PtrToStringUTF8(errorBuffer) ?? "UMT5 encoding failed");
+            Marshal.Copy(buffer, result, 0, result.Length);
+            return result;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+            Marshal.FreeHGlobal(errorBuffer);
+        }
+    }
+
     public void Cancel() => Check(NativeMethods.Cancel(Handle));
 
     public bool IsCancelled => NativeMethods.IsCancelled(Handle) != 0;

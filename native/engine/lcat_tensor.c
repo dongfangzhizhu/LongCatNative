@@ -443,6 +443,21 @@ void lcat_f32_free(lcat_f32_tensor *t) {
     memset(t, 0, sizeof(*t));
 }
 
+int lcat_f32_transpose(const lcat_f32_tensor *in, lcat_f32_tensor *out) {
+    if (!in || !out || in->ndim != 2 || !in->data) return 0;
+    int64_t rows = in->shape[0], cols = in->shape[1];
+    if (rows <= 0 || cols <= 0) return 0;
+    memset(out, 0, sizeof(*out));
+    out->data = (float *)malloc((size_t)rows * (size_t)cols * sizeof(float));
+    if (!out->data) return 0;
+    out->ndim = 2; out->shape[0] = cols; out->shape[1] = rows;
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c)
+            out->data[(size_t)c * (size_t)rows + (size_t)r] =
+                in->data[(size_t)r * (size_t)cols + (size_t)c];
+    return 1;
+}
+
 /* --- CPU reference operators ------------------------------------------- */
 int lcat_op_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                        lcat_f32_tensor *out) {

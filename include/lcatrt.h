@@ -184,6 +184,13 @@ LCATRT_API char *LCATRT_CALL lcatrt_cuda_info(void);
 LCATRT_API int LCATRT_CALL lcatrt_tensor_info(const char *path,
                                               const char *tensor_name,
                                               char **out_json);
+/* M2: encode a prompt with the native UMT5-XXL text encoder. `out_floats`
+ * must hold max_len * 4096 floats and receives a row-major [1,max_len,4096]
+ * tensor. Requires a CUDA build. Returns LCATRT_ERR_UNSUPPORTED otherwise. */
+LCATRT_API int LCATRT_CALL lcatrt_encode_text(const char *model_path,
+                                              const char *text, int max_len,
+                                              float *out_floats,
+                                              char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

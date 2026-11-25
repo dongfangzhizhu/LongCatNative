@@ -330,7 +330,23 @@
   `case0..case4` 全部 `OK`，`ALL PASS`。
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_segment.c` 与 `lcat_j6_test`；
   两套构建与测试均通过。
-- [ ] J7 逐步 sigma / noise pred 与 ComfyUI 日志对齐
+- [x] J7 逐步 sigma / noise pred 与 ComfyUI 日志对齐
+  核对 ComfyUI `sample_euler` 回调参数后确认：`callback` 收到当前 `x`、
+  `sigma_hat` 与 denoiser 输出 `denoised`；LongCat 为 CONST/FLOW，回调里的
+  velocity 应按 `v = (x - denoised) / sigma_hat` 还原。新增
+  `work/reference_j7.py`：用同一个 16 元素噪声/latent 分别执行 OPSD
+  （`sigmas[:5]`，真实噪声）与 DMD（`sigmas[4:]`，零噪声）段，记录每步
+  `sigma_hat/x/v` 到 `j7/opsd.txt`、`j7/dmd.txt`，并额外导出
+  `noise.bin` / `latent.bin`，确保原生测试与 ComfyUI 使用完全相同的初值。
+  新增 `native/tests/lcat_j7_test.c`：从 `lcat_sigma_simple(8)` +
+  `lcat_sigma_split(4)` 得到两段 sigma，调用 J4 的 `lcat_sample_euler`
+  与 `lcat_euler_step_fn`，逐步比较 sigma、当前 x 与 velocity，而不只是核对
+  最终输出。对齐结果：OPSD `steps=4/4 sigma=0.0000e+00 x=0.0000e+00
+  v=8.9407e-08 OK`；DMD `steps=4/4 sigma=0.0000e+00 x=3.7253e-09
+  v=3.7253e-09 OK`，均 ALL PASS（残差为参考文本 9 位小数与 F32 累加量级）。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_j7_test`；CUDA 全量构建和
+  `lcat_ops_test` / `lcat_cuda_test` / `lcat_tokenizer_test` 基础测试通过，
+  J1–J6 全部回归通过；CPU-only 构建和 smoke / ops / J4 / J7 测试通过。
 
 ## K. M6 — Wan2.1 VAE 与真实出片
 
@@ -375,10 +391,11 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + I3（双人 concat after）+ I4（音频套件）+ J1（sigma/split）
 + J2（OPSD 4 步）+ J3（DMD 4 步）+ J4（通用 Euler）
 + J5（rank128 LoRA 模块表 / BypassModelOnly）
-+ J6（93 帧/段、overlap 13、25 fps 分段表）已交付：time embedding、
++ J6（93 帧/段、overlap 13、25 fps 分段表）
++ J7（逐步 sigma / noise pred 日志）已交付：time embedding、
 modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量
 对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征
 与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量、J6 的分段表
-均逐元素对齐。下一步 J7 实现逐步 sigma / noise pred 与 ComfyUI 日志对齐。
+与 J7 的逐步日志均逐元素对齐。下一步进入 K1：Wan2.1 VAE（z_dim=16）与真实出片链路。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

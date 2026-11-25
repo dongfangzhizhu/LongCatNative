@@ -86,8 +86,10 @@
 - [x] G4 修复线性权重转置、relative bucket 折半、3-D 输出形状校验
 - [x] G5 `lcat_umt5_test`：真实权重、形状/有限性/padding 全通过
 - [x] G7 ABI / .NET / WebUI 集成（B10、C6、D6）
-- [~] G6 **数值对齐收敛**：逐元素 embedding/位置 bias 一致、block0 cosine≈1.0、
-  单层注入 cosine≈1.0001；但完整 24 层全局 cosine≈0.156（F32 舍入累积）
+- [x] G6a bit-level 反量化诊断：原生 `wi_0` 与 ComfyUI 反量化结果
+  4194 万元素最大绝对误差 5.96e-07、RMS 误差 3.66e-08 → 权重加载不是偏差来源
+- [~] G6b **数值对齐收敛**：逐元素 embedding/位置 bias 一致、block0 cosine≈1.0、
+  单层注入 cosine≈1.0001；但完整 24 层全局 cosine≈0.156（F32 舍入在深残差流累积）
 - [ ] G8 编码性能优化（当前约 100 秒/次，目标 < 10 秒）
 
 ## H. M3 — LongCat DiT（13.6B / 48 层）

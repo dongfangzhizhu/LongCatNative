@@ -2,6 +2,7 @@
  * Verifies numerical correctness before these kernels are used to build
  * larger LongCat blocks. Run with an optional weight path to also exercise
  * real INT8 ConvRot loading from the 15.97 GB checkpoint header. */
+#include "lcat_engine.h"
 #include "lcat_tensor.h"
 #include "lcatrt.h"
 
@@ -177,8 +178,26 @@ static void test_real_weight(const char *path) {
     lcat_st_close(&h);
 }
 
+/* H5: the internal engine table exposes only implemented operators. */
+static void test_engine_table(void) {
+    printf("=== Engine operator table ===\n");
+    const lcat_ops *ops = lcat_engine_ops();
+    check(ops != NULL, "engine ops table is available");
+    if (!ops) return;
+    check(ops->dit_forward_full != NULL, "full DiT forward is wired");
+    check(ops->dit_forward == NULL, "coarse DiT slot remains honestly unimplemented");
+    check(!lcat_engine_available(), "end-to-end inference gate remains closed until M6");
+    char err[256] = {0};
+    lcat_f32_tensor out = {0};
+    int rc = ops->dit_forward_full(NULL, NULL, 1.0f, NULL, NULL, NULL,
+                                   NULL, &out, err, sizeof(err));
+    check(rc == 0 && strstr(err, "bad arguments") != NULL,
+          "table dispatch reaches lcat_dit_forward argument validation");
+}
+
 int main(int argc, char **argv) {
     printf("lcatrt M1 operator tests (runtime %s)\n\n", lcatrt_version());
+    test_engine_table();
     test_hadamard();
     test_convrot_dequant();
     test_operators();

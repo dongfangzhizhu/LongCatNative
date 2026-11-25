@@ -1,17 +1,36 @@
 /* Engine contract implementation.
  *
- * HONEST STATE: this build ships the full planning/orchestration/media layer
- * and the operator contract in lcat_engine.h. The heavy tensor kernels are
- * NOT implemented. They are listed explicitly below so no caller can mistake
- * a plan for a rendered video. Implementing them is the multi-week port of
- * the 13.6B int8-convrot DiT, UMT5, Whisper, Wan VAE, MuseTalk UNet and
- * RealESRGAN to C/CUDA.
+ * HONEST STATE: this build ships the planning/orchestration/media layer,
+ * the UMT5 text encoder and the single-step LongCat DiT forward (including
+ * audio). The rest of the inference graph — 8-step sampler, Whisper, Wan VAE,
+ * MuseTalk UNet and RealESRGAN — is still pending, so the end-to-end
+ * `lcat_engine_available()` gate stays 0 until real MP4 output works.
+ * `lcat_engine_ops()` exposes only the operators that are actually live.
  */
 #include "lcat_engine.h"
 #include "lcat_tensor.h"
 #include "lcat_cuda.h"
 
 #include <string.h>
+
+/* --- H5: live operator table -------------------------------------------- */
+static int ops_dit_forward_full(const char *model_path,
+                                const lcat_f32_tensor *x, float timestep,
+                                const lcat_f32_tensor *context,
+                                const lcat_f32_tensor *cond,
+                                const lcat_f32_tensor *ref,
+                                const lcat_dit_options *opts,
+                                lcat_f32_tensor *out,
+                                char *error, size_t error_size) {
+    return lcat_dit_forward(model_path, x, timestep, context, cond, ref,
+                            opts, out, error, error_size);
+}
+
+static const lcat_ops g_lcat_ops = {
+    .dit_forward_full = ops_dit_forward_full
+};
+
+const lcat_ops *lcat_engine_ops(void) { return &g_lcat_ops; }
 
 /* M1: host-side operator layer is live (ConvRot dequant + CPU reference
  * kernels). Full DiT/VAE/encoder graph is still pending, so the model
@@ -91,7 +110,7 @@ static const char *kModelTodo =
     "{\"op\":\"umt5_encode\",\"why\":\"UMT5-XXL int8 text encoder port pending\"},"
     "{\"op\":\"whisper_encode\",\"why\":\"Whisper large-v3 audio encoder port pending\"},"
     "{\"op\":\"wan_vae\",\"why\":\"Wan 2.1 VAE encode/decode port pending\"},"
-    "{\"op\":\"dit_forward\",\"why\":\"LongCat 1.6 48-layer int8-convrot DiT + DMD/OPSD 8-step schedule pending\"}"
+    "{\"op\":\"dit_sampler\",\"why\":\"single-step DiT forward is live; DMD/OPSD 8-step schedule pending\"}"
     "]";
 
 static const char *kMuseTodo =

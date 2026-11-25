@@ -133,7 +133,12 @@
   端到端 1 层 raw 音频 + speaker masks + 0.5 guidance：shape/finite 通过，
   cond cache 复用 max diff=0，strength 0.5 vs 1.0 输出 max diff=0.131。
   H2/H3 回归与 CPU-only 构建均通过。
-- [ ] H5 `lcat_dit_forward` 接入引擎函数表
+- [x] H5 `lcat_dit_forward` 接入引擎函数表
+  `lcat_engine.h` 新增 `dit_forward_full` 槽与 `lcat_engine_ops()`，
+  `lcat_engine.c` 仅暴露已实现的算子（粗粒度 `dit_forward` 仍为 NULL），
+  `lcat_engine_available()` 保持 0 直到 M6 真实出片；todo JSON 把已完成的单步 DiT
+  改为仍待办的 `dit_sampler`（DMD/OPSD 8 步）。
+  `lcat_ops_test` 通过表分发验证参数校验路径；Windows CPU/CUDA 两套构建与测试通过。
 - [ ] H6 单步 noise pred 与 ComfyUI 数值对齐
 
 ## I. M4 — 音频链路

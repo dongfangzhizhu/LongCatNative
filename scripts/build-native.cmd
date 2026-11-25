@@ -10,7 +10,7 @@ rem at runtime and the operator contract is pure C.
 if exist build\ninja rd /s /q build
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 goto :fail
-cmake --build build --target lcatrt lcatrt_smoke --parallel
+cmake --build build --target lcatrt lcatrt_smoke lcat_ops_test --parallel
 if errorlevel 1 goto :fail
 
 if not exist dist\win-x64 mkdir dist\win-x64

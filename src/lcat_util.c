@@ -40,14 +40,26 @@ char *lcat_path_join(const char *a, const char *b) {
 
 int lcat_file_exists(const char *p) {
     if (!p) return 0;
+#ifdef _WIN32
+    /* MSVC's stat() can fail with EOVERFLOW on >2 GB files; this project's
+     * weights routinely exceed that. GetFileAttributesA has no such limit. */
+    DWORD attr = GetFileAttributesA(p);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
     struct stat st;
     return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+#endif
 }
 
 int lcat_dir_exists(const char *p) {
     if (!p) return 0;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(p);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
     struct stat st;
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
 }
 
 void lcat_ensure_dir(const char *p) {

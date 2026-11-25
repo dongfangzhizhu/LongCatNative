@@ -23,7 +23,7 @@
 | .NET P/Invoke 封装（SafeHandle/async） | ✅ 完成，smoke 通过 |
 | WebUI（对齐 Gradio 四模式六分辨率） | ✅ 完成，HTTP 全流程验证通过 |
 | M1 基础算子层（safetensors ConvRot 读取 + CPU kernel） | ✅ 完成（真实 15.97GB 权重验证通过） |
-| M1.5 CUDA 算子层（ConvRot/matmul/RMSNorm/RoPE/SwiGLU/attention） | ✅ 代码完成，CPU fallback 已验证；GPU 对齐测试待 `reg.exe` 安全策略放行 |
+| M1.5 CUDA 算子层（ConvRot/matmul/RMSNorm/RoPE/SwiGLU/attention） | ✅ 完成（RTX 4090 实测，6 类算子与 CPU reference 数值对齐） |
 | **DiT / UMT5 / Whisper / Wan VAE 推理** | ❌ **TODO**（见 `docs/ROADMAP.md` M2–M6） |
 | **MuseTalk UNet / RealESRGAN 推理** | ❌ **TODO**（M7） |
 
@@ -155,6 +155,8 @@ Console.WriteLine(result.RawJson);   // 含 stages / todo
 
 - Windows（MinGW-w64 + Ninja）：`lcatrt.dll` / smoke `ALL PASS`
 - Linux（WSL Debian + gcc）：`liblcatrt.so` / smoke `ALL PASS`
+- Windows CUDA 构建（MSVC + nvcc 13.3，SM89）：`lcatrt.dll` / smoke `ALL PASS`；
+  `lcat_cuda_test` 全部 GPU↔CPU 对齐通过（最大误差 2.86e-06）
 - CPU fallback 构建：`lcat_ops_test` ALL PASS；`lcat_cuda_test` SKIP（明确报告 CUDA 未编译）
 - .NET：`dotnet build` 0 warning / 0 error；`LongCatSmoke` `DOTNET SMOKE ALL PASS`
   （含 P/Invoke 进度回调、`cuda_info`、诚实 TODO）

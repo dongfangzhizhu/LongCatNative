@@ -57,6 +57,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_whisper.c"
     "${E}/native/engine/lcat_sampler.c"
     "${E}/native/engine/lcat_lora.c"
+    "${E}/native/engine/lcat_segment.c"
     "${E}/native/third_party/cJSON.c")
 
 if(LCAT_CUDA_FOUND)
@@ -232,6 +233,12 @@ set_target_properties(lcat_j4_test PROPERTIES
 add_executable(lcat_j5_test "${E}/native/tests/lcat_j5_test.c")
 target_link_libraries(lcat_j5_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_j5_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- J6 segment planner test -----------------------------------------------
+add_executable(lcat_j6_test "${E}/native/tests/lcat_j6_test.c")
+target_link_libraries(lcat_j6_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_j6_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- Diagnostic: dump one tensor as F32 -----------------------------------

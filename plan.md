@@ -314,7 +314,22 @@
   LoRA 权重常驻/换入策略留待 J6/K6 的采样与显存调度阶段。
   CMake、CUDA/CPU-only 构建脚本加入 `lcat_lora.c` 与 `lcat_j5_test`；
   两套构建与测试均通过。
-- [ ] J6 分段采样：93 帧/段、overlap 13、25 fps
+- [x] J6 分段采样：93 帧/段、overlap 13、25 fps
+  新增 `native/engine/lcat_segment.c/.h`：`lcat_segment_plan()` 按真实工作流
+  子图的数学表达式生成分段表。默认 `length=93`、`overlap=13`、`fps=25`，
+  `stride=length-overlap=80`，迭代数
+  `max(1, ceil((duration*25 - overlap) / stride))`；每段
+  `frame_offset = i*stride`、`noise_seed = base_seed + i`（mod 2^64）、
+  首段 `trim_frames=0`、后续段裁掉按 4 帧对齐后的 overlap（13）。
+  调度表同时给出 `target_frames = ceil(duration*fps)` 与
+  `total_frames = overlap + count*stride`，供 K3 overlap 拼接使用。
+  新增 `work/reference_j6.py` 直接读取工作流 JSON 中的
+  `ComfyMathExpression` 节点字符串并求值，而非手写公式。
+  `native/tests/lcat_j6_test.c` 覆盖 5 个时长（含 6.92s 整除边界、
+  8s/20.5s 非整除及 64 位 seed 溢出）：
+  `case0..case4` 全部 `OK`，`ALL PASS`。
+  CMake、CUDA/CPU-only 构建脚本加入 `lcat_segment.c` 与 `lcat_j6_test`；
+  两套构建与测试均通过。
 - [ ] J7 逐步 sigma / noise pred 与 ComfyUI 日志对齐
 
 ## K. M6 — Wan2.1 VAE 与真实出片
@@ -359,11 +374,11 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + I1（Whisper large-v3 编码器）+ I2（Whisper hidden → MultiTalk 投影）
 + I3（双人 concat after）+ I4（音频套件）+ J1（sigma/split）
 + J2（OPSD 4 步）+ J3（DMD 4 步）+ J4（通用 Euler）
-+ J5（rank128 LoRA 模块表 / BypassModelOnly）已交付：time embedding、
++ J5（rank128 LoRA 模块表 / BypassModelOnly）
++ J6（93 帧/段、overlap 13、25 fps 分段表）已交付：time embedding、
 modulation、patch embedding、音频投影与 speaker 位置均与 ComfyUI 参考向量
 对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层 Whisper 输出、I2 的特征
-与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量均逐元素对齐。
-下一步 J6 实现 93 帧/段、overlap 13、25 fps 的分段采样，
-再接 J7 逐步日志对齐。
+与投影、J1 的 sigma/split、J2/J3/J4 的采样、J5 的 LoRA 增量、J6 的分段表
+均逐元素对齐。下一步 J7 实现逐步 sigma / noise pred 与 ComfyUI 日志对齐。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

@@ -79,3 +79,18 @@ int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
 int lcat_cuda_silu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
     (void)x; (void)out; return 0;
 }
+
+int lcat_cuda_relu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
+    (void)x; (void)out; return 0;
+}
+int lcat_cuda_rope_1d_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                          const float *pos, int n) {
+    (void)q; (void)k; (void)pos; (void)n; return 0;
+}
+
+int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
+                                        const lcat_f32_tensor *k,
+                                        const float *v, int speakers,
+                                        lcat_f32_tensor *out) {
+    (void)q; (void)k; (void)v; (void)speakers; (void)out; return 0;
+}

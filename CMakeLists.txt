@@ -53,6 +53,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_umt5.c"
     "${E}/native/engine/lcat_dit.c"
     "${E}/native/engine/lcat_dit_full.c"
+    "${E}/native/engine/lcat_dit_audio.c"
     "${E}/native/third_party/cJSON.c")
 
 if(LCAT_CUDA_FOUND)
@@ -168,6 +169,12 @@ set_target_properties(lcat_dit_test PROPERTIES
 add_executable(lcat_dit_full_test "${E}/native/tests/lcat_dit_full_test.c")
 target_link_libraries(lcat_dit_full_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_dit_full_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- H4 audio chain smoke test --------------------------------------------
+add_executable(lcat_audio_test "${E}/native/tests/lcat_audio_test.c")
+target_link_libraries(lcat_audio_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_audio_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- Diagnostic: dump one tensor as F32 -----------------------------------

@@ -120,7 +120,19 @@
   已在 H2 验证 cosine=1.0。`lcat_dit_full_test` 2 层 + 48 层真实权重 ALL PASS
   （48 层输出 finite、cache 复用 max diff=0，8m10s）。speaker_masks 明确报错，
   留待 H4 音频链路。全部 6 套 CUDA 测试 + CPU-only 构建通过。
-- [ ] H4 音频 cross-attn 与 `audio_modulation` / `MultiTalkAudioProjModel` 接口
+- [x] H4 音频 cross-attn 与 `audio_modulation` / `MultiTalkAudioProjModel` 接口
+  交付 `native/engine/lcat_dit_audio.c/.h`：`MultiTalkAudioProjModel` + `project_audio_frames`
+  窗口选择、`speaker_attn_map`/`speaker_positions`（mask 行数可多于音频说话人数，含背景行）、
+  逐帧 audio cross-attn（q/k 独立 1D RoPE、k RMSNorm）与 audio adaLN/零音频 guidance；
+  `lcat_dit_options` 新增 `audio_embed`/`audio_strength`/`speaker_masks_count`，
+  `lcat_dit_forward` 在 text cross-attn 之后、FFN 之前接入音频分支。
+  CUDA 新增 relu、1-D RoPE、speaker attention map kernel（含 CPU stub）。
+  修复 `load_linear` 把 bias 名拼成 `xxx.weight.bias` 的旧 bug（DiT 全部 Linear bias 此前被静默跳过）。
+  `lcat_audio_test` 对 ComfyUI 参考向量：投影 98304 元素 max=1.69e-02/rms=5.60e-03
+  （F32 51k 项累加）、speaker map max=2.98e-08、q_pos max=1.91e-06、k_pos 完全一致；
+  端到端 1 层 raw 音频 + speaker masks + 0.5 guidance：shape/finite 通过，
+  cond cache 复用 max diff=0，strength 0.5 vs 1.0 输出 max diff=0.131。
+  H2/H3 回归与 CPU-only 构建均通过。
 - [ ] H5 `lcat_dit_forward` 接入引擎函数表
 - [ ] H6 单步 noise pred 与 ComfyUI 数值对齐
 
@@ -179,9 +191,10 @@ E M0 权重 → F M1 算子 → G M2 文本编码 → H M3 DiT → I M4 音频
 
 ## 当前焦点
 
-H2（单层）+ H3（48 层双流）已交付并通过真实权重 smoke；time embedding、
-modulation、patch embedding 均已与 ComfyUI 逐元素对齐（cosine=1.0）。
-下一步按 H4 音频链路（含 speaker_masks/speaker_positions），再在 H5/H6
-接入 8 步采样与单步 noise pred 的完整数值对齐。
+H2（单层）+ H3（48 层双流）+ H4（音频链路）已交付并通过真实权重 smoke；
+time embedding、modulation、patch embedding 均已与 ComfyUI 逐元素对齐（cosine=1.0），
+音频投影与 speaker 位置已与 ComfyUI 参考向量对齐。
+下一步 H5 将 `lcat_dit_forward` 接入引擎函数表，H6 做单步 noise pred 与
+ComfyUI 的完整数值对齐（含 G6b 的 UMT5 深残差累积偏差影响评估）。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积），
 在接入完整 conditioning 前需在 H6 一并评估其影响。

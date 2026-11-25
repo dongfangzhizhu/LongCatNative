@@ -73,6 +73,21 @@ int lcat_cuda_silu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
  * q and k are [n, heads, dim] and are modified in place. */
 int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
                              const float *cos, const float *sin);
+/* out = max(x, 0), used by MultiTalkAudioProjModel. */
+int lcat_cuda_relu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
+/* Apply per-token 1-D RoPE to q and k [n, heads, dim] using `pos` [n] floats:
+ * omega_j = 1/10000^(2j/dim), angle = pos*omega_j. Runtime builds cos/sin and
+ * delegates to lcat_cuda_apply_rope_f32. */
+int lcat_cuda_rope_1d_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                          const float *pos, int n);
+/* Speaker attention map used by LongCat's audio chain. q is [seq, heads, dim],
+ * k is [kv, heads, dim], v is [kv, speakers] (row-major, broadcast over heads).
+ * The result is [seq, heads, speakers]: the attention mass each query puts on
+ * each speaker's normalised mask, before the head average in speaker_positions. */
+int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
+                                        const lcat_f32_tensor *k,
+                                        const float *v, int speakers,
+                                        lcat_f32_tensor *out);
 
 #ifdef __cplusplus
 }

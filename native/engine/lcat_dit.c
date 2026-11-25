@@ -55,7 +55,11 @@ static int load_linear(const lcat_st_header *h, const char *name,
                        char *error, size_t size) {
     if (!load_f32(h, name, w, error, size, 1)) return 0;
     char bname[512];
-    snprintf(bname, sizeof(bname), "%s.bias", name);
+    size_t len = strlen(name);
+    if (len > 7 && !strcmp(name + len - 7, ".weight"))
+        snprintf(bname, sizeof(bname), "%.*s.bias", (int)(len - 7), name);
+    else
+        snprintf(bname, sizeof(bname), "%s.bias", name);
     if (!lcat_st_find(h, bname)) return 1;  /* DiT FFN linears have no bias */
     return load_f32(h, bname, b, error, size, 0);
 }

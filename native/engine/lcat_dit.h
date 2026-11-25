@@ -64,10 +64,21 @@ typedef struct {
     int ref_frame_index;   /* temporal slot of the reference frame (default 10) */
     int ref_mask_range;    /* >0 enables ref_mask (start/end around ref slot) */
     int ffn_chunk;         /* token chunk for SwiGLU, 0 means 8192 */
-    /* speaker_masks: [speakers, T_noise] row-major floats; NULL disables
-     * speaker-conditioned RoPE (audio chain, H4). */
+    /* speaker_masks: [speakers, (H/2)*(W/2)] row-major floats (one spatial
+     * mask per speaker, as produced by the LongCond node); NULL disables
+     * speaker-conditioned RoPE. When non-zero, speaker_masks_count is checked
+     * against speakers*(H/2)*(W/2). */
     const float *speaker_masks;
     int num_speakers;
+    size_t speaker_masks_count;
+    /* H4 audio chain. audio_embed is either raw Whisper features
+     * [speakers,frames,5,5*1280] (projected internally with
+     * multitalk_audio_proj) or already projected [speakers,frames,32,768].
+     * Only the last T_noise frames per speaker are used. NULL disables the
+     * audio branch. audio_strength != 1 enables ComfyUI's null-audio guidance
+     * (second zeroed audio pass). A value <= 0 means 1. */
+    const lcat_f32_tensor *audio_embed;
+    float audio_strength;
     /* When non-NULL, condition K/V are read from / written to this cache.
      * Pass the same cache across all 8 sampling steps. */
     lcat_dit_cond_cache *cond_cache;

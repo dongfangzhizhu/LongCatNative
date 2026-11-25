@@ -9,6 +9,7 @@
  * Graph reference: comfy/ldm/wan/model_longcat.py, LongCatVideoModel._forward.
  */
 #include "lcat_dit.h"
+#include "lcat_dit_audio.h"
 #include "lcat_cuda.h"
 
 #include <math.h>
@@ -62,7 +63,11 @@ static int load_linear(const lcat_st_header *h, const char *name,
                        char *error, size_t size) {
     if (!load_f32(h, name, w, error, size, 1)) return 0;
     char bname[512];
-    snprintf(bname, sizeof(bname), "%s.bias", name);
+    size_t len = strlen(name);
+    if (len > 7 && !strcmp(name + len - 7, ".weight"))
+        snprintf(bname, sizeof(bname), "%.*s.bias", (int)(len - 7), name);
+    else
+        snprintf(bname, sizeof(bname), "%s.bias", name);
     if (!lcat_st_find(h, bname)) return 1;  /* FFN / patch head may be bias-free */
     return load_f32(h, bname, b, error, size, 0);
 }
@@ -164,6 +169,12 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             const float *e_cond, const float *e_noise,
                             int ref_len, int ref_mask_a, int ref_mask_b,
                             lcat_dit_cond_cache *cache, int ffn_chunk,
+                            int frames, int frame_tokens,
+                            const lcat_f32_tensor *audio,
+                            const lcat_f32_tensor *audio_null,
+                            float audio_strength,
+                            const float *speaker_masks, int num_speakers,
+                            int mask_speakers,
                             char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
@@ -191,7 +202,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     lcat_f32_tensor fn = {0}, cq = {0}, ck = {0}, cv = {0};
     lcat_f32_tensor cqn_out = {0}, ckn_out = {0}, catt = {0}, coproj = {0};
     lcat_f32_tensor h1 = {0}, h3 = {0}, gate = {0}, ff = {0};
-    lcat_f32_tensor ev = {0};
+    lcat_f32_tensor ev = {0}, attn_map = {0};
     float *rope_cos = NULL, *rope_sin = NULL;
     int ok = 0;
 
@@ -352,6 +363,20 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             memset(&kn_out, 0, sizeof(kn_out)); memset(&v, 0, sizeof(v));
         }
 
+        /* H4: ComfyUI derives the audio RoPE positions from the attention
+         * mass the noise queries put on the first frame's speaker mask.
+         * kall starts with the (optional) condition K tokens, so kall[0:hw]
+         * is exactly the first frame's key tokens. */
+        if (speaker_masks && mask_speakers > 0 && frame_tokens > 0 &&
+            frame_tokens <= (int)kall.shape[0]) {
+            lcat_f32_tensor kref = {0};
+            if (!slice_tokens(&kall, 0, frame_tokens, &kref) ||
+                !lcat_dit_speaker_attn_map(&qn_out, &kref, speaker_masks,
+                                           mask_speakers, &attn_map,
+                                           error, size)) goto cleanup;
+            dump_dit("speaker_attn_map", &attn_map);
+        }
+
         lcat_f32_tensor oacc = {0};
         oacc.ndim = 2; oacc.shape[0] = noise_len; oacc.shape[1] = LCAT_DIT_DIM;
         oacc.data = (float *)calloc((size_t)noise_len * LCAT_DIT_DIM, sizeof(float));
@@ -425,6 +450,17 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             x_noise->data[t] += coproj.data[t];
         dump_dit("noise_after_cross", x_noise);
 
+        /* H4: per-frame audio cross-attention + audio_modulation, applied
+         * after the text cross-attention residual and before the FFN. */
+        if (audio && audio->data && frames > 0 && noise_len == frames * frame_tokens) {
+            if (!lcat_dit_audio_block(h, layer, x_noise, audio, audio_null,
+                                      audio_strength,
+                                      attn_map.data ? &attn_map : NULL,
+                                      frames, num_speakers, e_noise,
+                                      error, size)) goto cleanup;
+            dump_dit("noise_after_audio", x_noise);
+        }
+
         /* SwiGLU FFN with gated residual (chunked to bound intermediate) */
         CALL(lcat_cuda_layernorm_f32(x_noise, NULL, NULL, LCAT_DIT_EPS, &normed), "norm2 noise");
         CALL(lcat_cuda_affine_f32(&normed, m_noise[4], m_noise[3], &ada), "adaLN2 noise");
@@ -488,11 +524,47 @@ cleanup:
     lcat_f32_free(&cv); lcat_f32_free(&cqn_out); lcat_f32_free(&ckn_out);
     lcat_f32_free(&catt); lcat_f32_free(&coproj);
     lcat_f32_free(&h1); lcat_f32_free(&h3); lcat_f32_free(&gate); lcat_f32_free(&ff);
-    lcat_f32_free(&ev);
+    lcat_f32_free(&ev); lcat_f32_free(&attn_map);
     lcat_f32_free(&kc_local); lcat_f32_free(&vc_local);
     free(rope_cos); free(rope_sin);
     (void)pe_cond; (void)ref_len;
     return ok;
+}
+
+/* Pick the last `frames_out` frames per speaker from a projected audio token
+ * tensor [speakers,frames_total,32,768] and lay speakers side by side:
+ * [frames_out, speakers*32, 768], matching ComfyUI's
+ * unflatten(0,(B,speakers)).transpose(1,2).flatten(2,3).flatten(0,1). */
+static int select_audio_frames(const lcat_f32_tensor *proj, int speakers,
+                               int frames_total, int frames_out,
+                               lcat_f32_tensor *out,
+                               char *error, size_t size) {
+    if (!proj || !proj->data || !out || speakers <= 0 || frames_total <= 0 ||
+        frames_out <= 0 || frames_out > frames_total ||
+        proj->ndim != 4 || proj->shape[0] != speakers ||
+        proj->shape[1] != frames_total || proj->shape[2] != 32 ||
+        proj->shape[3] != 768) {
+        failf(error, size, "audio: expect projected [speakers,frames,32,768]");
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    out->ndim = 3;
+    out->shape[0] = frames_out;
+    out->shape[1] = (int64_t)speakers * 32;
+    out->shape[2] = 768;
+    size_t n = (size_t)out->shape[0] * out->shape[1] * out->shape[2];
+    out->data = (float *)malloc(n * sizeof(float));
+    if (!out->data) { failf(error, size, "audio OOM frames"); return 0; }
+    for (int f = 0; f < frames_out; ++f) {
+        int src_frame = frames_total - frames_out + f;
+        for (int s = 0; s < speakers; ++s) {
+            const float *src = proj->data +
+                ((size_t)s * frames_total + src_frame) * 32 * 768;
+            float *dst = out->data + ((size_t)f * speakers + s) * 32 * 768;
+            memcpy(dst, src, 32 * 768 * sizeof(float));
+        }
+    }
+    return 1;
 }
 
 int lcat_dit_forward(const char *model_path,
@@ -519,9 +591,15 @@ int lcat_dit_forward(const char *model_path,
     int ref_range = opts ? opts->ref_mask_range : 0;
     int ffn_chunk = opts && opts->ffn_chunk > 0 ? opts->ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
     lcat_dit_cond_cache *cache = opts ? opts->cond_cache : NULL;
-    if (opts && opts->speaker_masks) {
-        failf(error, error_size, "speaker_masks require the H4 audio chain"); return 0;
-    }
+    int speakers = opts && opts->num_speakers > 0 ? opts->num_speakers : 0;
+    /* ComfyUI's speaker_masks has one extra background row after the actual
+     * speaker tracks; speaker_positions still uses `speakers` for k_pos. */
+    int mask_speakers = speakers > 0 ? speakers + 1 : 0;
+    float audio_strength = opts && opts->audio_strength > 0.0f ? opts->audio_strength : 1.0f;
+    lcat_f32_tensor projected = {0}, projected_null = {0};
+    lcat_f32_tensor audio = {0}, audio_null = {0};
+    lcat_st_header h;
+    memset(&h, 0, sizeof(h));
 
     /* x is [16, T, H, W] flattened. */
     if (x->ndim != 4 || x->shape[0] != 16 || x->shape[2] % 2 || x->shape[3] % 2) {
@@ -549,8 +627,78 @@ int lcat_dit_forward(const char *model_path,
         failf(error, error_size, "dit_forward: expect context [ctx,4096]"); return 0;
     }
 
-    lcat_st_header h;
-    if (!lcat_st_open(model_path, &h, error, error_size)) return 0;
+    /* ---- H4 audio conditioning ------------------------------------------ */
+    if (opts && opts->speaker_masks) {
+        if (speakers <= 0) {
+            failf(error, error_size, "speaker_masks require num_speakers"); return 0;
+        }
+        if (opts->speaker_masks_count) {
+            if (opts->speaker_masks_count % (size_t)hw ||
+                opts->speaker_masks_count / (size_t)hw < 1) {
+                failf(error, error_size,
+                      "speaker_masks must contain mask_speakers*(H/2)*(W/2) floats");
+                return 0;
+            }
+            mask_speakers = (int)(opts->speaker_masks_count / (size_t)hw);
+        }
+    }
+    if (opts && opts->audio_embed) {
+        const lcat_f32_tensor *src = opts->audio_embed;
+        if (speakers <= 0 || !src->data || src->ndim != 4 ||
+            src->shape[0] != speakers || src->shape[1] <= 0) {
+            failf(error, error_size,
+                  "audio_embed: expect [speakers,frames,5,5*1280] or [speakers,frames,32,768]");
+            goto cleanup;
+        }
+        const int raw_input = src->shape[2] == 5 && src->shape[3] == 5 * 1280;
+        if (!raw_input && (src->shape[2] != 32 || src->shape[3] != 768)) {
+            failf(error, error_size, "audio_embed: unexpected token shape");
+            goto cleanup;
+        }
+        int frames_input = (int)src->shape[1];
+        /* project_audio_frames outputs one token frame per group of four
+         * video frames plus the first one: 1 + (frames-1)/4. */
+        int frames_proj = raw_input ? 1 + (frames_input - 1) / 4 : frames_input;
+        if (frames_proj < T_noise) {
+            failf(error, error_size, "audio_embed has fewer frames than noise frames");
+            goto cleanup;
+        }
+
+        const lcat_f32_tensor *tokens = src;
+        if (raw_input) {
+            if (!lcat_dit_audio_project(model_path, src, speakers, &projected,
+                                        error, error_size)) goto cleanup;
+            tokens = &projected;
+        }
+        if (!select_audio_frames(tokens, speakers, frames_proj, T_noise,
+                                 &audio, error, error_size)) goto cleanup;
+
+        if (audio_strength != 1.0f) {
+            /* ComfyUI's negative conditioning uses zeroed audio features; the
+             * projection biases still contribute, so project zeros again. */
+            lcat_f32_tensor zero = *src;
+            size_t count = 1;
+            for (int d = 0; d < src->ndim; ++d) count *= (size_t)src->shape[d];
+            zero.data = (float *)calloc(count, sizeof(float));
+            if (!zero.data) { failf(error, error_size, "audio OOM null"); goto cleanup; }
+            if (raw_input) {
+                if (!lcat_dit_audio_project(model_path, &zero, speakers,
+                                            &projected_null, error, error_size)) {
+                    lcat_f32_free(&zero); goto cleanup;
+                }
+                tokens = &projected_null;
+            } else {
+                tokens = &zero;
+            }
+            if (!select_audio_frames(tokens, speakers, frames_proj, T_noise,
+                                     &audio_null, error, error_size)) {
+                lcat_f32_free(&zero); goto cleanup;
+            }
+            lcat_f32_free(&zero);
+        }
+    }
+
+    if (!lcat_st_open(model_path, &h, error, error_size)) goto cleanup;
 
     /* ---- patch_embedding Conv3d(16->4096, k=1,2,2, s=1,2,2) -------------- */
     lcat_f32_tensor pw = {0}, pb = {0}, pw2d = {0}, pwt = {0};
@@ -721,7 +869,12 @@ int lcat_dit_forward(const char *model_path,
                               &x_noise, noise_len, pe_noise,
                               &t2, e_cond, e_noise,
                               ref_tokens, ref_mask_a, ref_mask_b,
-                              cache, ffn_chunk, error, error_size)) goto cleanup;
+                              cache, ffn_chunk, T_noise, hw,
+                              audio.data ? &audio : NULL,
+                              audio_null.data ? &audio_null : NULL,
+                              audio_strength,
+                              opts && opts->speaker_masks ? opts->speaker_masks : NULL,
+                              speakers, mask_speakers, error, error_size)) goto cleanup;
     }
     if (cache) cache->filled = 1;
     lcat_f32_free(&t2);
@@ -776,6 +929,8 @@ int lcat_dit_forward(const char *model_path,
     lcat_f32_free(&pw); lcat_f32_free(&pb); lcat_f32_free(&pwt);
     lcat_f32_free(&patches); lcat_f32_free(&tokens);
     lcat_f32_free(&x_cond); lcat_f32_free(&x_noise);
+    lcat_f32_free(&projected); lcat_f32_free(&projected_null);
+    lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_st_close(&h);
     return 1;
@@ -789,6 +944,8 @@ cleanup:
     lcat_f32_free(&hmw); lcat_f32_free(&hmb); lcat_f32_free(&hmod);
     lcat_f32_free(&hev); lcat_f32_free(&hes); lcat_f32_free(&hnorm);
     lcat_f32_free(&hada); lcat_f32_free(&hout);
+    lcat_f32_free(&projected); lcat_f32_free(&projected_null);
+    lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_f32_free(out);
     lcat_st_close(&h);

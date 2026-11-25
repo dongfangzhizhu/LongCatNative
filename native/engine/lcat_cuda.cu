@@ -946,3 +946,142 @@ fail:
     lcat_f32_free(out);
     return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* Audio-projection primitives                                               */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_relu_kernel(const float *x, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = fmaxf(x[i], 0.0f);
+}
+
+int lcat_cuda_relu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
+    if (!x || !x->data || !out || x->ndim < 1) return 0;
+    size_t n = 1;
+    for (int i = 0; i < x->ndim; ++i) n *= (size_t)x->shape[i];
+    if (!n || n > INT_MAX) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, x->ndim, x->shape, n)) return 0;
+    float *d_x = NULL, *d_o = NULL;
+    int threads = 256, blocks = (int)((n + threads - 1) / threads);
+    if (!upload_array(x->data, n, &d_x)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, n * sizeof(float)));
+    lcat_relu_kernel<<<blocks, threads>>>(d_x, d_o, (int)n);
+    if (!finish_kernel() || !download_output(d_o, out, n)) goto fail;
+    cudaFree(d_x); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_x); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}
+
+int lcat_cuda_rope_1d_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                          const float *pos, int n) {
+    if (!q || !q->data || !pos || q->ndim != 3 || n <= 0) return 0;
+    int heads = (int)q->shape[1], dim = (int)q->shape[2];
+    if (heads <= 0 || dim <= 0 || dim % 2 || (int64_t)n * heads * dim > INT_MAX) return 0;
+    size_t count = (size_t)n * (size_t)heads * (size_t)dim;
+    float *cos = (float *)malloc(count * sizeof(float));
+    float *sin = (float *)malloc(count * sizeof(float));
+    if (!cos || !sin) { free(cos); free(sin); return 0; }
+    for (int t = 0; t < n; ++t) {
+        float vals[512];  /* head_dim=128 for LongCat */
+        if (dim / 2 > 512) { free(cos); free(sin); return 0; }
+        for (int j = 0; j < dim / 2; ++j) {
+            double omega = 1.0 / pow(10000.0, (double)(2 * j) / (double)dim);
+            double angle = (double)pos[t] * omega;
+            vals[2 * j]     = cosf((float)angle);
+            vals[2 * j + 1] = sinf((float)angle);
+        }
+        for (int h = 0; h < heads; ++h) {
+            size_t off = ((size_t)t * heads + h) * dim;
+            memcpy(cos + off, vals, (size_t)dim * sizeof(float));
+            memcpy(sin + off, vals, (size_t)dim * sizeof(float));
+        }
+    }
+    int ok = lcat_cuda_apply_rope_f32(q, k, cos, sin);
+    free(cos); free(sin);
+    return ok;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Speaker attention map (H4): only the first `speakers` value channels are
+ * needed by speaker_positions, so avoid materialising a full [seq, heads, dim]
+ * attention output for a long noise stream.                                  */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_speaker_map_kernel(const float *q, const float *k,
+                                        const float *v, float *out,
+                                        int heads, int dim, int kv,
+                                        int speakers) {
+    __shared__ float scratch[128];
+    int query = blockIdx.x;
+    int head = blockIdx.y;
+    int tid = threadIdx.x;
+    float scale = rsqrtf((float)dim);
+    const float *qv = q + ((int64_t)query * heads + head) * dim;
+
+    float local_max = -INFINITY;
+    for (int j = tid; j < kv; j += blockDim.x) {
+        const float *kv_row = k + ((int64_t)j * heads + head) * dim;
+        float dot = 0.0f;
+        for (int p = 0; p < dim; ++p) dot += qv[p] * kv_row[p];
+        local_max = fmaxf(local_max, dot * scale);
+    }
+    float maxv = block_reduce_max(local_max, scratch);
+
+    float local_sum = 0.0f;
+    for (int j = tid; j < kv; j += blockDim.x) {
+        const float *kv_row = k + ((int64_t)j * heads + head) * dim;
+        float dot = 0.0f;
+        for (int p = 0; p < dim; ++p) dot += qv[p] * kv_row[p];
+        local_sum += __expf(dot * scale - maxv);
+    }
+    float sum = block_reduce_sum(local_sum, scratch);
+    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+
+    for (int s = tid; s < speakers; s += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < kv; ++j) {
+            const float *kv_row = k + ((int64_t)j * heads + head) * dim;
+            float dot = 0.0f;
+            for (int p = 0; p < dim; ++p) dot += qv[p] * kv_row[p];
+            acc += __expf(dot * scale - maxv) * v[(int64_t)j * speakers + s];
+        }
+        out[((int64_t)query * heads + head) * speakers + s] = acc * inv_sum;
+    }
+}
+
+int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
+                                        const lcat_f32_tensor *k,
+                                        const float *v, int speakers,
+                                        lcat_f32_tensor *out) {
+    if (!q || !q->data || !k || !k->data || !v || !out || q->ndim != 3 ||
+        k->ndim != 3 || speakers <= 0) return 0;
+    int64_t seq = q->shape[0], heads = q->shape[1], dim = q->shape[2];
+    int64_t kv = k->shape[0];
+    if (seq <= 0 || heads <= 0 || dim <= 0 || kv <= 0 || seq > INT_MAX ||
+        heads > INT_MAX || dim > INT_MAX || kv > INT_MAX) return 0;
+    if (k->shape[1] != heads || k->shape[2] != dim) return 0;
+    memset(out, 0, sizeof(*out));
+    size_t qn = (size_t)seq * (size_t)heads * (size_t)dim;
+    size_t kn = (size_t)kv * (size_t)heads * (size_t)dim;
+    size_t on = (size_t)seq * (size_t)heads * (size_t)speakers;
+    int64_t oshape[3] = {seq, heads, speakers};
+    if (!alloc_output(out, 3, oshape, on)) return 0;
+
+    float *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_o = NULL;
+    if (!upload_array(q->data, qn, &d_q)) goto fail;
+    if (!upload_array(k->data, kn, &d_k)) goto fail;
+    if (!upload_array(v, (size_t)kv * (size_t)speakers, &d_v)) goto fail;
+    LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, on * sizeof(float)));
+    lcat_speaker_map_kernel<<<dim3((int)seq, (int)heads), 128>>>(
+        d_q, d_k, d_v, d_o, (int)heads, (int)dim, (int)kv, speakers);
+    if (!finish_kernel() || !download_output(d_o, out, on)) goto fail;
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
+    return 1;
+fail:
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
+    lcat_f32_free(out);
+    return 0;
+}

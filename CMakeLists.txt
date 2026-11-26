@@ -307,6 +307,12 @@ target_link_libraries(lcat_l5c_mp4_test PRIVATE lcatrt)
 set_target_properties(lcat_l5c_mp4_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M3 all-four-modes real MP4 regression test ----------------------------
+add_executable(lcat_m3_test "${E}/native/tests/lcat_m3_test.c")
+target_link_libraries(lcat_m3_test PRIVATE lcatrt)
+set_target_properties(lcat_m3_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- F8 safetensors mmap readpath test -------------------------------------
 add_executable(lcat_f8_test "${E}/native/tests/lcat_f8_test.c")
 target_link_libraries(lcat_f8_test PRIVATE lcat_engine lcatrt)

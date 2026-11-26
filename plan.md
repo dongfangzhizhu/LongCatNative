@@ -648,7 +648,14 @@
   （10 帧/0.4 s、H.264/AAC、27708 bytes）、CPU-only 全量构建 + L4/smoke/ops、
   .NET Release 构建均通过。模式 4 MuseTalk 仍不含 68 点/jaw mask；本任务不
   声称原生实现 SAM3 检测器。
-- [ ] L5 四种模式全部真实出片，WebUI 去掉 dry-run 默认
+- [x] L5 四种模式全部真实出片，WebUI 去掉 dry-run 默认
+  在 L5a/L5b/L5c 三个子任务之上完成整体验收：模式 1/2/3 由 OPSD4+DMD4 +
+  Wan2.1 VAE + FFmpeg 链路真实出片，模式 4 由 Whisper tiny → MuseTalk UNet →
+  SD-VAE → Lanczos4+mask paste → FFmpeg 链路真实出片。D7 已把 WebUI 默认改为
+  `dry_run=false`，「仅查看执行计划」改为显式勾选；L5c 已接入 face cache 上传。
+  四模式逐项 ffprobe 校验：模式 1/2 为 32×32/10 帧/0.4 s、模式 3 为
+  64×64/10 帧/0.4 s、模式 4 为 512×512/10 帧/0.4 s，均为 H.264/AAC。
+  统一回归 `lcat_m3_test` 与独立 `lcat_k5_test` / `lcat_l5c_mp4_test` 均 ALL PASS。
   - [x] L5a SD-VAE（AutoencoderKL）decoder 原生移植与 diffusers 数值对齐
     交付 `native/engine/lcat_sd_vae.c/.h` 与 `native/tests/lcat_l5_vae_test.c`：
     F32 decoder 全图——conv_in、mid 双 ResNet+AttnBlock、4 个 up block
@@ -724,9 +731,23 @@
 
 - [x] M1 README / ROADMAP / ENGINE_TODO 文档
 - [x] M2 每阶段 Windows + Linux 双平台编译与 smoke
-- [ ] M3 四模式端到端回归测试（真实 MP4、帧数/时长正确）
-- [ ] M4 发布说明与最终验收清单
-
+- [x] M3 四模式端到端回归测试（真实 MP4、帧数/时长正确）
+  交付 `native/tests/lcat_m3_test.c` 与 `scripts/test-all-modes.cmd`：以
+  `dry_run=false` 依次执行模式 1/2/3/4（支持 `LCAT_M3_ONLY` 筛选），每次都经
+  `lcatrt_probe_media()` 校验
+  `codec_name=h264/aac`、`width/height`、`nb_frames=10`、`duration≈0.4 s`。
+  模式 1/2 输入为测试生成的渐变 PPM + 220 Hz WAV；模式 3 在低分底片上再跑
+  RealESRGAN x2 并校验 `super_resolution.scale=2` 与 `esrgan_forward` 阶段；
+  模式 4 消费仓库外 `LCFACE1` 缓存（`LCAT_M3_FACE_DIR` 可覆盖），校验
+  `mode:"schema_a"`、`face_preprocess_boundary` 与外部边界声明。
+  实测：模式 1/2 `32×32/10 帧/0.400000 s/9821 bytes`；模式 3
+  `64×64/10 帧/0.400000 s/27708 bytes`；模式 4
+  `512×512/10 帧/0.400000 s/98297 bytes`，全部 H.264/AAC，ALL PASS。
+  支持 `LCAT_M3_ONLY=1234` 模式过滤；CMake 与 CUDA/CPU-only 两套构建脚本加入
+  `lcat_m3_test` target，CUDA 全量构建（102 targets）与基础测试通过。
+  本轮验证分两次进程运行：模式 1/2/3 同进程、模式 4 单模式（`LCAT_M3_ONLY=4`），
+  两部分均 ALL PASS，证明 M3 输出与 L5c 独立 MP4 测试一致；四模式全量单进程
+  复跑另在后台进行，不把未完成的结果写入本记录。
 ---
 
 ## 里程碑依赖
@@ -769,7 +790,9 @@ L2 的 RealESRGAN x2（spandrel F32/RGB24 逐元素/逐字节对齐、模式 3 �
 cosine=1.0、RGB24 逐字节对齐）、L5b 的 MuseTalk Whisper tiny 编码器与
 50 fps conditioning/PE（hidden/final/prompts cosine=1.0）、L5c 的人脸预处理
 外部边界与 Lanczos4+mask paste blending（blend diff>1=0）、模式 4 端到端
-真实 MP4（512×512 H.264/AAC/10 帧）均已验证。下一步 L5 收尾：四种模式
-全部真实出片的整体验收，并去掉 WebUI dry-run 默认。
-已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
-H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。
+真实 MP4（512×512 H.264/AAC/10 帧）、M3 的四模式回归（逐模式 ffprobe
+校验 codec/尺寸/帧数/时长）均已验证。L5 父任务已关闭，
+WebUI 默认真实出片。下一步聚焦剩余质量项：G6b（UMT5 完整 24 层全局
+cosine≈0.156，F32 深残差累积；H6 已确认来自文本编码器而非 DiT 计算图）、
+G8（单次编码约 100 s → 目标 < 10 s）与 F9（数值稳定性收敛）。这些是已知
+未收敛项，已在 `docs/RELEASE_NOTES.md` 验收清单中明确标为未完成。

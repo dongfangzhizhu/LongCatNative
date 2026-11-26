@@ -120,7 +120,7 @@ static const char *kMuseTodo =
     "{\"op\":\"sd_vae_encode\",\"why\":\"MuseTalk base-clip SD-VAE feature cache pending\"},"
     "{\"op\":\"whisper_chunks\",\"why\":\"30s/50fps audio chunk feature extractor pending\"},"
     "{\"op\":\"face_parse_68pt\",\"why\":\"68-point landmark + BiSeNet jaw mask port pending\"},"
-    "{\"op\":\"musetalk_unet\",\"why\":\"MuseTalk 1.5 FP16 UNet + forward/backward blend pending\"},"
+    "{\"op\":\"musetalk_unet_fp16\",\"why\":\"F32 MuseTalk 1.5 UNet is live and aligned with diffusers at t=0/100; FP16 tensor-core path pending\"},"
     "{\"op\":\"nvenc_pipe\",\"why\":\"native BGR24->h264_nvenc frame pipe pending (ffprobe/trim already work)\"}"
     "]";
 

@@ -49,7 +49,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_RC_COMPILER="%RC_EXE%" -DCMAKE_MT="%MT_EXE%" ^
   -DLCAT_CUDA_ARCHITECTURES=89
 if errorlevel 1 goto :fail
-cmake --build build-cuda --target lcatrt lcatrt_smoke lcat_ops_test lcat_cuda_test lcat_tokenizer_test lcat_umt5_test lcat_dit_test lcat_dit_full_test lcat_audio_test lcat_dit_align_test lcat_whisper_test lcat_i2_test lcat_i3_test lcat_j1_test lcat_j2_test lcat_j3_test lcat_j4_test lcat_j5_test lcat_j6_test lcat_j7_test lcat_l1_test lcat_l2_test lcat_k1_test lcat_k2_test lcat_k3_test lcat_k4_test lcat_k5_test lcat_weight_dump --parallel
+cmake --build build-cuda --target lcatrt lcatrt_smoke lcat_ops_test lcat_cuda_test lcat_tokenizer_test lcat_umt5_test lcat_dit_test lcat_dit_full_test lcat_audio_test lcat_dit_align_test lcat_whisper_test lcat_i2_test lcat_i3_test lcat_j1_test lcat_j2_test lcat_j3_test lcat_j4_test lcat_j5_test lcat_j6_test lcat_j7_test lcat_l1_test lcat_l2_test lcat_l3_test lcat_k1_test lcat_k2_test lcat_k3_test lcat_k4_test lcat_k5_test lcat_weight_dump --parallel
 if errorlevel 1 goto :fail
 
 build-cuda\bin\lcat_ops_test.exe

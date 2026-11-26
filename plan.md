@@ -543,7 +543,41 @@
   .NET Release 构建均通过。质量缺口：当前 RRDBNet 是 F32 且每次 conv
   逐帧上传/下载，FP16 tensor-core 与批量流式管道仍待优化；G6b UMT5
   全栈偏差仍独立于本任务。
-- [ ] L3 模式 4 MuseTalk 1.5 唇形同步 UNet
+- [x] L3 模式 4 MuseTalk 1.5 唇形同步 UNet
+  核对 `musetalk_fast.py` 实际使用的 diffusers `UNet2DConditionModel` 与
+  `musetalk.json`：`in_channels=8`、`out_channels=4`、`cross_attention_dim=384`、
+  `attention_head_dim=8`、通道 `[320,640,1280,1280]`、每层 2 个 resnet、
+  前 3 个 down block 带下采样、up block 各 3 个 resnet；输入
+  `[B,8,32,32]` + `[B,50,384]` + 单个 timestep，输出 `[B,4,32,32]`。
+  离线脚本 `work/reference_l3.py`（仓库外 work/ 缓存）把 `unet.pth` 导出为
+  686 tensor 的 `unet.safetensors`，在 TF32 关闭的 CUDA F32 上固定 sample/
+  audio，导出 t=0/100 的最终输出与 conv_in、down0~3、mid、up0~3、
+  conv_norm_out/conv_out 以及首块细粒度激活。
+  交付 `native/engine/lcat_musetalk.c/.h`：safetensors 加载并把 Linear/Conv
+  权重在加载时预转置为 row-major `[K,N]`；conv 用 im2col + GEMM，attention
+  复用 `lcat_cuda_attention_f32`，CPU-only 走 F32 回退；完整实现 sinusoidal
+  time embedding + 两层 time MLP、GroupNorm/SiLU、ResNet2D、Transformer2D
+  （self/cross attn、GEGLU、proj_in/out）、downsample/upsample、mid block、
+  skip 拼接、conv_norm_out/conv_out。`CMakeLists.txt` 与两套构建脚本加入
+  `lcat_musetalk.c` 与 `lcat_l3_test`；`lcat_engine.c` 的 MuseTalk TODO 改为
+  F32 UNet 已落地、FP16 与前后向混合仍待办。
+  调试并修复 7 个真 bug：CUDA helper 自行分配输出但调用方仍用旧指针；
+  Conv 输出停留 token-major 未转回 planar；cross-attn 的 K/V 张量误用 query
+  长度 1024 而实际只有 50 个 audio token，导致越界读触发段错误；GEGLU 按
+  展平张量对半切而不是按 token 的特征维切；三个 downsampler 曾全部放到
+  第 4 个 down block 之后；上采样 skip 张量被提前 free 造成双重释放；
+  time embedding 在第一个 Linear 之前误加 SiLU（diffusers 是
+  Linear→SiLU→Linear）。诊断期间用 `LCAT_MT_DEBUG` / `LCAT_MT_DUMP` 做
+  阶段级定位，不改默认行为。
+  新增 `native/tests/lcat_l3_test.c`：对真实 3.2 GB UNet 权重与 diffusers
+  F32 参考逐元素比较。最终对齐 `t=0 max=3.10e-06 rms=4.09e-07`、
+  `t=100 max=1.97e-06 rms=4.07e-07`，两者 `cos=1.000000000`，均 OK。
+  CUDA 全量构建、L3/L2/L1/ops/cuda/tokenizer/J7/K1/K4 回归通过；
+  CPU-only 全量构建通过，L3 测试按设计 SKIP（CPU 全图对 850M 参数参考帧
+  过慢）；.NET Release 构建通过。
+  边界：本任务只交付唇形同步 UNet 算子与数值对齐；模式 4 完整出片仍需
+  SD-VAE base-clip 缓存、Whisper 50 fps 分块、68 点/ jaw mask、前后向混合
+  与 NVENC 管道（见 kMuseTodo，后续 L5/M3 处理）。
 - [ ] L4 双人 SAM3 文本掩码分离（若需外部模型则明确边界）
 - [ ] L5 四种模式全部真实出片，WebUI 去掉 dry-run 默认
 
@@ -581,6 +615,7 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + K5（模式 1/2 端到端真实 MP4）+ K6（24 GB 显存调度）
 + L1（模式 2 sol_attn 块稀疏注意力与门控）
 + L2（模式 3 RealESRGAN x2 RRDBNet 与 RGB24 decode/upscale/encode 管道）
++ L3（模式 4 MuseTalk 1.5 UNet 与 diffusers F32 逐元素对齐）
 已交付：time embedding、modulation、patch embedding、音频投影与 speaker
 位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层
 Whisper 输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样、
@@ -589,6 +624,7 @@ J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、
 `Generate(dry_run=false)` 模式 1/2 端到端出片、K6 的 DiT/VAE 互斥驻留、
 L1 的 sol_attn（eager F32 逐元素对齐、门控与真实权重 DiT 接入）与
 L2 的 RealESRGAN x2（spandrel F32/RGB24 逐元素/逐字节对齐、模式 3 真实 MP4）
-均已验证。下一步 L3 实现模式 4 的 MuseTalk 1.5 唇形同步 UNet。
+与 L3 的 MuseTalk 1.5 UNet（diffusers F32 t=0/100 逐元素对齐）
+均已验证。下一步 L4 评估双人 SAM3 文本掩码分离的模型边界与原生实现路径。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

@@ -732,8 +732,8 @@
 - [x] M1 README / ROADMAP / ENGINE_TODO 文档
 - [x] M2 每阶段 Windows + Linux 双平台编译与 smoke
 - [x] M3 四模式端到端回归测试（真实 MP4、帧数/时长正确）
-  交付 `native/tests/lcat_m3_test.c` 与 `scripts/test-all-modes.cmd`：以
-  `dry_run=false` 依次执行模式 1/2/3/4（支持 `LCAT_M3_ONLY` 筛选），每次都经
+  交付 `native/tests/lcat_m3_test.c` 与 `scripts/test-all-modes.cmd`：在单个进程中
+  以 `dry_run=false` 依次执行模式 1/2/3/4（支持 `LCAT_M3_ONLY` 筛选），每次都经
   `lcatrt_probe_media()` 校验
   `codec_name=h264/aac`、`width/height`、`nb_frames=10`、`duration≈0.4 s`。
   模式 1/2 输入为测试生成的渐变 PPM + 220 Hz WAV；模式 3 在低分底片上再跑
@@ -745,9 +745,10 @@
   `512×512/10 帧/0.400000 s/98297 bytes`，全部 H.264/AAC，ALL PASS。
   支持 `LCAT_M3_ONLY=1234` 模式过滤；CMake 与 CUDA/CPU-only 两套构建脚本加入
   `lcat_m3_test` target，CUDA 全量构建（102 targets）与基础测试通过。
-  本轮验证分两次进程运行：模式 1/2/3 同进程、模式 4 单模式（`LCAT_M3_ONLY=4`），
-  两部分均 ALL PASS，证明 M3 输出与 L5c 独立 MP4 测试一致；四模式全量单进程
-  复跑另在后台进行，不把未完成的结果写入本记录。
+  四模式全量单进程复跑亦 ALL PASS（54 min 37 s，期间 GPU 被外部训练任务占用，
+  仍逐模式输出正确的尺寸/帧数/时长，退出码 0）；另外分两次进程运行的
+  `LCAT_M3_ONLY=123` 与 `LCAT_M3_ONLY=4` 也都 ALL PASS，证明 M3 输出与
+  L5c 独立 MP4 测试一致。
 - [x] M4 发布说明与最终验收清单
   交付 `docs/RELEASE_NOTES.md`：记录发布范围（ABI v1 additive）、实测构建环境、
   四模式真实出片数据表、关键算子数值对齐摘要、平台/集成验证、外部边界与未收敛项

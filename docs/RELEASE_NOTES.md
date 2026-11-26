@@ -38,8 +38,8 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 
 ## 3. 四模式真实出片验收
 
-统一回归测试 `native/tests/lcat_m3_test.c`（target `lcat_m3_test`）依次执行四种
-模式（支持 `LCAT_M3_ONLY` 筛选），每次 `dry_run=false`，并用 `lcatrt_probe_media()` 校验
+统一回归测试 `native/tests/lcat_m3_test.c`（target `lcat_m3_test`）在单个进程中
+依次执行四种模式（支持 `LCAT_M3_ONLY` 筛选），每次 `dry_run=false`，并用 `lcatrt_probe_media()` 校验
 `codec_name`、`width/height`、`nb_frames`、`duration`：
 
 | 模式 | 原生链路 | 实测输出 | 结果 |
@@ -63,6 +63,8 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
   `LCATRT_ERR_INVALID_ARGUMENT`。
 
 独立回归：`lcat_k5_test`（模式 1/2/3）与 `lcat_l5c_mp4_test`（模式 4）均 ALL PASS。
+四模式全量单进程复跑同样 ALL PASS（54 min 37 s，退出码 0；期间 GPU 被外部训练任务
+占用，耗时明显长于无竞争时的 17 min）。
 
 ## 4. 数值对齐与算子验收摘要
 

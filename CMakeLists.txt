@@ -64,6 +64,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_vae.c"
     "${E}/native/engine/lcat_vae_ops.c"
     "${E}/native/engine/lcat_vae_decoder.c"
+    "${E}/native/engine/lcat_sd_vae.c"
     "${E}/native/third_party/cJSON.c")
 
 if(LCAT_CUDA_FOUND)
@@ -279,6 +280,12 @@ add_executable(lcat_l4_test
 target_include_directories(lcat_l4_test PRIVATE "${E}/src")
 target_link_libraries(lcat_l4_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_l4_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- L5a SD-VAE decoder alignment test -------------------------------------
+add_executable(lcat_l5_vae_test "${E}/native/tests/lcat_l5_vae_test.c")
+target_link_libraries(lcat_l5_vae_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_l5_vae_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- F8 safetensors mmap readpath test -------------------------------------

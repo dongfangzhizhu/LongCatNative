@@ -649,6 +649,26 @@
   .NET Release 构建均通过。模式 4 MuseTalk 仍不含 68 点/jaw mask；本任务不
   声称原生实现 SAM3 检测器。
 - [ ] L5 四种模式全部真实出片，WebUI 去掉 dry-run 默认
+  - [x] L5a SD-VAE（AutoencoderKL）decoder 原生移植与 diffusers 数值对齐
+    交付 `native/engine/lcat_sd_vae.c/.h` 与 `native/tests/lcat_l5_vae_test.c`：
+    F32 decoder 全图——conv_in、mid 双 ResNet+AttnBlock、4 个 up block
+    （GroupNorm32/SiLU/ResNet/nearest 2×+conv）、conv_norm_out/conv_out、
+    RGB24 量化；2-D/4-D 权重在加载时统一转置成 matmul-ready `[K,N]`。
+    核对 MuseTalk 真实链路后修正参考导出 `work/reference_l5_vae.py`：必须用
+    `AutoencoderKL.from_pretrained(sd-vae/)`（MuseTalk 自身的加载方式），
+    不能用 `from_single_file()`——后者静默丢弃 GroupNorm affine 权重
+    （weight=1/bias=0），会产生假偏差。
+    调试并修复 5 个真 bug：conv/linear bias 名替换漏写终止 NUL 导致所有 bias
+    未加载；4-D/2-D 权重未转置；VAE AttnBlock 在新版 diffusers 中是 nn.Linear
+    而非 1×1 Conv2d；注意力张量平面/行主序混用；alias 张量双重释放。
+    `LCAT_SD_DEBUG` / `LCAT_SD_DUMP` 仅用于阶段诊断，默认关闭。
+    实测对 MuseTalk 1.5 真实 sd-vae 权重与修正后的 diffusers F32 参考：
+    decoder `n=196608 max=4.768372e-06 rms_err=8.782962e-07
+    ref_rms=9.912426e-01 cosine=1.000000000`；RGB24
+    `196608 bytes mismatch=4 mismatch>1=0`，首像素 `[98,90,74]` 完全一致；ALL PASS。
+    CUDA 全量构建 + L5a 对齐通过，CPU-only 增量构建、smoke 与 ops 回归通过。
+  - [ ] L5b MuseTalk Whisper tiny 音频编码器 + 50 fps conditioning 与 pe
+  - [ ] L5c 人脸预处理外部边界 + blending，mode 4 端到端真实 MP4
 
 ## M. 验证与交付纪律
 
@@ -695,7 +715,8 @@ J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、
 L1 的 sol_attn（eager F32 逐元素对齐、门控与真实权重 DiT 接入）与
 L2 的 RealESRGAN x2（spandrel F32/RGB24 逐元素/逐字节对齐、模式 3 真实 MP4）
 与 L3 的 MuseTalk 1.5 UNet（diffusers F32 t=0/100 逐元素对齐）、L4 的
-双人外部 SAM3 mask 消费与双音频投影均已验证。下一步 L5 推进四种模式全部
-真实出片，并在 WebUI 去掉 dry-run 默认值。
+双人外部 SAM3 mask 消费与双音频投影、L5a 的 SD-VAE decoder（真实权重
+cosine=1.0、RGB24 逐字节对齐）均已验证。下一步 L5b 推进 MuseTalk Whisper
+tiny 音频编码器与 50 fps conditioning，最终完成模式 4 真实 MP4。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

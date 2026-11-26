@@ -82,6 +82,13 @@
         </div>
         <div class="hint">若未提供底片，将用 LongCat 1.6 自动生成 4~20 秒短动作底片，再经 MuseTalk 1.5 驱动完整音频。</div>
       </div>
+      <div class="row">
+        <div>
+          <label class="lbl">人脸预处理缓存（模式 4 必需）</label>
+          <div class="drop small" id="dropFaceCache"><input type="file" id="fileFaceCache" accept=".bin" hidden /><span id="faceCacheName">点击上传 face_cache.bin（外部 68 点 + jaw mask + SD-VAE）</span></div>
+        </div>
+      </div>
+      <div class="hint">模式 4 的人脸关键点、BiSeNet jaw 掩码与 SD-VAE 底片 latent 由外部预处理生成（work/reference_l5c.py）；原生引擎校验并消费该缓存，完成 Lanczos4 缩放与掩码粘贴。</div>
     </details>
 
     <details class="accordion">

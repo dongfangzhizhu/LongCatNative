@@ -122,7 +122,7 @@ function buildRequest() {
     mode: document.querySelector('input[name=mode]:checked').value,
     imagePath: uploaded.image, audioPath: uploaded.audio, audio2Path: uploaded.audio2,
     mask1Path: uploaded.mask1, mask2Path: uploaded.mask2,
-    baseVideoPath: uploaded.base,
+    baseVideoPath: uploaded.base, faceCachePath: uploaded.faceCache,
     baseClipSec: Number($('baseClipSec').value) || 8,
     width: w, height: h, seed: Number($('seed').value) || 42,
     dual: $('dual').checked, useBypassLora: $('bypass').checked,
@@ -158,6 +158,9 @@ async function startGenerate() {
   if (!req.audioPath) { toast('请先上传语音音频'); return; }
   if (['premium', 'sol', 'lowres_sr'].includes(req.mode) && !req.imagePath && !req.baseVideoPath) {
     toast('请上传人物参考图'); return;
+  }
+  if (req.mode === 'schema_a' && !req.faceCachePath) {
+    toast('模式 4 需要上传 face_cache.bin（外部人脸预处理产物）'); return;
   }
   $('btnGenerate').disabled = true;
   $('btnCancel').disabled = false;
@@ -285,6 +288,8 @@ $('dropAudio').addEventListener('click', () => $('fileAudio').click());
 $('fileAudio').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'audio', 'audioName', false));
 $('dropBase').addEventListener('click', () => $('fileBase').click());
 $('fileBase').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'base', 'baseName', false));
+$('dropFaceCache').addEventListener('click', () => $('fileFaceCache').click());
+$('fileFaceCache').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'faceCache', 'faceCacheName', false));
 $('dropAudio2').addEventListener('click', () => $('fileAudio2').click());
 $('fileAudio2').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'audio2', 'audio2Name', false));
 $('dropMask1').addEventListener('click', () => $('fileMask1').click());

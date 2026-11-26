@@ -39,6 +39,9 @@ public sealed class LcatGenerateRequest
     public string? Mask1Path { get; set; }
     public string? Mask2Path { get; set; }
     public string? BaseVideoPath { get; set; }
+    /* L5c: external face preprocessing artifact (68pt + jaw mask + SD-VAE
+     * base latents) produced by work/reference_l5c.py. */
+    public string? FaceCachePath { get; set; }
     public double BaseClipSec { get; set; } = 8.0;
     public int Width { get; set; } = 480;
     public int Height { get; set; } = 832;
@@ -75,6 +78,7 @@ public sealed class LcatGenerateRequest
         if (Mask1Path is not null) d["mask_1_path"] = Mask1Path;
         if (Mask2Path is not null) d["mask_2_path"] = Mask2Path;
         if (BaseVideoPath is not null) d["base_video_path"] = BaseVideoPath;
+        if (FaceCachePath is not null) d["face_cache_path"] = FaceCachePath;
         if (OutputPath is not null) d["output_path"] = OutputPath;
         return JsonSerializer.Serialize(d, LcatRuntimeOptions.JsonOpts);
     }

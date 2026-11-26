@@ -66,6 +66,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_vae_decoder.c"
     "${E}/native/engine/lcat_sd_vae.c"
     "${E}/native/engine/lcat_whisper_tiny.c"
+    "${E}/native/engine/lcat_face_blend.c"
     "${E}/native/third_party/cJSON.c")
 
 if(LCAT_CUDA_FOUND)
@@ -293,6 +294,17 @@ set_target_properties(lcat_l5_vae_test PROPERTIES
 add_executable(lcat_l5b_test "${E}/native/tests/lcat_l5b_test.c")
 target_link_libraries(lcat_l5b_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_l5b_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- L5c external face boundary / blending test ----------------------------
+add_executable(lcat_l5c_test "${E}/native/tests/lcat_l5c_test.c")
+target_link_libraries(lcat_l5c_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_l5c_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(lcat_l5c_mp4_test "${E}/native/tests/lcat_l5c_mp4_test.c")
+target_link_libraries(lcat_l5c_mp4_test PRIVATE lcatrt)
+set_target_properties(lcat_l5c_mp4_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- F8 safetensors mmap readpath test -------------------------------------

@@ -689,7 +689,36 @@
     （`LCAT_WHISPER_REF=.../h7_ref WHISPER_LAYERS=32`）cos=0.999999992，ALL PASS；
     CPU-only 构建可编译通过，但 Whisper encode 依赖 CUDA kernel，运行 L5b 测试
     会明确报错，不声称 CPU-only runtime 通过。
-  - [ ] L5c 人脸预处理外部边界 + blending，mode 4 端到端真实 MP4
+  - [x] L5c 人脸预处理外部边界 + blending，mode 4 端到端真实 MP4
+    交付 `native/engine/lcat_face_blend.c/.h`、`native/tests/lcat_l5c_test.c`、
+    `native/tests/lcat_l5c_mp4_test.c`，并在 `src/lcatrt.c` / `src/lcat_pipeline.c`
+    接通 mode 4 真实推理链。人脸关键点（68 点）、BiSeNet jaw 掩码与 SD-VAE
+    底片 latent 属外部预处理边界（与 L4 的 SAM3 一致），由 repo 外的
+    `work/reference_l5c.py` 产出版本化 `LCFACE1` 缓存；native 侧完整校验
+    header/box/crop/mask 与每张 8×32×32 latent，再执行 Lanczos4 缩放
+    （对齐 cv2.INTER_LANCZOS4：固定 4 lobe 半径、BORDER_REFLECT_101）与
+    PIL `get_image_blending()` 同款 mask paste。
+    真实链路：`lcat_media_decode_video` 解底片 → Whisper tiny（L5b）→
+    MuseTalk UNet（L3，t=0）→ SD-VAE decoder（L5a，逐帧 batch=1，
+    latent÷0.18215）→ 交错 RGB24 转 planar → `lcat_face_blend` →
+    `lcat_media_write_mp4`，正/倒序循环取 latent 与 L5b 的 50 fps prompt。
+    修掉一个真 bug：`audio_in.data` 与 `pcm` 别名导致 cleanup 双 free
+    （进程退出 127），现仅 `free(pcm)`。
+    边界数值验证（CUDA + CPU-only 两套构建均通过）：
+    `latents n=8192 max=0 cos=1.000000000`；
+    `blend bytes=786432 diff=495 diff>1=0 max=1`；
+    `resize bytes=34200 diff=1691 diff>1=7 max=2`；ALL PASS。
+    mode 4 真实 MP4（CUDA 构建，0.4 s / 16 kHz 驱动音频 → 10 帧）：
+    `lcat_l5c_mp4_test` rc=0，输出 512×512 H.264/AAC、nb_frames=10、
+    duration=0.400000、98297 bytes，抽取首帧非黑（min=0/max=255/mean≈111）；
+    `[OK] L5c real mode-4 MP4 suite passed`。
+    缺失 `face_cache_path` / `base_video_path` / `audio_path` 在触碰任何权重前
+    以 `LCATRT_ERR_INVALID_ARGUMENT` 明确拒绝；dry-run 结果含
+    `face_preprocess_boundary` 与 `mask_paste`。
+    WebUI/SDK：`LcatGenerateRequest.FaceCachePath` 序列化为 `face_cache_path`，
+    模式 4 上传 face_cache.bin 的控件与校验已加入；.NET Release 构建 0 warning/0 error。
+    CPU-only 构建可编译 l5c 全部 target；真实 mode 4 MP4 依赖 Whisper CUDA kernel，
+    与 L5b 一致，仅 CUDA 构建运行。回归：CUDA L5a/L5b、CPU smoke/ops ALL PASS。
 
 ## M. 验证与交付纪律
 
@@ -738,7 +767,9 @@ L2 的 RealESRGAN x2（spandrel F32/RGB24 逐元素/逐字节对齐、模式 3 �
 与 L3 的 MuseTalk 1.5 UNet（diffusers F32 t=0/100 逐元素对齐）、L4 的
 双人外部 SAM3 mask 消费与双音频投影、L5a 的 SD-VAE decoder（真实权重
 cosine=1.0、RGB24 逐字节对齐）、L5b 的 MuseTalk Whisper tiny 编码器与
-50 fps conditioning/PE（hidden/final/prompts cosine=1.0）均已验证。
-下一步 L5c 推进人脸预处理外部边界与 blending，最终完成模式 4 真实 MP4。
+50 fps conditioning/PE（hidden/final/prompts cosine=1.0）、L5c 的人脸预处理
+外部边界与 Lanczos4+mask paste blending（blend diff>1=0）、模式 4 端到端
+真实 MP4（512×512 H.264/AAC/10 帧）均已验证。下一步 L5 收尾：四种模式
+全部真实出片的整体验收，并去掉 WebUI dry-run 默认。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

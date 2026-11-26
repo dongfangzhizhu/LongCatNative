@@ -10,6 +10,10 @@
 #include "lcat_whisper.h"
 #include "lcat_vae_decoder.h"
 #include "lcat_realesrgan.h"
+#include "lcat_musetalk.h"
+#include "lcat_sd_vae.h"
+#include "lcat_whisper_tiny.h"
+#include "lcat_face_blend.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -945,6 +949,233 @@ cleanup:
     return status;
 }
 
+/* --- L5c: mode 4 MuseTalk 1.5 end-to-end generation -------------------- */
+#define LCAT_SDVAE_SCALING 0.18215f   /* diffusers AutoencoderKL default */
+
+/* Drive the base clip with audio. `base_video` is the reuse clip (or the clip
+ * produced by the preceding longcat_generate stage). All model components are
+ * real native kernels: Whisper tiny (L5b) -> MuseTalk UNet (L3) -> SD-VAE
+ * decoder (L5a) -> Lanczos4 resize + mask paste (L5c) -> FFmpeg MP4. */
+static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
+                        const char *audio, double *elapsed) {
+    double t0 = (double)clock() / CLOCKS_PER_SEC;
+    lcatrt_handle *h = job->handle;
+    lcat_face_cache cache; memset(&cache, 0, sizeof(cache));
+    unsigned char *video_rgb = NULL, *face_rgb = NULL, *blend_out = NULL;
+    unsigned char *face_scratch = NULL;
+    float *pcm = NULL, *out_f32 = NULL, *scaled = NULL;
+    lcat_f32_tensor audio_in = {0}, hidden = {0}, prompts = {0}, whisper_out = {0};
+    lcat_f32_tensor pred = {0}, decoded = {0};
+    lcat_musetalk_model *unet = NULL;
+    lcat_sd_vae_model *vae = NULL;
+    int pcm_samples = 0, vframes = 0, vw = 0, vh = 0, vfps = 0;
+    int frame_n = 0, batch = lcat_json_int(req, "batch_size", 16);
+    int status = LCATRT_OK;
+
+    const char *cache_path = lcat_json_str(req, "face_cache_path", "");
+    const char *unet_path = lcat_json_str(req, "musetalk_unet_path", "");
+    const char *vae_path = lcat_json_str(req, "sd_vae_path", "");
+    const char *whisper_path = lcat_json_str(req, "whisper_model_path", "");
+
+    if (!base_video || !*base_video || !lcat_file_exists(base_video))
+        return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+                       "mode 4 requires an existing base_video_path; got '%s'",
+                       base_video ? base_video : "");
+    if (!audio || !*audio || !lcat_file_exists(audio))
+        return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+                       "mode 4 requires an existing audio_path; got '%s'",
+                       audio ? audio : "");
+    if (!cache_path || !*cache_path || !lcat_file_exists(cache_path))
+        return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+                       "mode 4 requires face_cache_path from external face preprocessing; got '%s'",
+                       cache_path ? cache_path : "");
+    if (batch < 1) batch = 16;
+    if (batch > 64) batch = 64;
+    {
+        const char *out = lcat_json_str(req, "output_path", "");
+        if (out && *out) snprintf(job->output_path, sizeof(job->output_path), "%s", out);
+    }
+    if (!job->output_path[0])
+        snprintf(job->output_path, sizeof(job->output_path),
+                 "%s/musetalk_%llu.mp4", h->work_dir,
+                 (unsigned long long)lcat_json_int(req, "seed", 42));
+
+    char u[1400], v[1400], w[1400];
+    if (!unet_path || !*unet_path) {
+        snprintf(u, sizeof(u), "%s/musetalkV15/unet.safetensors", h->musetalk_dir);
+        unet_path = u;
+    }
+    if (!vae_path || !*vae_path) {
+        snprintf(v, sizeof(v), "%s/sd-vae/diffusion_pytorch_model.safetensors", h->musetalk_dir);
+        vae_path = v;
+    }
+    if (!whisper_path || !*whisper_path) {
+        snprintf(w, sizeof(w), "%s/whisper/model.safetensors", h->musetalk_dir);
+        whisper_path = w;
+    }
+
+    /* External face boundary is validated before any model weight is touched. */
+    gen_progress(job, "face_cache_load", 0, 100);
+    if (!lcat_face_cache_load(cache_path, &cache, job->error, sizeof(job->error))) {
+        status = LCATRT_ERR_INVALID_ARGUMENT; goto cleanup;
+    }
+    gen_progress(job, "face_cache_load", 100, 100);
+
+    gen_progress(job, "base_video_decode", 0, 100);
+    status = lcat_media_decode_video(h, base_video, &video_rgb, &vframes,
+                                     &vw, &vh, &vfps, job->error, sizeof(job->error));
+    if (status != LCATRT_OK) goto cleanup;
+    gen_progress(job, "base_video_decode", 100, 100);
+    if (cache.frames != vframes || cache.width != vw || cache.height != vh) {
+        status = k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+            "face cache mismatch: cache %dx%d/%d frames vs video %dx%d/%d frames",
+            cache.width, cache.height, cache.frames, vw, vh, vframes);
+        goto cleanup;
+    }
+    if (vfps <= 0) vfps = cache.fps_x1000 / 1000;
+    if (vfps <= 0) vfps = 25;
+
+    gen_progress(job, "audio_decode", 0, 100);
+    status = lcat_media_decode_audio(h, audio, 16000, &pcm, &pcm_samples,
+                                     job->error, sizeof(job->error));
+    if (status != LCATRT_OK) goto cleanup;
+    if (pcm_samples <= 0) {
+        status = k5_fail(job, LCATRT_ERR_FFMPEG, "audio decoded to zero samples");
+        goto cleanup;
+    }
+    gen_progress(job, "audio_decode", 100, 100);
+    frame_n = (int)floor((double)pcm_samples / 16000.0 * vfps);
+    if (frame_n < 1) frame_n = 1;
+
+    gen_progress(job, "whisper_encode", 0, 100);
+    audio_in.ndim = 2; audio_in.shape[0] = 1; audio_in.shape[1] = pcm_samples;
+    audio_in.data = pcm;
+    if (!lcat_whisper_tiny_encode(whisper_path, &audio_in, 16000, &whisper_out, &hidden,
+                                  job->error, sizeof(job->error))) {
+        status = LCATRT_ERR_MODEL; goto cleanup;
+    }
+    lcat_f32_free(&whisper_out);
+    gen_progress(job, "whisper_encode", 100, 100);
+    k5_phase(job, "whisper_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+
+    gen_progress(job, "audio_chunks", 0, 100);
+    if (!lcat_musetalk_audio_chunks(&hidden, pcm_samples, frame_n, (float)vfps,
+                                    2, 2, &prompts, job->error, sizeof(job->error))) {
+        status = LCATRT_ERR_GENERATE; goto cleanup;
+    }
+    gen_progress(job, "audio_chunks", 100, 100);
+
+    gen_progress(job, "model_load", 0, 100);
+    unet = lcat_musetalk_load(unet_path, job->error, sizeof(job->error));
+    if (!unet) { status = LCATRT_ERR_MODEL; goto cleanup; }
+    vae = lcat_sd_vae_load(vae_path, job->error, sizeof(job->error));
+    if (!vae) { status = LCATRT_ERR_MODEL; goto cleanup; }
+    gen_progress(job, "model_load", 100, 100);
+    k5_phase(job, "model_load", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+
+    /* Forward + reverse traversal, exactly like musetalk_fast.py. */
+    int cyc_len = 2 * vframes - 2;
+    if (cyc_len < 1) cyc_len = 1;
+    size_t frame_bytes = (size_t)3 * vw * vh;
+    size_t face_bytes = (size_t)3 * 256 * 256;
+    face_rgb = (unsigned char *)malloc(face_bytes * (size_t)batch);
+    face_scratch = (unsigned char *)malloc(face_bytes);
+    blend_out = (unsigned char *)malloc(frame_bytes);
+    scaled = (float *)malloc((size_t)batch * 4 * 32 * 32 * sizeof(float));
+    out_f32 = (float *)malloc((size_t)frame_n * frame_bytes * sizeof(float));
+    if (!face_rgb || !face_scratch || !blend_out || !scaled || !out_f32) {
+        status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup;
+    }
+
+    for (int start = 0; start < frame_n; start += batch) {
+        int b = frame_n - start < batch ? frame_n - start : batch;
+        /* l_batch: [b,8,32,32] planar F32 from the cached base latents. */
+        float *l_batch = (float *)malloc((size_t)b * 8 * 32 * 32 * sizeof(float));
+        if (!l_batch) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+        for (int j = 0; j < b; ++j) {
+            int cyc = (start + j) % cyc_len;
+            int fi = cyc < vframes ? cyc : cyc_len - cyc;
+            memcpy(l_batch + (size_t)j * 8 * 32 * 32,
+                   cache.latents + (size_t)fi * 8 * 32 * 32,
+                   8 * 32 * 32 * sizeof(float));
+        }
+        const float *audio_feat = prompts.data + (size_t)start * 50 * LCAT_MT_AUDIO_DIM;
+        if (!lcat_musetalk_unet_forward(unet, l_batch, audio_feat, b, 32, 32,
+                                        0, &pred, job->error, sizeof(job->error))) {
+            free(l_batch); status = LCATRT_ERR_GENERATE; goto cleanup;
+        }
+        free(l_batch);
+
+        /* UNet latents are VAE-scaled; decode_latents divides by scaling_factor.
+         * lcat_sd_vae_decode is a single-image kernel (batch==1), so walk the
+         * batch explicitly. SD-VAE emits interleaved RGB24 for L5a's byte
+         * check; the face blender consumes planar [3,256,256]. */
+        for (int j = 0; j < b; ++j) {
+            const float *src = (const float *)pred.data + (size_t)j * 4 * 32 * 32;
+            for (size_t i = 0; i < 4 * 32 * 32; ++i)
+                scaled[i] = src[i] / LCAT_SDVAE_SCALING;
+            if (!lcat_sd_vae_decode(vae, scaled, 1, &decoded,
+                                    job->error, sizeof(job->error))) {
+                status = LCATRT_ERR_GENERATE; goto cleanup;
+            }
+            unsigned char *dst = face_rgb + (size_t)j * face_bytes;
+            if (!lcat_sd_vae_to_rgb24(&decoded, dst, face_bytes)) {
+                status = LCATRT_ERR_GENERATE; goto cleanup;
+            }
+            memcpy(face_scratch, dst, face_bytes);
+            for (int p = 0; p < 256 * 256; ++p)
+                for (int c = 0; c < 3; ++c)
+                    dst[(size_t)c * 256 * 256 + p] = face_scratch[(size_t)p * 3 + c];
+            lcat_f32_free(&decoded);
+        }
+
+        for (int j = 0; j < b; ++j) {
+            int cyc = (start + j) % cyc_len;
+            int fi = cyc < vframes ? cyc : cyc_len - cyc;
+            const unsigned char *body = video_rgb + (size_t)fi * frame_bytes;
+            const int *box = cache.boxes + 4 * fi;
+            const int *crop = cache.crop_boxes + 4 * fi;
+            const uint8_t *mask = cache.masks + cache.mask_offsets[fi];
+            if (!lcat_face_blend(body, vw, vh, face_rgb + (size_t)j * face_bytes,
+                                 box, crop, mask, cache.mask_w[fi], cache.mask_h[fi],
+                                 blend_out, job->error, sizeof(job->error))) {
+                status = LCATRT_ERR_GENERATE; goto cleanup;
+            }
+            float *dst = out_f32 + (size_t)(start + j) * frame_bytes;
+            for (size_t i = 0; i < frame_bytes; ++i)
+                dst[i] = (float)blend_out[i] / 127.5f - 1.0f;
+        }
+        lcat_f32_free(&pred); lcat_f32_free(&decoded);
+        gen_progress(job, "musetalk_drive", (int)(100 * (start + b) / frame_n), 100);
+    }
+
+    gen_progress(job, "write_mp4", 0, 100);
+    status = lcat_media_write_mp4(h, job->output_path, out_f32, frame_n,
+                                  vw, vh, vfps, audio, job->error, sizeof(job->error));
+    if (status != LCATRT_OK) goto cleanup;
+    {
+        FILE *fp = fopen(job->output_path, "rb");
+        if (fp) { fseek(fp, 0, SEEK_END); job->bytes = ftell(fp); fclose(fp); }
+    }
+    job->sr_frames = frame_n;
+    gen_progress(job, "write_mp4", 100, 100);
+    k5_phase(job, "write_mp4", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    *elapsed += (double)clock() / CLOCKS_PER_SEC - t0;
+    status = LCATRT_OK;
+
+cleanup:
+    lcat_musetalk_free(unet);
+    lcat_sd_vae_free(vae);
+    lcat_face_cache_free(&cache);
+    free(video_rgb); free(face_rgb); free(face_scratch); free(blend_out);
+    free(pcm); free(out_f32); free(scaled);  /* audio_in.data aliases pcm: do not f32_free it */
+    lcat_f32_free(&hidden); lcat_f32_free(&prompts);
+    lcat_f32_free(&whisper_out); lcat_f32_free(&pred); lcat_f32_free(&decoded);
+    if (status != LCATRT_OK && !job->error[0])
+        snprintf(job->error, sizeof(job->error), "mode 4 MuseTalk generation failed");
+    return status;
+}
+
 /* The generation worker walks the real stage plan, emitting monotonic
  * progress. When kernels are unavailable it fails explicitly at the first
  * engine-backed stage instead of silently returning a fake video. */
@@ -1011,6 +1242,21 @@ static void gen_run(gen_job *job) {
             /* L2: mode 3 RRDBNet 2x post-processing. */
             int rc = gen_upscale(job, req, &width, &height, &elapsed);
             if (rc != LCATRT_OK) { job->result_status = rc; break; }
+        } else if (strcmp(mode, "schema_a") == 0 &&
+                   strstr(call, "musetalk_unet+sd_vae+mask_paste+mp4") != NULL) {
+            /* L5c: mode 4 real MuseTalk lip-sync drive.  Base clip is either
+             * reused via base_video_path or produced by the preceding
+             * longcat_generate stage into job->output_path. */
+            const char *base = lcat_json_str(req, "base_video_path", "");
+            if (!base || !*base) base = job->output_path;
+            int rc = gen_musetalk(job, req, base,
+                                  lcat_json_str(req, "audio_path", ""), &elapsed);
+            if (rc != LCATRT_OK) { job->result_status = rc; break; }
+        } else if (strcmp(mode, "schema_a") == 0 &&
+                   strstr(call, "dit_forward+wan_vae_decode") != NULL) {
+            /* Mode 4 base clip generation uses the real mode-2 graph. */
+            int rc = gen_longcat(job, req, "sol", width, height, &elapsed);
+            if (rc != LCATRT_OK) { job->result_status = rc; break; }
         } else {
             /* Engine-backed stage: be explicit that inference is not shipped. */
             job->result_status = LCATRT_ERR_UNSUPPORTED;
@@ -1066,6 +1312,20 @@ static void gen_run(gen_job *job) {
                     "layers 2..45 within the sigma window; reference image uses a "
                     "downsampled-latent approximation; LoRA bypass delta and UMT5 "
                     "G6b full-stack quality gap remain");
+            } else if (strcmp(mode, "schema_a") == 0) {
+                cJSON *mt = cJSON_CreateObject();
+                cJSON_AddStringToObject(mt, "backend",
+                    "native Whisper tiny (L5b) -> MuseTalk 1.5 UNet (L3) -> "
+                    "SD-VAE decoder (L5a) -> Lanczos4 resize + jaw mask paste (L5c)");
+                cJSON_AddStringToObject(mt, "face_cache_path",
+                    lcat_json_str(req, "face_cache_path", ""));
+                cJSON_AddNumberToObject(mt, "frames", job->sr_frames);
+                cJSON_AddStringToObject(mt, "face_preprocess_boundary",
+                    "68-point landmarks, BiSeNet jaw mask and SD-VAE base latents "
+                    "are produced outside LongCatNative; native runtime validates "
+                    "and consumes face_cache.bin");
+                cJSON_AddStringToObject(mt, "status", "consumed_by_musetalk_drive");
+                cJSON_AddItemToObject(result, "musetalk", mt);
             } else if (strcmp(mode, "lowres_sr") == 0) {
                 cJSON *sr = cJSON_CreateObject();
                 cJSON_AddStringToObject(sr, "backend",

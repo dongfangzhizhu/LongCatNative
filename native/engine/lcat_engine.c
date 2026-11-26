@@ -118,11 +118,11 @@ static const char *kModes12Todo =
 
 static const char *kMuseTodo =
     "["
-    "{\"op\":\"sd_vae_encode\",\"why\":\"MuseTalk base-clip SD-VAE feature cache pending\"},"
-    "{\"op\":\"whisper_chunks\",\"why\":\"30s/50fps audio chunk feature extractor pending\"},"
-    "{\"op\":\"face_parse_68pt\",\"why\":\"68-point landmark + BiSeNet jaw mask port pending\"},"
+    "{\"op\":\"sd_vae_encode\",\"why\":\"MuseTalk base-clip SD-VAE encode + 68pt landmarks + BiSeNet jaw mask are an external preprocessing boundary (work/reference_l5c.py); native runtime consumes the LCFACE1 cache and does Lanczos4 resize + jaw mask paste\"},"
+    "{\"op\":\"whisper_chunks\",\"why\":\"L5b native Whisper tiny + 30s/50fps audio chunk feature extractor is live and aligned with transformers F32\"},"
+    "{\"op\":\"face_parse_68pt\",\"why\":\"68-point landmark + BiSeNet jaw mask stay outside the Python-free runtime, like L4 SAM3; consumed via face_cache_path\"},"
     "{\"op\":\"musetalk_unet_fp16\",\"why\":\"F32 MuseTalk 1.5 UNet is live and aligned with diffusers at t=0/100; FP16 tensor-core path pending\"},"
-    "{\"op\":\"nvenc_pipe\",\"why\":\"native BGR24->h264_nvenc frame pipe pending (ffprobe/trim already work)\"}"
+    "{\"op\":\"nvenc_pipe\",\"why\":\"native libx264 rgb24->h264 pipe is live (mode 4 MP4); h264_nvenc fast path pending\"}"
     "]";
 
 static const char *kSrTodo =

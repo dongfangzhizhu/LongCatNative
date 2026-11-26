@@ -93,8 +93,16 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
         cJSON_AddNumberToObject(mt, "extra_margin", 10);
         cJSON_AddBoolToObject(mt, "fp16", 1);
         cJSON_AddBoolToObject(mt, "nvenc", 1);
+        /* L5c: landmarks + BiSeNet jaw mask + SD-VAE base latents are produced
+         * by work/reference_l5c.py outside the Python-free runtime. */
+        cJSON_AddStringToObject(mt, "face_cache_path",
+                                lcat_json_str(request, "face_cache_path", ""));
+        cJSON_AddStringToObject(mt, "face_preprocess_boundary",
+            "68-point landmarks, BiSeNet jaw mask and SD-VAE encode run outside "
+            "LongCatNative; native runtime consumes face_cache.bin and performs "
+            "Lanczos4 resize + mask_paste blending");
         cJSON_AddItemToArray(stages, stage("musetalk_drive", "MuseTalk 1.5 口型驱动", 0.30,
-                                           "musetalk_unet+sd_vae+nvenc_pipe", mt));
+                                           "musetalk_unet+sd_vae+mask_paste+mp4", mt));
     } else {
         /* ---- Modes 1/2/3: LongCat end-to-end --------------------------- */
         cJSON *g = cJSON_CreateObject();
@@ -156,6 +164,11 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
         cJSON_AddStringToObject(root, "dual_speaker_boundary",
             "SAM3 text masks are generated outside LongCatNative; runtime "
             "consumes mask_1_path/mask_2_path plus audio2_path");
+    if (strcmp(mode, "schema_a") == 0)
+        cJSON_AddStringToObject(root, "face_preprocess_boundary",
+            "68-point landmarks, BiSeNet jaw mask and SD-VAE base latents are "
+            "generated outside LongCatNative (work/reference_l5c.py); runtime "
+            "consumes face_cache.bin and does Lanczos4 resize + mask paste");
     cJSON *todo = cJSON_Parse(lcat_engine_todo_json(mode));
     if (todo) cJSON_AddItemToObject(root, "todo", todo);
     else cJSON_AddArrayToObject(root, "todo");

@@ -65,7 +65,21 @@
   模式 1/2/3 默认真实出片、模式 4 仍会明确返回 UNSUPPORTED。已有 dry-run
   计划查看、播放器/下载链路保持不变，用户仍可显式勾选进入只读计划模式。
   .NET Release 构建通过。本项只移除 dry-run 默认值，不代表模式 4 已真实出片。
-- [ ] D8 前端增加 M2 编码器自检按钮与数值对齐报告
+- [x] D8 前端增加 M2 编码器自检按钮与数值对齐报告
+  新增 `POST /api/text/selftest`（`TextSelftestRequest` / `RuntimeHost.TextSelftest`）：
+  后台线程跑固定提示词的 UMT5-XXL 24 层前向，只回传统计数字不回传 8 MB 张量。
+  返回 `[1,maxLen,4096]` 形状、finite、RMS/min/max、activeRows、耗时、首 8 个值；
+  当 `referencePath` 指向 ComfyUI F32 conditioning dump 时，服务端逐元素算
+  cosine/maxAbs/RMS 误差并给出 verdict；另附 G2/G5/G6a/G6b 开发期记录的
+  对齐里程碑（明确标注非本次重测）。前端在生成按钮旁加「M2 编码器自检」
+  按钮与报告面板，显示实时统计和「对齐/已知偏差」判定。
+  实测无参考：`[1,64,4096] finite=true rms=0.092469 activeRows=13`，
+  首值与 `umt5_native.bin` 一致；带 64 行 ComfyUI 参考：
+  `cosine=0.156329 maxAbs=11.039 rmsErr=0.092906 verdict=divergent`，
+  如实暴露 G6b 全 24 层深残差偏差而非伪造通过。
+  同时修正 `appsettings.json` 中仍为 `true` 的 `DryRunDefault`，与 D7 的默认
+  真实出片约定一致；`/api/config` 实测返回 `dry_run_default=false`。
+  `node --check app.js` 与 .NET Release 构建通过；WebUI 实测两个端点均 HTTP 200。
 
 ## E. M0 — 权重契约
 

@@ -99,3 +99,15 @@ public sealed class StatusResponse
     [JsonPropertyName("pipeline")] public object Pipeline { get; set; } = new();
     [JsonPropertyName("busy")] public bool Busy { get; set; }
 }
+
+/// <summary>POST /api/text/selftest body — runs the M2 UMT5 encoder and reports
+/// numeric alignment statistics. ReferencePath is optional: when it points to a
+/// ComfyUI F32 conditioning dump ([maxLen,4096] float32), a live element-wise
+/// comparison is added; otherwise a recorded baseline fingerprint is used.</summary>
+public sealed class TextSelftestRequest
+{
+    public string? Text { get; set; }
+    public int MaxLen { get; set; } = 512;
+    public string? Model { get; set; }
+    public string? ReferencePath { get; set; }
+}

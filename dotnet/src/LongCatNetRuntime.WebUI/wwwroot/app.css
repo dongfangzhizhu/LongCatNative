@@ -62,3 +62,10 @@ input[type=number],select{width:100%;padding:9px 10px;background:var(--panel2);b
 .stage-strip span.done{border-color:var(--ok);color:#9be3bb}
 .log{width:100%;margin-top:6px;padding:10px;background:#0b0d11;border:1px solid var(--line);border-radius:8px;color:#b9c0cd;font:12px/1.55 Consolas,Monaco,monospace;resize:vertical}
 #toast{position:fixed;right:18px;bottom:18px;padding:10px 16px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);box-shadow:0 8px 30px #0008;z-index:9}
+
+/* D8: M2 encoder self-test report */
+.selftest{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);font-size:12px;max-height:360px;overflow:auto}
+.selftest table{width:100%;border-collapse:collapse;margin:8px 0}
+.selftest th,.selftest td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.selftest th{color:var(--muted);font-weight:500;white-space:nowrap;width:130px}
+.selftest thead th{width:auto}

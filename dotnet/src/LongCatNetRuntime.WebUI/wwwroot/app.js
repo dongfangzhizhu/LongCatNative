@@ -233,8 +233,51 @@ async function cancelJob() {
   catch (e) { toast(e.message); }
 }
 
+const TEST_PROMPT = 'a smiling woman in a red dress, cinematic lighting';
+// D8: M2 (UMT5) encoder self-test. The backend encodes this prompt and returns
+// shape/finiteness/RMS plus optional live alignment against a ComfyUI F32 dump.
+async function runTextSelftest() {
+  const btn = $('btnTextSelftest');
+  const view = $('selftestView');
+  btn.disabled = true;
+  view.classList.remove('hidden');
+  view.innerHTML = '<strong>M2 编码器自检中…</strong><p class="muted">UMT5-XXL 24 层前向需要数秒，请稍候。</p>';
+  try {
+    // A ComfyUI F32 conditioning dump may be placed in the work dir as
+    // umt5_comfy_fp32.bin; the server computes the comparison numbers itself.
+    const r = await api('/api/text/selftest', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: TEST_PROMPT, maxLen: 512, referencePath: '' })
+    });
+    const a = r.liveAlignment;
+    const alignHtml = a && a.available
+      ? `<tr><th>实时对齐</th><td><code>cosine=${Number(a.cosine).toFixed(6)} maxAbs=${Number(a.maxAbsError).toExponential(3)} rmsErr=${Number(a.rmsError).toExponential(3)}</code> · ${a.verdict === 'aligned' ? '<span style="color:var(--ok)">对齐</span>' : '<span style="color:#f2919a">已知偏差 (G6b)</span>'} · n=${a.elements}</td></tr>`
+      : `<tr><th>实时对齐</th><td class="muted">未提供 ComfyUI 参考张量；仅显示本次运行的统计量。</td></tr>`;
+    const rows = (r.recordedMilestones || []).map(m =>
+      `<tr><td>${m.name}</td><td><code>${m.metric}</code></td><td class="hint">${m.note}</td></tr>`).join('');
+    view.innerHTML =
+      `<strong>M2 / UMT5-XXL 编码器自检报告</strong>` +
+      `<table><tbody>` +
+      `<tr><th>张量形状</th><td><code>[${r.shape.join(', ')}]</code></td></tr>` +
+      `<tr><th>有限值</th><td>${r.finite ? '<span style="color:var(--ok)">全部有限 ✓</span>' : '<span style="color:#f2919a">存在 NaN/Inf</span>'}</td></tr>` +
+      `<tr><th>RMS / min / max</th><td><code>${Number(r.rms).toFixed(6)} / ${Number(r.min).toFixed(4)} / ${Number(r.max).toFixed(4)}</code></td></tr>` +
+      `<tr><th>有效 token 行</th><td>${r.activeRows} / ${r.shape[1]}</td></tr>` +
+      `<tr><th>耗时</th><td>${r.elapsedMs} ms</td></tr>` +
+      `<tr><th>首 8 个值</th><td class="hint"><code>${(r.first || []).map(x => Number(x).toFixed(5)).join(' ')}</code></td></tr>` +
+      alignHtml +
+      `</tbody></table>` +
+      `<p class="muted">开发期对齐记录（非本次重测）：</p>` +
+      `<table><thead><tr><th>项目</th><th>指标</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>`;
+    toast('M2 自检完成');
+  } catch (e) {
+    view.innerHTML = `<span style="color:#f2919a">自检失败: ${e.message}</span>`;
+    toast(`自检失败: ${e.message}`);
+  } finally { btn.disabled = false; }
+}
+
 $('btnGenerate').addEventListener('click', startGenerate);
 $('btnCancel').addEventListener('click', cancelJob);
+$('btnTextSelftest').addEventListener('click', runTextSelftest);
 $('btnRefresh').addEventListener('click', () => { loadStatus(); renderStagesFromPlan(); toast('状态已刷新'); });
 $('dropImage').addEventListener('click', () => $('fileImage').click());
 $('fileImage').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'image', 'imageName', true));

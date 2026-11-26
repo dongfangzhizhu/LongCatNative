@@ -210,6 +210,25 @@ app.MapPost("/api/text/encode", async (HttpContext ctx, RuntimeHost host, WebUiO
     catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
 });
 
+// D8: M2 encoder self-test with numeric alignment report. Runs on a background
+// thread (a full 24-layer encode takes seconds) and returns statistics only.
+app.MapPost("/api/text/selftest", async (TextSelftestRequest req, RuntimeHost host, WebUiOptions opt) =>
+{
+    try
+    {
+        string text = string.IsNullOrWhiteSpace(req.Text)
+            ? "a smiling woman in a red dress, cinematic lighting" : req.Text!;
+        string model = string.IsNullOrWhiteSpace(req.Model)
+            ? Path.Combine(string.IsNullOrWhiteSpace(opt.ModelDir) ? "C:/AI_Models/LongCat" : opt.ModelDir,
+                           "text_encoders/umt5_xxl_int8_convrot.safetensors")
+            : req.Model!;
+        int maxLen = req.MaxLen < 2 ? 512 : req.MaxLen;
+        string? reference = string.IsNullOrWhiteSpace(req.ReferencePath) ? null : req.ReferencePath;
+        return Results.Ok(await Task.Run(() => host.TextSelftest(model, text, maxLen, reference)));
+    }
+    catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
 Console.WriteLine($"LongCatNative WebUI -> http://{options.Host}:{options.Port}/");
 Console.WriteLine($"  workdir : {options.WorkDir}");
 Console.WriteLine($"  modeldir: {options.ModelDir} (native auto-discovers the rest)");

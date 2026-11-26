@@ -41,6 +41,11 @@ typedef struct {
     uint64_t        data_offset;    /* 8 + header_size */
     lcat_st_tensor *tensors;
     size_t          tensor_count;
+    /* F8: whole-file read-only mapping. When non-NULL, tensor bytes are served
+     * by memcpy from this view instead of a fresh fopen/fseek/fread per tensor.
+     * The mapping is owned by the header and released by lcat_st_close(). */
+    unsigned char  *map_base;
+    uint64_t        map_size;
 } lcat_st_header;
 
 typedef struct {

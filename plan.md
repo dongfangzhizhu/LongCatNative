@@ -96,7 +96,22 @@
 - [x] F5 `lcat_cuda_test` GPU↔CPU 数值对齐（最大误差 < 3e-6）
 - [x] F6 T5 注意力 kernel（relative bias + padding mask）
 - [x] F7 Gated GELU kernel
-- [ ] F8 safetensors mmap / 流式权重加载（降低 5.3GB 模型冷启动时间）
+- [x] F8 safetensors mmap / 流式权重加载（降低 5.3GB 模型冷启动时间）
+  `native/engine/lcat_tensor.c/.h` 在 `lcat_st_open()` 后只读整文件映射
+  （Windows `CreateFileMapping`/`MapViewOfFile`，Linux `mmap`），
+  `read_data_range()` 命中映射时走 `memcpy`，否则保留原
+  `fopen/fseek/fread/fclose`（`pread`）回退路径；`lcat_st_close()` 统一释放
+  映射。映射失败或非 64 位范围静默降级，不影响正确性。新增环境变量
+  `LCAT_ST_NO_MMAP=1` 关闭映射以便 A/B 对照。
+  新增 `native/tests/lcat_f8_test.c`：先用独立 `FILE` 直读同一 safetensors
+  字节区间作为正确性参照，逐张量比较 FNV 哈希（覆盖 F32 与原始字节路径），
+  再只对库读取计时 3 轮以隔离 per-tensor fopen 开销。
+  实测 1.27 GB Whisper 权重、200 张量/201 MB × 3 轮：
+  mmap `138 ms`，legacy `298 ms`（约 2.2×），两条路径哈希全等；
+  CPU-only mmap `110 ms`，同样 ALL PASS。
+  CMake、CUDA/CPU-only 两套构建脚本加入 `lcat_f8_test`；
+  CUDA 全量构建 + ops/tokenizer 回归、CPU-only 构建 + smoke/K1 回归通过，
+  `LCAT_K5_ONLY=3` 真实出片回归 ALL PASS（10 帧/0.4 s、64×64、27708 bytes）。
 - [ ] F9 数值稳定性收敛（见 G6）
 
 ## G. M2 — UMT5 文本编码器

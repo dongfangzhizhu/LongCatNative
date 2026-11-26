@@ -18,8 +18,56 @@
 #else
 #  include <fcntl.h>
 #  include <unistd.h>
+#  include <sys/mman.h>
+#  include <sys/stat.h>
 #  define LCAT_FSEEK64(f, off) fseeko((f), (off), SEEK_SET)
 #endif
+
+/* F8: opt-out switch for A/B benchmarking (1 = force the legacy read path). */
+static int st_mmap_disabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("LCAT_ST_NO_MMAP");
+        cached = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    }
+    return cached;
+}
+
+/* Map the whole safetensors file read-only. Failures are non-fatal: the caller
+ * keeps the portable fread/pread path. 64-bit offsets are required. */
+static void st_map_file(lcat_st_header *h) {
+    if (!h || !h->path || h->file_size == 0 || h->file_size > (uint64_t)SIZE_MAX) return;
+    if (st_mmap_disabled()) return;
+    size_t size = (size_t)h->file_size;
+#ifdef _WIN32
+    HANDLE file = CreateFileA(h->path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    HANDLE map = CreateFileMappingA(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!map) { CloseHandle(file); return; }
+    void *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(map);
+    CloseHandle(file);
+    if (view) { h->map_base = (unsigned char *)view; h->map_size = h->file_size; }
+#else
+    int fd = open(h->path, O_RDONLY);
+    if (fd < 0) return;
+    void *view = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (view != MAP_FAILED) { h->map_base = (unsigned char *)view; h->map_size = h->file_size; }
+#endif
+}
+
+static void st_unmap_file(lcat_st_header *h) {
+    if (!h || !h->map_base) return;
+#ifdef _WIN32
+    UnmapViewOfFile(h->map_base);
+#else
+    munmap(h->map_base, (size_t)h->map_size);
+#endif
+    h->map_base = NULL;
+    h->map_size = 0;
+}
 
 static uint64_t u64le(const unsigned char *p) {
     uint64_t v = 0;
@@ -201,11 +249,13 @@ int lcat_st_open(const char *path, lcat_st_header *out, char *error, size_t erro
     }
     cJSON_Delete(root);
     out->tensor_count = n;
+    st_map_file(out);  /* best-effort; legacy fread/pread stays as fallback */
     return 1;
 }
 
 void lcat_st_close(lcat_st_header *h) {
     if (!h) return;
+    st_unmap_file(h);
     for (size_t i = 0; i < h->tensor_count; ++i) free(h->tensors[i].name);
     free(h->tensors);
     free(h->path);
@@ -266,6 +316,10 @@ static int read_data_range(const lcat_st_header *h, uint64_t data_offset,
     if (!h || !buf || !h->path) return 0;
     uint64_t off = h->data_offset + data_offset;
     if (off + (uint64_t)bytes > h->file_size) return 0;
+    if (h->map_base && off <= h->map_size && (uint64_t)bytes <= h->map_size - off) {
+        memcpy(buf, h->map_base + (size_t)off, bytes);
+        return 1;
+    }
 #ifdef _WIN32
     FILE *f = fopen(h->path, "rb");
     if (!f) return 0;

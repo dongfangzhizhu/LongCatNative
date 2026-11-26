@@ -112,7 +112,8 @@
   CMake、CUDA/CPU-only 两套构建脚本加入 `lcat_f8_test`；
   CUDA 全量构建 + ops/tokenizer 回归、CPU-only 构建 + smoke/K1 回归通过，
   `LCAT_K5_ONLY=3` 真实出片回归 ALL PASS（10 帧/0.4 s、64×64、27708 bytes）。
-- [ ] F9 数值稳定性收敛（见 G6）
+- [!] F9 数值稳定性收敛（见 G6b）：依赖 G6b 的 bit-level 对齐，当前被同一
+  深残差放大问题阻塞；G8 的流式权重路径不改变数值，仅为性能优化。
 
 ## G. M2 — UMT5 文本编码器
 
@@ -124,8 +125,19 @@
 - [x] G7 ABI / .NET / WebUI 集成（B10、C6、D6）
 - [x] G6a bit-level 反量化诊断：原生 `wi_0` 与 ComfyUI 反量化结果
   4194 万元素最大绝对误差 5.96e-07、RMS 误差 3.66e-08 → 权重加载不是偏差来源
-- [~] G6b **数值对齐收敛**：逐元素 embedding/位置 bias 一致、block0 cosine≈1.0、
-  单层注入 cosine≈1.0001；但完整 24 层全局 cosine≈0.156（F32 舍入在深残差流累积）
+- [!] G6b **数值对齐收敛（阻塞）**：逐元素 embedding/位置 bias 一致、block0 cosine≈1.0、
+  单层注入 cosine≈1.0001；但完整 24 层全局 cosine≈0.156（F32 舍入在深残差流累积）。
+  2026-11-27 复诊断：用当前 encoder 重导 `work/umt5_current` 后逐块对比 ComfyUI
+  `work/comfy_blocks`：block0 cos=1.000000/max=0.105，block1 cos=0.997676，
+  block23 cos=0.648110，最终 embedding cos=0.156329；layer0 的 q/k/v 最大误差
+  仅 5.86e-05/4.02e-04/4.79e-04。注入实验（native block1 → ComfyUI block2）
+  cosine≈1.0001 说明单层算子正确。另生成 ComfyUI TF32 on/off 两份参考，
+  cosine 分别 0.156329/0.156336，排除 TF32 设置差异；把 T5 注意力改成
+  double 累加 + `expf` 后最终输出与现状 cosine=1.000000（差异 <1e-6），
+  也已回退，排除注意力 softmax 精度是主因。结论：残余差异来自 q/k/v GEMM
+  的 cuBLAS 与 PyTorch 累加顺序不同，被 24 层残差链指数放大；要真正收敛
+  必须逐 bit 复刻 PyTorch/cuBLAS 的 kernel 选择与累加顺序，独立 C/CUDA
+  引擎目前做不到。此项保留为 `[!]` 阻塞，不冒充完成。
 - [x] G8 编码性能优化（100 秒/次 → 5.17 秒/次，目标 < 10 秒）
   先加 `LCAT_UMT5_TIMING=1` 阶段计时定位瓶颈：196.20 s 中
   `linear_read+transpose=175.46 s`、`cuda_calls=15.79 s`，即 I8 ConvRot
@@ -826,6 +838,7 @@ cosine=1.0、RGB24 逐字节对齐）、L5b 的 MuseTalk Whisper tiny 编码器�
 真实 MP4（512×512 H.264/AAC/10 帧）、M3 的四模式回归（逐模式 ffprobe
 校验 codec/尺寸/帧数/时长）、M4 的发布说明/验收清单与 G8 编码加速
 （196 s → 5.17 s）均已验证。L5 父任务已关闭，WebUI 默认真实出片。
-下一步聚焦剩余质量项：G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差
-累积；H6 已确认来自文本编码器而非 DiT 计算图）与 F9（数值稳定性收敛）。
-这两项是已知未收敛项，已在 `docs/RELEASE_NOTES.md` 验收清单中明确标为未完成。
+剩余质量项 G6b（UMT5 完整 24 层全局 cosine≈0.156）与依赖它的 F9 经复诊断
+已标记为 `[!]` 阻塞：单层算子/注入对齐、TF32 与注意力精度均已排除，根因是
+GEMM 累加顺序差异在 24 层残差链中指数放大，需要 bit-level 复刻 PyTorch
+kernel 才能收敛；`docs/RELEASE_NOTES.md` 验收清单保留为未完成。

@@ -46,6 +46,13 @@ int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
                                  lcat_f32_tensor *out) {
     (void)q; (void)k; (void)v; (void)bias; (void)mask; (void)out; return 0;
 }
+int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                           const lcat_f32_tensor *v, float tau, int token_aug,
+                           int sink0, int sink1, int sink_q0, int sink_q1,
+                           lcat_f32_tensor *out) {
+    (void)q; (void)k; (void)v; (void)tau; (void)token_aug;
+    (void)sink0; (void)sink1; (void)sink_q0; (void)sink_q1; (void)out; return 0;
+}
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     (void)a; (void)b; (void)out; return 0;

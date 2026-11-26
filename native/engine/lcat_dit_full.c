@@ -10,6 +10,7 @@
  */
 #include "lcat_dit.h"
 #include "lcat_dit_audio.h"
+#include "lcat_sol_attn.h"
 #include "lcat_cuda.h"
 
 #include <math.h>
@@ -180,6 +181,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             float audio_strength,
                             const float *speaker_masks, int num_speakers,
                             int mask_speakers,
+                            float sigma, const lcat_sol_attn_options *sol,
                             char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
@@ -204,6 +206,8 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     /* cond K/V always live for this block, whether cached or freshly computed */
     lcat_f32_tensor kc_local = {0}, vc_local = {0};
     lcat_f32_tensor qn_out = {0}, kn_out = {0}, att = {0}, oproj = {0};
+    lcat_f32_tensor sol_out = {0};   /* base allocation when att is a view */
+    int att_is_view = 0;
     lcat_f32_tensor fn = {0}, cq = {0}, ck = {0}, cv = {0};
     lcat_f32_tensor cqn_out = {0}, ckn_out = {0}, catt = {0}, coproj = {0};
     lcat_f32_tensor h1 = {0}, h3 = {0}, gate = {0}, ff = {0};
@@ -430,6 +434,35 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                     oacc.data[(size_t)qa * LCAT_DIT_DIM + t] += os.data[t];
                 lcat_f32_free(&as); lcat_f32_free(&os);
             }
+        } else if (lcat_sol_attn_should_use(sol, layer, sigma, total_kv)) {
+            /* L1: ComfyUI pads cond_len zero queries in front so query and key
+             * blocks align, forces the leading condition blocks to be exact
+             * sinks, and keeps only the real noise output rows. */
+            size_t cond_elems = (size_t)cond_len * LCAT_DIT_HEADS * LCAT_DIT_HEAD_DIM;
+            lcat_f32_tensor qpad = {0};
+            qpad.ndim = 3;
+            qpad.shape[0] = total_kv;
+            qpad.shape[1] = LCAT_DIT_HEADS;
+            qpad.shape[2] = LCAT_DIT_HEAD_DIM;
+            qpad.data = (float *)calloc(
+                (size_t)total_kv * LCAT_DIT_HEADS * LCAT_DIT_HEAD_DIM,
+                sizeof(float));
+            if (!qpad.data) { failf(error, size, "L%d OOM sol qpad", layer); goto cleanup; }
+            memcpy(qpad.data + cond_elems, qn_out.data,
+                   (size_t)noise_len * LCAT_DIT_HEADS * LCAT_DIT_HEAD_DIM * sizeof(float));
+            lcat_sol_attn_options sopt = *sol;
+            sopt.sink_block0 = 0;
+            sopt.sink_block1 = (int)((cond_len + LCAT_SOL_BLOCK - 1) / LCAT_SOL_BLOCK);
+            if (!lcat_sol_attn_f32(&qpad, &kall, &vall, &sopt, &sol_out,
+                                   error, size)) goto cleanup;
+            lcat_f32_free(&qpad);
+            att = sol_out;                    /* view: base stays in sol_out */
+            att.data = sol_out.data + cond_elems;
+            att.shape[0] = noise_len;
+            att_is_view = 1;
+            dump_dit("n_att_sol", &att);
+            as_flat(&att, noise_len);
+            if (!linear_fwd(&att, &ow, &ob, &oproj, error, size, "self.o noise")) goto cleanup;
         } else {
             CALL(lcat_cuda_attention_f32(&qn_out, &kall, &vall, 0, &att), "self attn noise");
             dump_dit("n_att", &att);
@@ -544,7 +577,9 @@ static int block_two_stream(const lcat_st_header *h, int layer,
 cleanup:
     for (size_t i = 0; i < sizeof(weights) / sizeof(weights[0]); ++i) lcat_f32_free(weights[i]);
     lcat_f32_free(&normed); lcat_f32_free(&ada); lcat_f32_free(&q); lcat_f32_free(&k);
-    lcat_f32_free(&v); lcat_f32_free(&qn_out); lcat_f32_free(&kn_out); lcat_f32_free(&att);
+    lcat_f32_free(&v); lcat_f32_free(&qn_out); lcat_f32_free(&kn_out);
+    if (!att_is_view) lcat_f32_free(&att);
+    lcat_f32_free(&sol_out);
     lcat_f32_free(&oproj); lcat_f32_free(&fn); lcat_f32_free(&cq); lcat_f32_free(&ck);
     lcat_f32_free(&cv); lcat_f32_free(&cqn_out); lcat_f32_free(&ckn_out);
     lcat_f32_free(&catt); lcat_f32_free(&coproj);
@@ -899,7 +934,9 @@ int lcat_dit_forward(const char *model_path,
                               audio_null.data ? &audio_null : NULL,
                               audio_strength,
                               opts && opts->speaker_masks ? opts->speaker_masks : NULL,
-                              speakers, mask_speakers, error, error_size)) goto cleanup;
+                              speakers, mask_speakers, timestep,
+                              opts ? opts->sol_attn : NULL,
+                              error, error_size)) goto cleanup;
     }
     if (cache) cache->filled = 1;
     lcat_f32_free(&t2);

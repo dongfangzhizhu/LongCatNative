@@ -3,6 +3,7 @@
 #include "lcat_engine.h"
 #include "lcat_cuda.h"
 #include "lcat_dit_audio.h"
+#include "lcat_sol_attn.h"
 #include "lcat_sampler.h"
 #include "lcat_segment.h"
 #include "lcat_umt5.h"
@@ -318,6 +319,15 @@ static void k5_make_image_latent(const float *rgb, int width, int height,
     }
 }
 
+/* ComfyUI ModelSamplingFLOW.percent_to_sigma with LongCat's shift=7:
+ * sigma = 7*t / (1 + 6*t), t = 1 - percent. */
+static float k5_percent_to_sigma(float percent) {
+    if (percent <= 0.0f) return 1.0f;
+    if (percent >= 1.0f) return 0.0f;
+    float t = 1.0f - percent;
+    return 7.0f * t / (1.0f + 6.0f * t);
+}
+
 static void k5_blend_image(float *latent, int frames, int lat_h, int lat_w,
                            const float *image) {
     size_t plane = (size_t)lat_h * (size_t)lat_w;
@@ -335,6 +345,7 @@ typedef struct {
     const char *model;
     const lcat_f32_tensor *context;
     const lcat_f32_tensor *audio;
+    const lcat_sol_attn_options *sol;   /* L1: mode 2 only, NULL for mode 1 */
     int layers;
     float audio_strength;
 } k5_predict_ctx;
@@ -352,6 +363,7 @@ static int k5_predict(const lcat_f32_tensor *x, float sigma,
     opts.num_speakers = 1;
     opts.audio_embed = p->audio;
     opts.audio_strength = p->audio_strength;
+    opts.sol_attn = p->sol;
     return lcat_dit_forward(p->model, x, sigma, p->context, NULL, NULL,
                             &opts, out, error, error_size);
 }
@@ -390,12 +402,27 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     lcat_whisper_options whisper_opts;
     lcat_wan21_vae_decoder *decoder = NULL;
     k5_predict_ctx pctx;
+    lcat_sol_attn_options sol_opts;
     struct stat st;
 
     memset(&segopt, 0, sizeof(segopt));
     memset(&sched, 0, sizeof(sched));
     memset(&whisper_opts, 0, sizeof(whisper_opts));
     memset(&pctx, 0, sizeof(pctx));
+    /* L1: LongCatSolAttention node parameters (mode 2 only).  start_percent
+     * is 0.15 in the WebUI; ComfyUI converts it to sigma(0.85)=0.975409836,
+     * so only the first OPSD step (sigma=1.0) stays dense. */
+    lcat_sol_attn_defaults(&sol_opts);
+    sol_opts.tau = (float)lcat_json_double(req, "sol_tau", 1.3);
+    sol_opts.token_aug = lcat_json_int(req, "sol_token_aug", 256);
+    sol_opts.sigma_start = k5_percent_to_sigma(
+        (float)lcat_json_double(req, "sol_start_percent", 0.15));
+    sol_opts.sigma_end = k5_percent_to_sigma(
+        (float)lcat_json_double(req, "sol_end_percent", 1.0));
+    sol_opts.min_tokens = lcat_json_int(req, "sol_min_tokens", 12288);
+    sol_opts.dense_blocks = (1ULL << 0) | (1ULL << 1) |
+                            (1ULL << 46) | (1ULL << 47);
+    if (strcmp(mode, "sol") != 0) sol_opts.enabled = 0;
     t0 = (double)clock() / CLOCKS_PER_SEC;
 
     if (!image || !*image || !audio_path || !*audio_path)
@@ -517,6 +544,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     pctx.context = &ctx2;
     pctx.layers = layers;
     pctx.audio_strength = strength;
+    pctx.sol = &sol_opts;
 
     for (i = 0; i < sched.count; ++i) {
         int frames = sched.items[i].frames;
@@ -746,10 +774,37 @@ static void gen_run(gen_job *job) {
         cJSON_AddNumberToObject(result, "bytes", (double)job->bytes);
         cJSON_AddStringToObject(result, "content_type", "video/mp4");
         if (!job->dry_run) {
-            cJSON_AddStringToObject(result, "conditioning_note",
-                "modes 1/2 native path: reference image uses a downsampled-latent "
-                "approximation; LoRA bypass delta and sol_attn are not injected yet; "
-                "UMT5 G6b full-stack quality gap remains");
+            if (strcmp(mode, "sol") == 0) {
+                cJSON *sol = cJSON_CreateObject();
+                cJSON_AddStringToObject(sol, "backend",
+                    "comfy_kitchen sol_attn block-sparse self-attention");
+                cJSON_AddNumberToObject(sol, "tau",
+                    lcat_json_double(req, "sol_tau", 1.3));
+                cJSON_AddNumberToObject(sol, "token_aug",
+                    lcat_json_int(req, "sol_token_aug", 256));
+                cJSON_AddNumberToObject(sol, "start_percent",
+                    lcat_json_double(req, "sol_start_percent", 0.15));
+                cJSON_AddNumberToObject(sol, "sigma_start",
+                    k5_percent_to_sigma(
+                        (float)lcat_json_double(req, "sol_start_percent", 0.15)));
+                cJSON_AddStringToObject(sol, "dense_blocks", "0,1,46,47");
+                cJSON_AddNumberToObject(sol, "min_tokens",
+                    lcat_json_int(req, "sol_min_tokens", 12288));
+                cJSON_AddStringToObject(sol, "token_aug_note",
+                    "F32 whole-block routing (64 tokens per block); the compiled "
+                    "INT8 kernel uses per-row histogram-bin token selection");
+                cJSON_AddItemToObject(result, "sol_attn", sol);
+                cJSON_AddStringToObject(result, "conditioning_note",
+                    "mode 2 native path: sol_attn enabled on noise self-attention "
+                    "layers 2..45 within the sigma window; reference image uses a "
+                    "downsampled-latent approximation; LoRA bypass delta and UMT5 "
+                    "G6b full-stack quality gap remain");
+            } else {
+                cJSON_AddStringToObject(result, "conditioning_note",
+                    "mode 1 native path: reference image uses a downsampled-latent "
+                    "approximation; LoRA bypass delta and sol_attn are not injected "
+                    "yet; UMT5 G6b full-stack quality gap remains");
+            }
         }
         cJSON_AddItemToObject(result, "stages", stages ? cJSON_Duplicate(stages, 1) : cJSON_CreateArray());
         cJSON_AddItemToObject(result, "phases", job->phases ? cJSON_Duplicate(job->phases, 1)

@@ -8,6 +8,7 @@
 #define LCAT_DIT_H
 
 #include "lcat_tensor.h"
+#include "lcat_sol_attn.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -82,6 +83,9 @@ typedef struct {
     /* When non-NULL, condition K/V are read from / written to this cache.
      * Pass the same cache across all 8 sampling steps. */
     lcat_dit_cond_cache *cond_cache;
+    /* L1: mode 2 block-sparse noise self-attention. NULL keeps dense
+     * attention. The caller owns the options struct for the whole run. */
+    const lcat_sol_attn_options *sol_attn;
 } lcat_dit_options;
 
 /* Full LongCat DiT forward (single batch item, B=1).

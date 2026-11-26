@@ -439,7 +439,7 @@
   OPSD4+DMD4 采样 → Wan2.1 VAE 解码 → overlap 拼接 → K4 MP4 写入。
   新增 `lcat_media_decode_image()` / `lcat_media_decode_audio()`，结果 JSON
   在 `dry_run:false` 时如实列出 VAE encoder 近似、LoRA delta/sol_attn 未注入、
-  UMT5 G6b 与 Whisper 30 s 窗口缺口。
+  UMT5 G6b 与 Whisper 30 s 窗口缺口（sol_attn 后在 L1 中完成模式 2 接入）。
   调试中修复两个真 bug：Wan2.1 第二个 up block 的 `BLOCK_IN[1]` 应为 192，
   此前按 384 从上一块输出多读一倍，2×2 latent 下数值仍对齐但 8×8 会堆破坏；
   K5 的 DiT 调用必须设置 `num_speakers=1`，否则单说话人音频投影无法进入
@@ -468,7 +468,40 @@
 
 ## L. M7 — 增量模式
 
-- [ ] L1 模式 2 sol_attn（tau=1.3、token_aug=256、dense_blocks=0,1,46,47）
+- [x] L1 模式 2 sol_attn（tau=1.3、token_aug=256、dense_blocks=0,1,46,47）
+  核对 `comfy_kitchen` 的 eager/CUDA 参考与 `LongCatSolAttention` 节点后确认：
+  `token_aug=256` 是每查询块的额外 token 路由数；编译核按行直方图分箱选
+  择，而 eager 参考完全忽略该参数。start_percent=0.15 经 ComfyUI
+  `percent_to_sigma`（FLOW shift=7，t=0.85）得 `sigma_start=0.975409836`，
+  end_percent=1.0 → `sigma_end=0`，因此 OPSD 首步 sigma=1.0 仍走 dense。
+  交付 `native/engine/lcat_sol_attn.c/.h`：64-token 分块、块均值 K / 求和 V
+  代理、tau-sigma 阈值路由、对角±1 与 sink 块强制精确、未路由块按长度加权
+  的池化项参与同一 softmax、`token_aug` 整块路由（F32 近似）；
+  `lcat_sol_attn_should_use()` 按 sigma / token 数 / dense_blocks 位掩码门控。
+  CUDA 新增 pool / stats / route / out 四个 kernel 与 CPU stub；诊断并修复
+  out kernel 分母被 128 线程重复累加的真 bug（修复前输出只有参考的 1/128）。
+  接入 `lcat_dit_options.sol_attn`：`lcat_dit_forward` 的 noise self-attn 在
+  非 dense 层先前置 cond_len 个零查询行使块对齐，令前 `ceil(cond_len/64)`
+  个 key 块成为 sink，只取回 noise 输出行；`lcatrt.c` 模式 2 从请求读取
+  `sol_tau/sol_token_aug/sol_start_percent/sol_min_tokens`（默认
+  1.3/256/0.15/12288），结果 JSON 新增 `sol_attn` 配置并更新
+  `conditioning_note`，模式 1 保持 dense。
+  新增 `work/reference_l1.py`：用 `ck.sol_attn` 的 eager F32（token_aug=0）
+  与 CUDA bf16（token_aug=0/256）在固定 q/k/v（T=192/384、H=4、128 维，
+  sink=[0,2)）上导出参考，并从 ComfyUI `LongCatVideo` 的 model_sampling
+  导出 sigma 窗口。
+  `native/tests/lcat_l1_test.c` 对齐结果：CPU/CUDA F32 vs eager
+  `max=2.24e-07/1.64e-07, cos=1.000000000`；vs 编译核 INT8
+  `max=2.06e-03/1.69e-03, cos>=0.999975`；token_aug=256 的 F32 整块路由
+  vs 编译核 `max=1.32e-02/7.24e-03, cos>=0.999757`（非逐位一致，已在结果
+  JSON 标注）；门控 8 例（dense 层、sigma 边界、min_tokens）全 OK。真实权重
+  单层 DiT 集成：dense_blocks 强制时与 dense 输出
+  `max=0.0000e+00`，开启路由后输出 finite 且确实改变
+  （`max_diff=4.69e+01`，tau=3.0 压力参数）。
+  CUDA / CPU-only 两套构建与 L1 测试均 ALL PASS；ops / cuda / tokenizer /
+  J7 / K1 / K4 与 H2、H3、H4、H6 DiT 回归全绿；.NET Release 构建通过。
+  K5 端到端测试在本机 VAE 解码阶段崩溃（用改动前的 DLL 复现同样崩溃），
+  属既有环境问题而非 L1 回归；L1 已用真实权重单层 DiT 直接验证接入路径。
 - [ ] L2 模式 3 RealESRGAN x2 超分
 - [ ] L3 模式 4 MuseTalk 1.5 唇形同步 UNet
 - [ ] L4 双人 SAM3 文本掩码分离（若需外部模型则明确边界）
@@ -506,14 +539,14 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + K2（VAE causal Conv3d / RMSNorm kernel）
 + K3（Wan2.1 VAE latent → RGB 与分段拼接）+ K4（FFmpeg h264 + 音轨封装）
 + K5（模式 1/2 端到端真实 MP4）+ K6（24 GB 显存调度）
++ L1（模式 2 sol_attn 块稀疏注意力与门控）
 已交付：time embedding、modulation、patch embedding、音频投影与 speaker
 位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层
 Whisper 输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样、
 J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、K2 的卷积/
 归一化算子、K3 的 RGB 解码/拼接、K4 的真实 MP4 写入、K5 的
-`Generate(dry_run=false)` 模式 1/2 端到端出片与 K6 的 DiT/VAE 互斥驻留
-均已验证。
-下一步 L1 实现模式 2 的 sol_attn（tau=1.3、token_aug=256、
-dense_blocks=0,1,46,47）。
+`Generate(dry_run=false)` 模式 1/2 端到端出片、K6 的 DiT/VAE 互斥驻留与
+L1 的 sol_attn（eager F32 逐元素对齐、门控与真实权重 DiT 接入）均已验证。
+下一步 L2 实现模式 3 的 RealESRGAN x2 超分。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

@@ -56,6 +56,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_dit_audio.c"
     "${E}/native/engine/lcat_whisper.c"
     "${E}/native/engine/lcat_sampler.c"
+    "${E}/native/engine/lcat_sol_attn.c"
     "${E}/native/engine/lcat_lora.c"
     "${E}/native/engine/lcat_segment.c"
     "${E}/native/engine/lcat_vae.c"
@@ -248,6 +249,12 @@ set_target_properties(lcat_j6_test PROPERTIES
 add_executable(lcat_j7_test "${E}/native/tests/lcat_j7_test.c")
 target_link_libraries(lcat_j7_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_j7_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- L1 Sol-Attn block-sparse attention test --------------------------------
+add_executable(lcat_l1_test "${E}/native/tests/lcat_l1_test.c")
+target_link_libraries(lcat_l1_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_l1_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- K1 Wan2.1 VAE contract test -------------------------------------------

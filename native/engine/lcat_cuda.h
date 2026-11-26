@@ -47,6 +47,13 @@ int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
                                  const lcat_f32_tensor *v,
                                  const float *bias, const uint8_t *mask,
                                  lcat_f32_tensor *out);
+/* L1 Sol-Attn: q/k/v are [tokens, heads, 128], all the same shape.  Sink
+ * ranges are key/query block indices [start, end); token_aug must be 0, 64,
+ * 128 or 256.  See lcat_sol_attn.h for the algorithm. */
+int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                           const lcat_f32_tensor *v, float tau, int token_aug,
+                           int sink0, int sink1, int sink_q0, int sink_q1,
+                           lcat_f32_tensor *out);
 /* Elementwise gated GELU: out = gelu_tanh(a) * b. */
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out);

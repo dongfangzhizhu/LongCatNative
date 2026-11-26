@@ -1272,3 +1272,273 @@ fail:
     cudaFree(dx); cudaFree(dg); cudaFree(dout);
     return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* L1: Sol-Attn block-sparse self-attention.                                 */
+/* Four passes: block pool proxies -> K centring stats -> route bitmap ->   */
+/* online-softmax over exact tokens plus pooled block terms.                */
+/* ------------------------------------------------------------------------ */
+#define SOL_D 128
+__device__ __forceinline__ size_t sol_tidx(int t, int h, int d, int H) {
+    return (((size_t)t * H + h) * SOL_D + d);
+}
+__device__ __forceinline__ size_t sol_bidx(int n, int h, int d, int H) {
+    return (((size_t)n * H + h) * SOL_D + d);
+}
+__device__ __forceinline__ size_t sol_eidx(int nb, int h, int n, int H, int N) {
+    return ((size_t)nb * H + h) * N + n;
+}
+__device__ __forceinline__ int sol_block_len(int n, int T) {
+    int len = T - n * 64;
+    return len > 64 ? 64 : len;
+}
+
+__global__ void sol_pool_kernel(const float *q, const float *k, const float *v,
+                                float *kc, float *vc, float *qc,
+                                int T, int H) {
+    int n = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    if (d >= SOL_D) return;
+    int len = sol_block_len(n, T);
+    float sk = 0.0f, sv = 0.0f, sq = 0.0f;
+    for (int r = 0; r < len; ++r) {
+        size_t i = sol_tidx(n * 64 + r, h, d, H);
+        sk += k[i];
+        sv += v[i];
+        sq += q[i];
+    }
+    size_t b = sol_bidx(n, h, d, H);
+    kc[b] = sk / (float)len;
+    vc[b] = sv;
+    qc[b] = sq / (float)len;
+}
+
+__global__ void sol_stats_kernel(const float *kc, float *kmean, float *kvar,
+                                 int H, int N) {
+    int h = blockIdx.x, d = threadIdx.x;
+    if (d >= SOL_D) return;
+    double sum = 0.0;
+    for (int n = 0; n < N; ++n) sum += kc[sol_bidx(n, h, d, H)];
+    float mean = (float)(sum / (double)N);
+    kmean[(size_t)h * SOL_D + d] = mean;
+    double var = 0.0;
+    for (int n = 0; n < N; ++n) {
+        float x = kc[sol_bidx(n, h, d, H)] - mean;
+        var += (double)x * x;
+    }
+    kvar[(size_t)h * SOL_D + d] = (float)(var / (double)N);
+}
+
+__global__ void sol_route_kernel(const float *qc, const float *kc,
+                                 const float *kmean, const float *kvar,
+                                 float *colmean, float *thr, uint8_t *exact,
+                                 int H, int N, float tau, int token_aug,
+                                 int s0, int s1, int sq0, int sq1) {
+    __shared__ float svar;
+    __shared__ float sbest[SOL_D];
+    __shared__ int sidx[SOL_D];
+    int nb = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    const float log2s = rsqrtf((float)SOL_D) * 1.4426950408889634f;
+
+    if (tid < SOL_D) {
+        double v = 0.0;
+        for (int d = 0; d < SOL_D; ++d) {
+            float qd = qc[sol_bidx(nb, h, d, H)];
+            v += (double)qd * qd * kvar[(size_t)h * SOL_D + d];
+        }
+        if (tid == 0) svar = (float)v;
+    }
+    __syncthreads();
+    float t = tau * sqrtf(svar * log2s * log2s + 1e-6f);
+    if (tid == 0) thr[(size_t)nb * H + h] = t;
+
+    for (int n = tid; n < N; n += SOL_D) {
+        double dot = 0.0;
+        for (int d = 0; d < SOL_D; ++d)
+            dot += (double)qc[sol_bidx(nb, h, d, H)] *
+                   (kc[sol_bidx(n, h, d, H)] - kmean[(size_t)h * SOL_D + d]);
+        float s = (float)(dot * log2s);
+        size_t e = sol_eidx(nb, h, n, H, N);
+        colmean[e] = s;
+        int diff = nb - n;
+        if (diff < 0) diff = -diff;
+        int forced = diff <= 1 || (n >= s0 && n < s1) || (nb >= sq0 && nb < sq1);
+        exact[e] = (uint8_t)((forced || s > t) ? 1 : 0);
+    }
+    __syncthreads();
+
+    /* token_aug: whole 64-token blocks with the highest centroid score.
+     * Deterministic regardless of thread scheduling. */
+    int aug_blocks = token_aug / 64;
+    for (int a = 0; a < aug_blocks; ++a) {
+        float best = -INFINITY;
+        int best_idx = -1;
+        for (int n = tid; n < N; n += SOL_D) {
+            if (exact[sol_eidx(nb, h, n, H, N)]) continue;
+            float s = colmean[sol_eidx(nb, h, n, H, N)];
+            if (s > best) { best = s; best_idx = n; }
+        }
+        sbest[tid] = best;
+        sidx[tid] = best_idx;
+        __syncthreads();
+        for (int off = SOL_D / 2; off > 0; off >>= 1) {
+            if (tid < off && sbest[tid + off] > sbest[tid]) {
+                sbest[tid] = sbest[tid + off];
+                sidx[tid] = sidx[tid + off];
+            }
+            __syncthreads();
+        }
+        if (tid == 0 && sidx[0] >= 0)
+            exact[sol_eidx(nb, h, sidx[0], H, N)] = 1;
+        __syncthreads();
+    }
+}
+
+__global__ void sol_out_kernel(const float *q, const float *k, const float *v,
+                               const float *vc, const float *kmean,
+                               const float *colmean, const uint8_t *exact,
+                               float *out, int T, int H, int N) {
+    __shared__ float scratch[128];
+    int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, nb = t / 64;
+    const float log2s = rsqrtf((float)SOL_D) * 1.4426950408889634f;
+
+    float local_max = -INFINITY;
+    for (int n = 0; n < N; ++n) {
+        if (exact[sol_eidx(nb, h, n, H, N)]) {
+            int len = sol_block_len(n, T);
+            for (int r = 0; r < len; ++r) {
+                int j = n * 64 + r;
+                float dot = 0.0f;
+                for (int d = 0; d < SOL_D; ++d)
+                    dot += q[sol_tidx(t, h, d, H)] *
+                           (k[sol_tidx(j, h, d, H)] - kmean[(size_t)h * SOL_D + d]);
+                float s = dot * log2s;
+                if (s > local_max) local_max = s;
+            }
+        } else {
+            float s = colmean[sol_eidx(nb, h, n, H, N)];
+            if (s > local_max) local_max = s;
+        }
+    }
+    float maxv = block_reduce_max(local_max, scratch);
+    if (maxv < -1e30f) maxv = 0.0f;
+
+    /* Work is sharded across the 128 threads here: block_reduce_sum adds the
+     * partial sums.  Pass 3 below deliberately recomputes the full numerator
+     * per output dimension instead (one thread per d). */
+    float local_sum = 0.0f;
+    for (int n = tid; n < N; n += 128) {
+        if (exact[sol_eidx(nb, h, n, H, N)]) {
+            int len = sol_block_len(n, T);
+            for (int r = 0; r < len; ++r) {
+                int j = n * 64 + r;
+                float dot = 0.0f;
+                for (int d = 0; d < SOL_D; ++d)
+                    dot += q[sol_tidx(t, h, d, H)] *
+                           (k[sol_tidx(j, h, d, H)] - kmean[(size_t)h * SOL_D + d]);
+                local_sum += exp2f(dot * log2s - maxv);
+            }
+        } else {
+            int len = sol_block_len(n, T);
+            local_sum += exp2f(colmean[sol_eidx(nb, h, n, H, N)] - maxv) * len;
+        }
+    }
+    float sum = block_reduce_sum(local_sum, scratch);
+    float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+
+    if (tid < SOL_D) {
+        float acc = 0.0f;
+        for (int n = 0; n < N; ++n) {
+            if (exact[sol_eidx(nb, h, n, H, N)]) {
+                int len = sol_block_len(n, T);
+                for (int r = 0; r < len; ++r) {
+                    int j = n * 64 + r;
+                    float dot = 0.0f;
+                    for (int d = 0; d < SOL_D; ++d)
+                        dot += q[sol_tidx(t, h, d, H)] *
+                               (k[sol_tidx(j, h, d, H)] - kmean[(size_t)h * SOL_D + d]);
+                    acc += exp2f(dot * log2s - maxv) * v[sol_tidx(j, h, tid, H)];
+                }
+            } else {
+                int len = sol_block_len(n, T);
+                size_t b = sol_bidx(n, h, tid, H);
+                acc += exp2f(colmean[sol_eidx(nb, h, n, H, N)] - maxv) *
+                       vc[sol_bidx(n, h, tid, H)];
+            }
+        }
+        out[sol_tidx(t, h, tid, H)] = acc * inv;
+    }
+}
+
+int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                           const lcat_f32_tensor *v, float tau, int token_aug,
+                           int sink0, int sink1, int sink_q0, int sink_q1,
+                           lcat_f32_tensor *out) {
+    if (!q || !k || !v || !out || !q->data || !k->data || !v->data ||
+        q->ndim != 3 || k->ndim != 3 || v->ndim != 3 ||
+        q->shape[0] != k->shape[0] || q->shape[0] != v->shape[0] ||
+        q->shape[1] != k->shape[1] || q->shape[1] != v->shape[1] ||
+        q->shape[2] != SOL_D || k->shape[2] != SOL_D || v->shape[2] != SOL_D ||
+        q->shape[0] <= 0 || q->shape[1] <= 0 ||
+        q->shape[0] > INT_MAX || q->shape[1] > INT_MAX)
+        return set_error_msg("sol_attn: expect q/k/v [tokens,heads,128]");
+    if (token_aug < 0 || token_aug > 256 || token_aug % 64)
+        return set_error_msg("sol_attn: token_aug must be 0/64/128/256");
+
+    int T = (int)q->shape[0], H = (int)q->shape[1], N = (T + 63) / 64;
+    size_t elems = (size_t)T * H * SOL_D;
+    size_t blocks = (size_t)N * H * SOL_D;
+    size_t route = (size_t)N * H * N;
+    float *dq = NULL, *dk = NULL, *dv = NULL, *kc = NULL, *vc = NULL, *qc = NULL;
+    float *kmean = NULL, *kvar = NULL, *colmean = NULL, *thr = NULL, *dout = NULL;
+    uint8_t *exact = NULL;
+    lcat_f32_tensor host = {0};
+    int64_t shape[3] = {T, H, SOL_D};
+    if (!alloc_output(&host, 3, shape, elems)) return 0;
+
+    if (cudaMalloc((void **)&kc, blocks * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&vc, blocks * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&qc, blocks * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&kmean, (size_t)H * SOL_D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&kvar, (size_t)H * SOL_D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&colmean, route * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&thr, (size_t)N * H * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&exact, route) != cudaSuccess ||
+        cudaMalloc((void **)&dout, elems * sizeof(float)) != cudaSuccess) {
+        set_cuda_error("sol_attn cudaMalloc", cudaGetLastError());
+        goto fail;
+    }
+    if (cudaMalloc((void **)&dq, elems * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&dk, elems * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&dv, elems * sizeof(float)) != cudaSuccess) {
+        set_cuda_error("sol_attn cudaMalloc", cudaGetLastError());
+        goto fail;
+    }
+    {
+        cudaError_t err = cudaMemcpy(dq, q->data, elems * sizeof(float), cudaMemcpyHostToDevice);
+        if (!set_cuda_error("sol_attn q upload", err)) goto fail;
+        err = cudaMemcpy(dk, k->data, elems * sizeof(float), cudaMemcpyHostToDevice);
+        if (!set_cuda_error("sol_attn k upload", err)) goto fail;
+        err = cudaMemcpy(dv, v->data, elems * sizeof(float), cudaMemcpyHostToDevice);
+        if (!set_cuda_error("sol_attn v upload", err)) goto fail;
+    }
+
+    sol_pool_kernel<<<dim3(N, H), SOL_D>>>(dq, dk, dv, kc, vc, qc, T, H);
+    sol_stats_kernel<<<H, SOL_D>>>(kc, kmean, kvar, H, N);
+    sol_route_kernel<<<dim3(N, H), SOL_D>>>(qc, kc, kmean, kvar, colmean, thr,
+        exact, H, N, tau, token_aug, sink0, sink1, sink_q0, sink_q1);
+    sol_out_kernel<<<dim3(T, H), 128>>>(dq, dk, dv, vc, kmean, colmean, exact,
+                                         dout, T, H, N);
+    if (!finish_kernel() || !download_output(dout, &host, elems)) goto fail;
+
+    *out = host;
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(kc); cudaFree(vc);
+    cudaFree(qc); cudaFree(kmean); cudaFree(kvar); cudaFree(colmean);
+    cudaFree(thr); cudaFree(exact); cudaFree(dout);
+    return 1;
+fail:
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(kc); cudaFree(vc);
+    cudaFree(qc); cudaFree(kmean); cudaFree(kvar); cudaFree(colmean);
+    cudaFree(thr); cudaFree(exact); cudaFree(dout);
+    lcat_f32_free(&host);
+    return 0;
+}

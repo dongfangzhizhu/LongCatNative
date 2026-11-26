@@ -17,6 +17,7 @@
 #  endif
 #else
 #  include <fcntl.h>
+#  include <pthread.h>
 #  include <unistd.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
@@ -297,16 +298,114 @@ void lcat_convrot_hadamard_256(float *block) {
     }
 }
 
+/* G8: ConvRot Hadamard costs ~16 scalar ops per element and used to dominate
+ * UMT5 encoding (5.3 GB int8 -> 21 GB F32).  Rows are independent, so split
+ * them across worker threads.  LCAT_DEQUANT_THREADS=1 keeps the legacy single
+ * thread path for A/B; the butterfly arithmetic itself is unchanged. */
+typedef struct {
+    const int8_t *q;
+    const float *scales;
+    uint64_t columns;
+    float *out;
+    uint64_t begin, end;
+} lcat_dequant_range;
+
+static void lcat_dequant_run(const lcat_dequant_range *r) {
+    for (uint64_t row = r->begin; row < r->end; ++row) {
+        float factor = r->scales[row] * 0.0625f;   /* fold 1/16 exactly once */
+        const int8_t *src = r->q + row * r->columns;
+        float *dst = r->out + row * r->columns;
+        for (uint64_t i = 0; i < r->columns; ++i) dst[i] = (float)src[i] * factor;
+        for (uint64_t g = 0; g < r->columns; g += 256)
+            lcat_convrot_hadamard_256(dst + g);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI lcat_dequant_worker(LPVOID arg) {
+    lcat_dequant_run((const lcat_dequant_range *)arg);
+    return 0;
+}
+#else
+static void *lcat_dequant_worker(void *arg) {
+    lcat_dequant_run((const lcat_dequant_range *)arg);
+    return NULL;
+}
+#endif
+
 int lcat_convrot_dequantize(const int8_t *q, const float *scales,
                             uint64_t rows, uint64_t columns, float *out) {
     if (!q || !scales || !out || !rows || !columns || (columns % 256)) return 0;
-    for (uint64_t row = 0; row < rows; ++row) {
-        float factor = scales[row] * 0.0625f;   /* fold 1/16 exactly once */
-        const int8_t *src = q + row * columns;
-        float *dst = out + row * columns;
-        for (uint64_t i = 0; i < columns; ++i) dst[i] = (float)src[i] * factor;
-        for (uint64_t g = 0; g < columns; g += 256) lcat_convrot_hadamard_256(dst + g);
+    int threads = 16;
+    const char *env_threads = getenv("LCAT_DEQUANT_THREADS");
+    if (env_threads && *env_threads) {
+        int wanted = atoi(env_threads);
+        if (wanted > 0) threads = wanted;
     }
+    if (threads > 64) threads = 64;
+    if ((uint64_t)threads > rows) threads = (int)rows;
+
+    if (threads <= 1) {
+        lcat_dequant_range r = { q, scales, columns, out, 0, rows };
+        lcat_dequant_run(&r);
+        return 1;
+    }
+
+#ifdef _WIN32
+    HANDLE handles[64];
+    lcat_dequant_range ranges[64];
+    int started = 0, failed = -1;
+    uint64_t step = rows / (uint64_t)threads;
+    uint64_t extra = rows % (uint64_t)threads;
+    uint64_t at = 0;
+    for (int i = 0; i < threads; ++i) {
+        uint64_t count = step + (i < (int)extra ? 1u : 0u);
+        ranges[i].q = q; ranges[i].scales = scales; ranges[i].columns = columns;
+        ranges[i].out = out; ranges[i].begin = at; ranges[i].end = at + count;
+        at += count;
+        handles[i] = CreateThread(NULL, 0, lcat_dequant_worker, &ranges[i], 0, NULL);
+        if (!handles[i]) { failed = i; break; }
+        ++started;
+    }
+    if (started == 0) {
+        lcat_dequant_range r = { q, scales, columns, out, 0, rows };
+        lcat_dequant_run(&r);
+        return 1;
+    }
+    if (failed >= 0) {
+        lcat_dequant_range r = { q, scales, columns, out, ranges[failed].begin, rows };
+        lcat_dequant_run(&r);
+    }
+    WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
+    for (int i = 0; i < started; ++i) CloseHandle(handles[i]);
+#else
+    pthread_t handles[64];
+    lcat_dequant_range ranges[64];
+    int started = 0, failed = -1;
+    uint64_t step = rows / (uint64_t)threads;
+    uint64_t extra = rows % (uint64_t)threads;
+    uint64_t at = 0;
+    for (int i = 0; i < threads; ++i) {
+        uint64_t count = step + (i < (int)extra ? 1u : 0u);
+        ranges[i].q = q; ranges[i].scales = scales; ranges[i].columns = columns;
+        ranges[i].out = out; ranges[i].begin = at; ranges[i].end = at + count;
+        at += count;
+        if (pthread_create(&handles[i], NULL, lcat_dequant_worker, &ranges[i]) != 0) {
+            failed = i; break;
+        }
+        ++started;
+    }
+    if (started == 0) {
+        lcat_dequant_range r = { q, scales, columns, out, 0, rows };
+        lcat_dequant_run(&r);
+        return 1;
+    }
+    if (failed >= 0) {
+        lcat_dequant_range r = { q, scales, columns, out, ranges[failed].begin, rows };
+        lcat_dequant_run(&r);
+    }
+    for (int i = 0; i < started; ++i) pthread_join(handles[i], NULL);
+#endif
     return 1;
 }
 

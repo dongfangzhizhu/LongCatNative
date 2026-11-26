@@ -184,7 +184,8 @@ float[] cond = rt.EncodeText(
 - WebUI：`/`、`/app.css` 200；`/api/config`、`/api/status` 正常；
   POST `/api/generate` → 作业完成 → 阶段计划/日志/历史全部正确
 - M2：`lcat_tokenizer_test` ALL PASS（token ID 与 SentencePiece 参考一致）；
-  `lcat_umt5_test` 真实权重 ALL PASS（约 100 s，形状/有限性/padding 检查）；
+  `lcat_umt5_test` 真实权重 ALL PASS（设备端流式权重路径 5.17 s，
+  形状/有限性/padding 检查；G8 优化细节见 `docs/RELEASE_NOTES.md`）；
   逐层与 ComfyUI 对齐详见 `docs/ROADMAP.md`（完整 24 层数值尚未收敛）
 - 四模式真实出片：`scripts\test-all-modes.cmd`（CUDA 构建）逐模式校验 H.264/AAC、
   帧数/时长；独立的 `lcat_k5_test`（模式 1/2/3）与 `lcat_l5c_mp4_test`（模式 4）

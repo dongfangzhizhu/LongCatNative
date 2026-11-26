@@ -30,6 +30,18 @@ int lcat_cuda_convrot_dequantize(const int8_t *quantized, const float *scales,
                                  uint64_t rows, uint64_t columns, float *out);
 int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                          lcat_f32_tensor *out);
+/* G8 streamed-weight path for UMT5: dequantise int8 ConvRot directly on the
+ * device (optionally transposed to row-major [in,out]) and use the result as
+ * the B operand of a GEMM, avoiding a 21 GB host round-trip per encode.
+ * lcat_cuda_free_device() releases the returned pointer. */
+int lcat_cuda_convrot_dequantize_device(const int8_t *quantized,
+                                        const float *scales, uint64_t rows,
+                                        uint64_t columns, int transpose,
+                                        float **device_out);
+void lcat_cuda_free_device(float *device_ptr);
+int lcat_cuda_matmul_f32_device_b(const lcat_f32_tensor *a,
+                                  const float *device_b, int b_rows, int b_cols,
+                                  lcat_f32_tensor *out);
 int lcat_cuda_rmsnorm_f32(const lcat_f32_tensor *x, const float *gain,
                           lcat_f32_tensor *out);
 int lcat_cuda_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,

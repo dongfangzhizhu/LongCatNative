@@ -97,6 +97,11 @@ else()
         $<$<COMPILE_LANGUAGE:C>:-O2>
         $<$<COMPILE_LANGUAGE:C>:-Wall>
         $<$<COMPILE_LANGUAGE:C>:-Wextra>)
+    # G8: threaded ConvRot dequantization uses pthreads on POSIX.
+    find_package(Threads QUIET)
+    if(Threads_FOUND)
+        target_link_libraries(lcat_engine PUBLIC Threads::Threads)
+    endif()
 endif()
 
 # --- C ABI shared library --------------------------------------------------

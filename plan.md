@@ -126,7 +126,29 @@
   4194 万元素最大绝对误差 5.96e-07、RMS 误差 3.66e-08 → 权重加载不是偏差来源
 - [~] G6b **数值对齐收敛**：逐元素 embedding/位置 bias 一致、block0 cosine≈1.0、
   单层注入 cosine≈1.0001；但完整 24 层全局 cosine≈0.156（F32 舍入在深残差流累积）
-- [ ] G8 编码性能优化（当前约 100 秒/次，目标 < 10 秒）
+- [x] G8 编码性能优化（100 秒/次 → 5.17 秒/次，目标 < 10 秒）
+  先加 `LCAT_UMT5_TIMING=1` 阶段计时定位瓶颈：196.20 s 中
+  `linear_read+transpose=175.46 s`、`cuda_calls=15.79 s`，即 I8 ConvRot
+  Hadamard 反量化（5.3 GB→21 GB F32）才是主要开销，而非 GEMM。
+  三级优化：① `lcat_tensor.c` 的 `lcat_convrot_dequantize` 按行拆分到
+  16 个工作线程（默认 16，`LCAT_DEQUANT_THREADS=1` 可回退单线程），
+  算术保持不变 → 108.46 s；② `lcat_umt5.c` 只在 mask 的有效前缀
+  （13/512 行）上跑 24 层，输出仍为完整 `[1,512,4096]` 并零填充 padding，
+  `LCAT_UMT5_FULL_PAD=1` 可回退全宽 A/B；③ 新增
+  `lcat_cuda_convrot_dequantize_device()`（在设备上反量化并转置成 row-major
+  `[in,out]`）+ `lcat_cuda_matmul_f32_device_b()`，UMT5 线性层直接流式
+  消费设备权重，不再落回主机 F32，也不做主机转置/21 GB 往返；
+  `LCAT_UMT5_NO_DEVICE_WEIGHTS=1` 可回退主机路径。
+  实测 `lcat_umt5_test`：`elapsed=5.17 s`（GPU 外部仍有训练任务占用），
+  shape `[1,512,4096]`、RMS=0.032693、首值 0.001677/0.014496/-0.037974
+  与优化前逐项一致；`LCAT_UMT5_TIMING` 细分
+  `total=4.663 s cuda_calls=4.602 s`，ALL PASS。
+  CUDA 全量构建（102 targets）与 ops/cuda 对齐测试通过；CPU-only 全量构建
+  通过（`lcat_cuda_stub.c` 补齐新 API，POSIX 侧链接 Threads::Threads）；
+  优化后重跑 `lcat_m3_test`，四模式全量单进程仍 ALL PASS（mode 1/2
+  32×32、mode 3 64×64、mode 4 512×512，均 10 帧/0.4 s H.264/AAC，退出码 0）。
+  G6b 数值偏差与本优化正交，
+  未因流式权重路径而改变。
 
 ## H. M3 — LongCat DiT（13.6B / 48 层）
 
@@ -802,8 +824,8 @@ cosine=1.0、RGB24 逐字节对齐）、L5b 的 MuseTalk Whisper tiny 编码器�
 50 fps conditioning/PE（hidden/final/prompts cosine=1.0）、L5c 的人脸预处理
 外部边界与 Lanczos4+mask paste blending（blend diff>1=0）、模式 4 端到端
 真实 MP4（512×512 H.264/AAC/10 帧）、M3 的四模式回归（逐模式 ffprobe
-校验 codec/尺寸/帧数/时长）与 M4 的发布说明/验收清单均已验证。L5 父任务已关闭，
-WebUI 默认真实出片。下一步聚焦剩余质量项：G6b（UMT5 完整 24 层全局
-cosine≈0.156，F32 深残差累积；H6 已确认来自文本编码器而非 DiT 计算图）、
-G8（单次编码约 100 s → 目标 < 10 s）与 F9（数值稳定性收敛）。这些是已知
-未收敛项，已在 `docs/RELEASE_NOTES.md` 验收清单中明确标为未完成。
+校验 codec/尺寸/帧数/时长）、M4 的发布说明/验收清单与 G8 编码加速
+（196 s → 5.17 s）均已验证。L5 父任务已关闭，WebUI 默认真实出片。
+下一步聚焦剩余质量项：G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差
+累积；H6 已确认来自文本编码器而非 DiT 计算图）与 F9（数值稳定性收敛）。
+这两项是已知未收敛项，已在 `docs/RELEASE_NOTES.md` 验收清单中明确标为未完成。

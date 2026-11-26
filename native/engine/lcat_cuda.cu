@@ -137,7 +137,8 @@ static int finish_kernel(void) {
 /* INT8 ConvRot dequantisation: y = H256(q * scale / 16)                     */
 /* ------------------------------------------------------------------------ */
 __global__ void lcat_convrot_dequant_kernel(const int8_t *q, const float *scales,
-                                            int columns, int groups, float *out) {
+                                            int columns, int groups, int rows,
+                                            int transpose, float *out) {
     __shared__ float block_values[256];
     int tid = threadIdx.x;
     int row = blockIdx.x / groups;
@@ -166,7 +167,10 @@ __global__ void lcat_convrot_dequant_kernel(const int8_t *q, const float *scales
         block_values[base + 3 * stride + lane] = sum - 2.0f * x0;
         __syncthreads();
     }
-    out[offset + tid] = block_values[tid];
+    int col = group * 256 + tid;
+    size_t index = transpose ? (size_t)col * (size_t)rows + (size_t)row
+                             : (size_t)(row * columns + col);
+    out[index] = block_values[tid];
 }
 
 int lcat_cuda_convrot_dequantize(const int8_t *q, const float *scales,
@@ -183,7 +187,7 @@ int lcat_cuda_convrot_dequantize(const int8_t *q, const float *scales,
     LCAT_CUDA_CHECK(cudaMalloc((void **)&d_out, (size_t)(rows * columns * sizeof(float))));
 
     lcat_convrot_dequant_kernel<<<(int)blocks64, 256>>>(
-        d_q, d_scales, (int)columns, (int)groups64, d_out);
+        d_q, d_scales, (int)columns, (int)groups64, (int)rows, 0, d_out);
     if (!finish_kernel()) goto cleanup;
 
     {
@@ -197,6 +201,83 @@ int lcat_cuda_convrot_dequantize(const int8_t *q, const float *scales,
 
 cleanup:
     cudaFree(d_q); cudaFree(d_scales); cudaFree(d_out);
+    return 0;
+}
+
+/* G8: keep the dequantised weight on the device and hand it straight to
+ * cuBLAS.  The butterfly kernel is launched on the default stream, so the
+ * following GEMM observes it without a host synchronisation or a 21 GB
+ * DeviceToHost + HostToDevice round-trip. */
+int lcat_cuda_convrot_dequantize_device(const int8_t *q, const float *scales,
+                                        uint64_t rows, uint64_t columns,
+                                        int transpose, float **device_out) {
+    *device_out = NULL;
+    if (!q || !scales || !rows || !columns || (columns % 256)) return 0;
+    uint64_t groups64 = columns / 256;
+    uint64_t blocks64 = rows * groups64;
+    if (groups64 > INT_MAX || blocks64 > INT_MAX) return 0;
+
+    int8_t *d_q = NULL;
+    float *d_scales = NULL, *d_out = NULL;
+    if (!upload_array(q, (size_t)(rows * columns), &d_q)) return 0;
+    if (!upload_array(scales, (size_t)rows, &d_scales)) goto fail;
+    if (!set_cuda_error("cudaMalloc(dequant_device)",
+                        cudaMalloc((void **)&d_out,
+                                   (size_t)(rows * columns * sizeof(float)))))
+        goto fail;
+
+    lcat_convrot_dequant_kernel<<<(int)blocks64, 256>>>(
+        d_q, d_scales, (int)columns, (int)groups64, (int)rows, transpose, d_out);
+    if (!set_cuda_error("convrot_dequant_kernel", cudaGetLastError())) goto fail;
+
+    cudaFree(d_q); cudaFree(d_scales);
+    *device_out = d_out;
+    return 1;
+fail:
+    cudaFree(d_q); cudaFree(d_scales); cudaFree(d_out);
+    return 0;
+}
+
+void lcat_cuda_free_device(float *device_ptr) {
+    if (device_ptr) cudaFree(device_ptr);
+}
+
+int lcat_cuda_matmul_f32_device_b(const lcat_f32_tensor *a,
+                                  const float *device_b, int b_rows, int b_cols,
+                                  lcat_f32_tensor *out) {
+    if (!a || !device_b || !out || a->ndim != 2 || !a->data ||
+        b_rows <= 0 || b_cols <= 0) return set_error_msg(
+            "matmul_device_b: invalid tensor arguments");
+    int64_t m = a->shape[0], k = a->shape[1];
+    if (k != b_rows || m <= 0 || k <= 0 || m > INT_MAX || b_cols > INT_MAX)
+        return set_error_msg("matmul_device_b: shape mismatch");
+    size_t elements = (size_t)m * (size_t)b_cols;
+    int64_t shape[2] = { m, b_cols };
+    memset(out, 0, sizeof(*out));
+    if (!alloc_output(out, 2, shape, elements))
+        return set_error_msg("matmul_device_b: output allocation failed");
+
+    float *d_a = NULL, *d_c = NULL;
+    if (!upload_array(a->data, (size_t)(m * k), &d_a)) goto fail;
+    if (!set_cuda_error("cudaMalloc(matmul_device_b)",
+                        cudaMalloc((void **)&d_c, elements * sizeof(float))))
+        goto fail;
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        goto fail;
+    {
+        const float alpha = 1.0f, beta = 0.0f;
+        if (!set_cublas_error("cublasSgemm(device_b)",
+                cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            (int)b_cols, (int)m, (int)k, &alpha,
+                            device_b, (int)b_cols, d_a, (int)k, &beta,
+                            d_c, (int)b_cols))) goto fail;
+    }
+    if (!finish_kernel() || !download_output(d_c, out, elements)) goto fail;
+    cudaFree(d_a); cudaFree(d_c);
+    return 1;
+fail:
+    cudaFree(d_a); cudaFree(d_c);
+    lcat_f32_free(out);
     return 0;
 }
 

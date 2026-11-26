@@ -84,6 +84,12 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 
 ## 5. 平台与集成验证
 
+- G8 编码性能：阶段计时（`LCAT_UMT5_TIMING=1`）定位到 I8 ConvRot 反量化占
+  196.20 s 中的 175.46 s；通过按行多线程反量化、只计算 mask 有效前缀
+  （输出仍补齐 `[1,512,4096]`）、设备端反量化+转置后直接 GEMM 三级优化，
+  `lcat_umt5_test` 由 196.20 s 降至 5.17 s，首值/RMS/shape 与优化前一致。
+  回退开关：`LCAT_DEQUANT_THREADS=1`、`LCAT_UMT5_FULL_PAD=1`、
+  `LCAT_UMT5_NO_DEVICE_WEIGHTS=1`；CPU-only 构建使用同算术的主机路径。
 - Windows CUDA 全量构建（102 个 target）通过；`lcat_ops_test`、`lcat_cuda_test`、
   `lcat_tokenizer_test` 基础测试通过；四模式回归通过。
 - CPU-only 构建及 `lcatrt_smoke`、`lcat_ops_test`、F8/K2/K3/K4/L4/L5a/L5c 边界测试通过。
@@ -99,7 +105,8 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 1. **G6b**：UMT5 完整 24 层自由传播与 ComfyUI 的全局 cosine ≈ 0.156。单层、
    block 0 与强制注入的 block 1 已对齐，偏差来自 F32 深残差累积；H6 已确认与 DiT
    计算图无关。**该偏差仍影响最终 conditioning 的逐元素一致性**。
-2. **G8**：UMT5 单次编码约 100 s，目标 < 10 s；F9 数值稳定性收敛依赖 G6。
+2. **F9**：数值稳定性收敛依赖 G6；G8 编码性能已优化至 5.17 s（见下节），
+   不再是未收敛项。
 3. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
    仓库外脚本产出 `LCFACE1` 缓存；模式 3 双人 SAM3 文本掩码由外部检测器产出，
    native 端只消费 mask，不声称实现检测器。
@@ -124,7 +131,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 - [x] 外部预处理边界在请求/结果 JSON 与错误路径中明确声明
 - [x] `plan.md` 逐任务状态与验证记录先于 git commit 更新
 - [ ] G6b UMT5 完整 24 层数值收敛
-- [ ] G8 编码性能优化至 < 10 s
+- [x] G8 编码性能优化至 < 10 s（实测 5.17 s，输出逐项一致）
 - [ ] F9 数值稳定性收敛
 
 ## 8. 复现命令

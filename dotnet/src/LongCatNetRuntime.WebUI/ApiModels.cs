@@ -21,7 +21,7 @@ public sealed class GenerateApiRequest
     public bool EnableSrAfter { get; set; }
     public int OverlapFrames { get; set; } = 13;
     public double SolTau { get; set; } = 1.3;
-    public bool DryRun { get; set; } = true;
+    public bool DryRun { get; set; } = false;
 
     public LcatGenerateRequest ToNative(string outputPath) => new()
     {

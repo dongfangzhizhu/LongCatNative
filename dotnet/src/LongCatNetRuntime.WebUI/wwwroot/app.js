@@ -63,10 +63,10 @@ async function init() {
       ? (cuda.runtime ? `CUDA: ${cuda.device || 'device ready'}` : 'CUDA 已编译但无可用设备')
       : 'CUDA: CPU fallback 构建';
     $('cudaBadge').title = cuda.last_error || '';
-    $('dryRun').checked = cfg.dry_run_default !== false;
+    $('dryRun').checked = !!cfg.dry_run_default;
     if (!cfg.engine_kernels_available) {
       const b = $('banner');
-      b.textContent = '⚠ 当前构建：原生推理内核尚未实现（DiT / 编码器 / VAE / MuseTalk / 超分）。默认「计划模式」可完整查看四模式阶段编排；关闭后将收到明确的 UNSUPPORTED 提示，不会产出假视频。';
+      b.textContent = '⚠ 当前构建默认执行真实推理：模式 1/2/3 可产出 MP4；模式 4 的完整 MuseTalk 前后链路仍待实现，会明确返回 UNSUPPORTED，不会产出假视频。需要查看阶段计划时请勾选「仅查看执行计划」。';
       b.classList.remove('hidden');
     }
     await loadStatus();

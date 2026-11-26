@@ -57,7 +57,14 @@
 - [x] D4 `/api/config`、`/api/status`、`/api/health`、`/api/model/refresh`
 - [x] D5 `/api/tensor/info`、`/api/media/probe`
 - [x] D6 `/api/text/encode`（返回形状/统计，不回传 8MB 原始张量）
-- [ ] D7 真实出片后移除 dry-run 默认值并接入播放器/下载
+- [x] D7 真实出片后移除 dry-run 默认值并接入播放器/下载
+  WebUI 原本默认勾选「计划模式」，让 `Generate(dry_run=false)` 的真实出片能力
+  被隐藏。现在 `WebUiOptions.DryRunDefault` 与 `GenerateApiRequest.DryRun`
+  默认改为 `false`，前端 checkbox 默认不勾选且标签改为「仅查看执行计划」，
+  配置读取使用 `!!cfg.dry_run_default`，服务启动日志与内核状态提示同步说明
+  模式 1/2/3 默认真实出片、模式 4 仍会明确返回 UNSUPPORTED。已有 dry-run
+  计划查看、播放器/下载链路保持不变，用户仍可显式勾选进入只读计划模式。
+  .NET Release 构建通过。本项只移除 dry-run 默认值，不代表模式 4 已真实出片。
 - [ ] D8 前端增加 M2 编码器自检按钮与数值对齐报告
 
 ## E. M0 — 权重契约

@@ -213,6 +213,6 @@ app.MapPost("/api/text/encode", async (HttpContext ctx, RuntimeHost host, WebUiO
 Console.WriteLine($"LongCatNative WebUI -> http://{options.Host}:{options.Port}/");
 Console.WriteLine($"  workdir : {options.WorkDir}");
 Console.WriteLine($"  modeldir: {options.ModelDir} (native auto-discovers the rest)");
-Console.WriteLine($"  dry-run : {options.DryRunDefault} (tensor kernels pending)");
+Console.WriteLine($"  dry-run : {options.DryRunDefault} (real generation by default; plan-only is opt-in)");
 
 app.Run();

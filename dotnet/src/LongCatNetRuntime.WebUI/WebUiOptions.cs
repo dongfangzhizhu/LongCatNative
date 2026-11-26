@@ -10,7 +10,7 @@ public sealed class WebUiOptions
     public string MuseTalkDir { get; set; } = "";
     public string Ffmpeg { get; set; } = "ffmpeg";
     public bool Verbose { get; set; }
-    public bool DryRunDefault { get; set; } = true;   // kernels pending: default to plan-only
+    public bool DryRunDefault { get; set; } = false;  // real generation by default; opt-in plan-only
     public bool PreferBypassLora { get; set; } = true;
 
     public string UploadDir => Path.Combine(WorkDir, "uploads");

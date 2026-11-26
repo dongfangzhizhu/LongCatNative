@@ -1,0 +1,398 @@
+/* L2: RealESRGAN_x2plus RRDBNet inference from exported safetensors. */
+#include "lcat_realesrgan.h"
+#include "lcat_cuda.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SR_BODY_CONV (1 + LCAT_SR_BLOCKS * LCAT_SR_RDBS * LCAT_SR_CONVS_RDB)
+
+struct lcat_realesrgan_model {
+    lcat_f32_tensor w[LCAT_SR_CONV_COUNT];
+    lcat_f32_tensor b[LCAT_SR_CONV_COUNT];
+};
+
+static void sr_fail(char *error, size_t size, const char *fmt, ...) {
+    if (!error || !size) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(error, size, fmt, ap);
+    va_end(ap);
+}
+
+static size_t tensor_n(const lcat_f32_tensor *t) {
+    size_t n = 1;
+    for (int i = 0; i < t->ndim; ++i) n *= (size_t)t->shape[i];
+    return n;
+}
+
+static void clone_tensor(const lcat_f32_tensor *src, lcat_f32_tensor *dst) {
+    memset(dst, 0, sizeof(*dst));
+    size_t n = tensor_n(src);
+    *dst = *src;
+    dst->data = (float *)malloc(n * sizeof(float));
+    if (dst->data) memcpy(dst->data, src->data, n * sizeof(float));
+}
+
+static void lrelu_inplace(lcat_f32_tensor *t, float slope) {
+    size_t n = tensor_n(t);
+    for (size_t i = 0; i < n; ++i)
+        if (t->data[i] < 0.0f) t->data[i] *= slope;
+}
+
+static void add_scaled(lcat_f32_tensor *dst, const lcat_f32_tensor *src, float scale) {
+    size_t n = tensor_n(src);
+    for (size_t i = 0; i < n; ++i) dst->data[i] += scale * src->data[i];
+}
+
+static void pixel_unshuffle(const lcat_f32_tensor *img, lcat_f32_tensor *out) {
+    int C = (int)img->shape[0], H = (int)img->shape[1], W = (int)img->shape[2];
+    memset(out, 0, sizeof(*out));
+    out->ndim = 3;
+    out->shape[0] = C * 4;
+    out->shape[1] = H / 2;
+    out->shape[2] = W / 2;
+    out->data = (float *)malloc((size_t)C * 4 * (H / 2) * (W / 2) * sizeof(float));
+    if (!out->data) return;
+    for (int c = 0; c < C; ++c)
+        for (int dy = 0; dy < 2; ++dy)
+            for (int dx = 0; dx < 2; ++dx)
+                for (int y = 0; y < H / 2; ++y)
+                    for (int x = 0; x < W / 2; ++x)
+                        out->data[(((size_t)(c * 4 + dy * 2 + dx) * (H / 2) + y) *
+                                   (W / 2)) + x] =
+                            img->data[((size_t)c * H + 2 * y + dy) * W + 2 * x + dx];
+}
+
+static void nearest_up2(const lcat_f32_tensor *in, lcat_f32_tensor *out) {
+    int C = (int)in->shape[0], H = (int)in->shape[1], W = (int)in->shape[2];
+    memset(out, 0, sizeof(*out));
+    out->ndim = 3;
+    out->shape[0] = C;
+    out->shape[1] = H * 2;
+    out->shape[2] = W * 2;
+    out->data = (float *)malloc((size_t)C * H * 2 * W * 2 * sizeof(float));
+    if (!out->data) return;
+    for (int c = 0; c < C; ++c)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                float v = in->data[((size_t)c * H + y) * W + x];
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx)
+                        out->data[(((size_t)c * H * 2 + y * 2 + dy) * W * 2) +
+                                  x * 2 + dx] = v;
+            }
+}
+
+static lcat_f32_tensor cat_planes(const lcat_f32_tensor **parts, int n) {
+    lcat_f32_tensor out;
+    int C = 0, H = (int)parts[0]->shape[1], W = (int)parts[0]->shape[2];
+    memset(&out, 0, sizeof(out));
+    for (int i = 0; i < n; ++i) {
+        C += (int)parts[i]->shape[0];
+        if (parts[i]->shape[1] != H || parts[i]->shape[2] != W) return out;
+    }
+    out.ndim = 3;
+    out.shape[0] = C; out.shape[1] = H; out.shape[2] = W;
+    out.data = (float *)malloc((size_t)C * H * W * sizeof(float));
+    if (!out.data) return out;
+    int off = 0;
+    for (int i = 0; i < n; ++i) {
+        size_t planes = (size_t)parts[i]->shape[0] * H * W;
+        memcpy(out.data + (size_t)off * H * W, parts[i]->data, planes * sizeof(float));
+        off += (int)parts[i]->shape[0];
+    }
+    return out;
+}
+
+static int conv2d_cpu(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
+                      const float *bias, lcat_f32_tensor *out) {
+    int C = (int)x->shape[0], H = (int)x->shape[1], W = (int)x->shape[2];
+    int O = (int)w->shape[0];
+    memset(out, 0, sizeof(*out));
+    out->ndim = 3;
+    out->shape[0] = O; out->shape[1] = H; out->shape[2] = W;
+    out->data = (float *)calloc((size_t)O * H * W, sizeof(float));
+    if (!out->data) return 0;
+    for (int o = 0; o < O; ++o)
+        for (int y = 0; y < H; ++y)
+            for (int x0 = 0; x0 < W; ++x0) {
+                double acc = bias ? bias[o] : 0.0;
+                for (int c = 0; c < C; ++c)
+                    for (int kh = 0; kh < 3; ++kh) {
+                        int iy = y + kh - 1;
+                        if (iy < 0 || iy >= H) continue;
+                        for (int kw = 0; kw < 3; ++kw) {
+                            int ix = x0 + kw - 1;
+                            if (ix < 0 || ix >= W) continue;
+                            acc += (double)w->data[(((size_t)o * C + c) * 3 + kh) * 3 + kw] *
+                                   x->data[((size_t)c * H + iy) * W + ix];
+                        }
+                    }
+                out->data[((size_t)o * H + y) * W + x0] = (float)acc;
+            }
+    return 1;
+}
+
+static int conv2d(const lcat_realesrgan_model *m, int idx,
+                  const lcat_f32_tensor *x, lcat_f32_tensor *out,
+                  char *error, size_t size) {
+    if (lcat_cuda_runtime_available()) {
+        if (lcat_cuda_conv2d_f32(x, &m->w[idx], m->b[idx].data, 1, out)) return 1;
+        sr_fail(error, size, "SR conv%d: %s", idx, lcat_cuda_last_error());
+        return 0;
+    }
+    if (!conv2d_cpu(x, &m->w[idx], m->b[idx].data, out)) {
+        sr_fail(error, size, "SR conv%d CPU OOM", idx);
+        return 0;
+    }
+    return 1;
+}
+
+static int load_conv(lcat_st_header *h, const char *base, int idx,
+                     lcat_realesrgan_model *m, char *error, size_t size) {
+    char name[160], local[512];
+    snprintf(name, sizeof(name), "%s.weight", base);
+    if (!lcat_st_read_f32(h, name, &m->w[idx], local, sizeof(local))) {
+        sr_fail(error, size, "%s: %s", name, local);
+        return 0;
+    }
+    if (m->w[idx].ndim != 4 || m->w[idx].shape[2] != 3 || m->w[idx].shape[3] != 3) {
+        sr_fail(error, size, "%s: bad conv shape", name);
+        return 0;
+    }
+    snprintf(name, sizeof(name), "%s.bias", base);
+    if (!lcat_st_read_f32(h, name, &m->b[idx], local, sizeof(local))) {
+        sr_fail(error, size, "%s: %s", name, local);
+        return 0;
+    }
+    if (m->b[idx].ndim != 1 || m->b[idx].shape[0] != m->w[idx].shape[0]) {
+        sr_fail(error, size, "%s: bad bias shape", name);
+        return 0;
+    }
+    return 1;
+}
+
+lcat_realesrgan_model *lcat_realesrgan_load(const char *path,
+                                            char *error, size_t error_size) {
+    lcat_st_header h;
+    lcat_realesrgan_model *m = NULL;
+    char name[160];
+    int idx = 0;
+    if (error && error_size) error[0] = 0;
+    if (!path || !*path) {
+        sr_fail(error, error_size, "SR: null model path");
+        return NULL;
+    }
+    m = (lcat_realesrgan_model *)calloc(1, sizeof(*m));
+    if (!m) {
+        sr_fail(error, error_size, "SR: model OOM");
+        return NULL;
+    }
+    memset(&h, 0, sizeof(h));
+    if (!lcat_st_open(path, &h, error, error_size)) goto fail;
+    if (!load_conv(&h, "conv_first", idx++, m, error, error_size)) goto fail;
+    for (int b = 0; b < LCAT_SR_BLOCKS; ++b)
+        for (int r = 1; r <= LCAT_SR_RDBS; ++r)
+            for (int c = 1; c <= LCAT_SR_CONVS_RDB; ++c) {
+                snprintf(name, sizeof(name), "body.%d.rdb%d.conv%d", b, r, c);
+                if (!load_conv(&h, name, idx++, m, error, error_size)) goto fail;
+            }
+    if (!load_conv(&h, "conv_body", idx++, m, error, error_size) ||
+        !load_conv(&h, "conv_up1", idx++, m, error, error_size) ||
+        !load_conv(&h, "conv_up2", idx++, m, error, error_size) ||
+        !load_conv(&h, "conv_hr", idx++, m, error, error_size) ||
+        !load_conv(&h, "conv_last", idx++, m, error, error_size)) goto fail;
+    if (idx != LCAT_SR_CONV_COUNT) {
+        sr_fail(error, error_size, "SR: unexpected conv count %d", idx);
+        goto fail;
+    }
+    lcat_st_close(&h);
+    return m;
+fail:
+    lcat_st_close(&h);
+    lcat_realesrgan_free(m);
+    return NULL;
+}
+
+void lcat_realesrgan_free(lcat_realesrgan_model *m) {
+    if (!m) return;
+    for (int i = 0; i < LCAT_SR_CONV_COUNT; ++i) {
+        lcat_f32_free(&m->w[i]);
+        lcat_f32_free(&m->b[i]);
+    }
+    free(m);
+}
+
+#define SR_FAILURE() do {                                                     \
+    if (error && error_size && !error[0])                                     \
+        sr_fail(error, error_size, "SR: allocation failed at frame %d", f);    \
+    goto fail;                                                                \
+} while (0)
+
+int lcat_realesrgan_forward_f32(lcat_realesrgan_model *m,
+                                const float *rgb, int frames, int width, int height,
+                                lcat_f32_tensor *out,
+                                char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!m || !rgb || !out || frames <= 0 || width <= 0 || height <= 0 ||
+        (width % 2) || (height % 2)) {
+        sr_fail(error, error_size, "SR: expect even [3,H,W] F32 frames");
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    int OW = width * LCAT_SR_SCALE, OH = height * LCAT_SR_SCALE;
+    size_t frame_out = (size_t)3 * OH * OW;
+    out->ndim = 4;
+    out->shape[0] = frames; out->shape[1] = 3;
+    out->shape[2] = OH; out->shape[3] = OW;
+    out->data = (float *)calloc((size_t)frames * frame_out, sizeof(float));
+    if (!out->data) { sr_fail(error, error_size, "SR: output OOM"); return 0; }
+
+    for (int f = 0; f < frames; ++f) {
+        lcat_f32_tensor img = {0}, unshuf = {0}, feat = {0}, skip = {0};
+        lcat_f32_tensor body = {0}, tmp = {0}, up = {0}, hr = {0}, last = {0};
+        img.ndim = 3; img.shape[0] = 3; img.shape[1] = height; img.shape[2] = width;
+        img.data = (float *)rgb + (size_t)f * 3 * height * width;
+        pixel_unshuffle(&img, &unshuf);
+        if (!unshuf.data || !conv2d(m, 0, &unshuf, &feat, error, error_size)) SR_FAILURE();
+        lcat_f32_free(&unshuf);
+        clone_tensor(&feat, &skip);
+        if (!skip.data) SR_FAILURE();
+
+        for (int b = 0; b < LCAT_SR_BLOCKS; ++b) {
+            lcat_f32_tensor rrdb_in = {0};
+            clone_tensor(&feat, &rrdb_in);
+            if (!rrdb_in.data) {
+                sr_fail(error, error_size, "SR: RRDB clone OOM");
+                goto fail_block;
+            }
+            for (int r = 1; r <= LCAT_SR_RDBS; ++r) {
+                lcat_f32_tensor in_rdb = {0}, x1 = {0}, x2 = {0}, x3 = {0};
+                lcat_f32_tensor x4 = {0}, x5 = {0}, c2 = {0}, c3 = {0};
+                lcat_f32_tensor c4 = {0}, c5 = {0}, next = {0};
+                int base = 1 + ((b * LCAT_SR_RDBS + (r - 1)) * LCAT_SR_CONVS_RDB);
+                clone_tensor(&feat, &in_rdb);
+                if (!in_rdb.data) goto fail_rdb;
+                if (!conv2d(m, base + 0, &feat, &x1, error, error_size)) goto fail_rdb;
+                lrelu_inplace(&x1, 0.2f);
+                {
+                    const lcat_f32_tensor *p[2] = {&feat, &x1};
+                    c2 = cat_planes(p, 2);
+                }
+                if (!c2.data || !conv2d(m, base + 1, &c2, &x2, error, error_size)) goto fail_rdb;
+                lrelu_inplace(&x2, 0.2f);
+                {
+                    const lcat_f32_tensor *p[3] = {&feat, &x1, &x2};
+                    c3 = cat_planes(p, 3);
+                }
+                if (!c3.data || !conv2d(m, base + 2, &c3, &x3, error, error_size)) goto fail_rdb;
+                lrelu_inplace(&x3, 0.2f);
+                {
+                    const lcat_f32_tensor *p[4] = {&feat, &x1, &x2, &x3};
+                    c4 = cat_planes(p, 4);
+                }
+                if (!c4.data || !conv2d(m, base + 3, &c4, &x4, error, error_size)) goto fail_rdb;
+                lrelu_inplace(&x4, 0.2f);
+                {
+                    const lcat_f32_tensor *p[5] = {&feat, &x1, &x2, &x3, &x4};
+                    c5 = cat_planes(p, 5);
+                }
+                if (!c5.data || !conv2d(m, base + 4, &c5, &x5, error, error_size)) goto fail_rdb;
+                /* conv5 has no activation in CNA mode: x5 * 0.2 + x. */
+                clone_tensor(&in_rdb, &next);
+                if (!next.data) goto fail_rdb;
+                add_scaled(&next, &x5, 0.2f);
+                lcat_f32_free(&feat);
+                feat = next; memset(&next, 0, sizeof(next));
+            fail_rdb:
+                lcat_f32_free(&in_rdb); lcat_f32_free(&x1); lcat_f32_free(&x2);
+                lcat_f32_free(&x3); lcat_f32_free(&x4); lcat_f32_free(&x5);
+                lcat_f32_free(&c2); lcat_f32_free(&c3); lcat_f32_free(&c4);
+                lcat_f32_free(&c5); lcat_f32_free(&next);
+                if (error && error[0]) goto fail_block;
+            }
+            /* RRDB adds one more scaled residual after all three RDBs. */
+            {
+                size_t n = tensor_n(&feat);
+                for (size_t i = 0; i < n; ++i)
+                    feat.data[i] = rrdb_in.data[i] + 0.2f * feat.data[i];
+            }
+            lcat_f32_free(&rrdb_in);
+            continue;
+        fail_block:
+            lcat_f32_free(&rrdb_in);
+            goto fail;
+        }
+        /* ShortcutBlock: conv_first output + conv_body(23 RRDBs output),
+         * applied once after the whole body (not per RRDB block). */
+        if (!conv2d(m, SR_BODY_CONV, &feat, &body, error, error_size)) SR_FAILURE();
+        add_scaled(&skip, &body, 1.0f);
+        lcat_f32_free(&feat); lcat_f32_free(&body);
+        feat = skip; memset(&skip, 0, sizeof(skip));
+        nearest_up2(&feat, &up);
+        if (!up.data || !conv2d(m, LCAT_SR_CONV_COUNT - 4, &up, &tmp,
+                                error, error_size)) SR_FAILURE();
+        lcat_f32_free(&up);
+        lrelu_inplace(&tmp, 0.2f);
+        nearest_up2(&tmp, &up);
+        lcat_f32_free(&tmp);
+        if (!up.data || !conv2d(m, LCAT_SR_CONV_COUNT - 3, &up, &tmp,
+                                error, error_size)) SR_FAILURE();
+        lcat_f32_free(&up);
+        lrelu_inplace(&tmp, 0.2f);
+        if (!conv2d(m, LCAT_SR_CONV_COUNT - 2, &tmp, &hr, error, error_size)) SR_FAILURE();
+        lrelu_inplace(&hr, 0.2f);
+        if (!conv2d(m, LCAT_SR_CONV_COUNT - 1, &hr, &last, error, error_size)) SR_FAILURE();
+        memcpy(out->data + (size_t)f * frame_out, last.data, frame_out * sizeof(float));
+        lcat_f32_free(&feat); lcat_f32_free(&hr); lcat_f32_free(&last);
+        continue;
+    fail:
+        lcat_f32_free(&unshuf); lcat_f32_free(&feat); lcat_f32_free(&skip);
+        lcat_f32_free(&body); lcat_f32_free(&tmp); lcat_f32_free(&up);
+        lcat_f32_free(&hr); lcat_f32_free(&last);
+        lcat_f32_free(out);
+        return 0;
+    }
+    return 1;
+}
+#undef SR_FAILURE
+
+int lcat_realesrgan_upscale_rgb24(lcat_realesrgan_model *m,
+                                  const uint8_t *rgb, int frames, int width, int height,
+                                  uint8_t **out, char *error, size_t error_size) {
+    if (!m || !rgb || !out || frames <= 0 || width <= 0 || height <= 0 ||
+        (width % 2) || (height % 2)) {
+        sr_fail(error, error_size, "SR: bad RGB24 arguments");
+        return 0;
+    }
+    size_t in_frame = (size_t)3 * width * height;
+    float *src = (float *)malloc((size_t)frames * in_frame * sizeof(float));
+    if (!src) { sr_fail(error, error_size, "SR: input OOM"); return 0; }
+    for (size_t i = 0; i < (size_t)frames * in_frame; ++i)
+        src[i] = (float)rgb[i] / 255.0f;
+    lcat_f32_tensor f32 = {0};
+    int ok = lcat_realesrgan_forward_f32(m, src, frames, width, height,
+                                         &f32, error, error_size);
+    free(src);
+    if (!ok) return 0;
+    size_t out_frame = (size_t)3 * (height * 2) * (width * 2);
+    uint8_t *dst = (uint8_t *)malloc((size_t)frames * out_frame);
+    if (!dst) {
+        sr_fail(error, error_size, "SR: output OOM");
+        lcat_f32_free(&f32);
+        return 0;
+    }
+    for (size_t i = 0; i < (size_t)frames * out_frame; ++i) {
+        float v = f32.data[i];
+        if (v < 0.0f) v = 0.0f;
+        else if (v > 1.0f) v = 1.0f;
+        dst[i] = (uint8_t)floorf(v * 255.0f + 0.5f);
+    }
+    lcat_f32_free(&f32);
+    *out = dst;
+    return 1;
+}

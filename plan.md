@@ -502,7 +502,47 @@
   J7 / K1 / K4 与 H2、H3、H4、H6 DiT 回归全绿；.NET Release 构建通过。
   K5 端到端测试在本机 VAE 解码阶段崩溃（用改动前的 DLL 复现同样崩溃），
   属既有环境问题而非 L1 回归；L1 已用真实权重单层 DiT 直接验证接入路径。
-- [ ] L2 模式 3 RealESRGAN x2 超分
+- [x] L2 模式 3 RealESRGAN x2 超分
+  核对 `spandrel.architectures.ESRGAN.__arch.RRDBNet` 与其 `block.py` 后确认真实
+  图：`pixel_unshuffle(2)` → `conv_first` → `ShortcutBlock(23 RRDB + conv_body)`
+  → 两次 nearest-up2 + conv → `conv_hr` → `conv_last`；每个 RRDB 含 3 个
+  `ResidualDenseBlock_5C`，RDB 的 conv1~conv4 使用 LeakyReLU(0.2)，conv5 在
+  `CNA` 模式下**不激活**，RDB 残差 0.2、RRDB 整体还有第二次 0.2 残差。
+  离线脚本 `work/reference_l2.py`（仓库外 work/ 缓存，和其他参考数据一致）把
+  `.pth params_ema` 导出为 702 个 tensor 的
+  `RealESRGAN_x2plus.safetensors`，并从与原生 RGB24 路径完全一致的
+  `uint8/255` 量化输入导出 F32/RGB24 参考。
+  交付 `native/engine/lcat_realesrgan.c/.h`：safetensors 加载 351 组 conv
+  weight/bias、F32 CPU 与 CUDA 3×3 conv、pixel_unshuffle、nearest-up2、
+  concat、LeakyReLU、RRDB/RDB 残差链和 `lcat_realesrgan_upscale_rgb24()`；
+  `lcat_cuda.h/.cu` 新增 `lcat_cuda_conv2d_f32()`，CPU-only 构建补 stub，
+  CMake 与两套构建脚本加入 `lcat_l2_test`。
+  调试并修复 4 个真 bug：CUDA conv 中 256 个线程各自计算完整 `acc` 再 reduce
+  （输出被放大 256 倍，深网络变 NaN），改为按 `C*3*3` tap 分片；`ShortcutBlock`
+  残差曾错误地放在每个 RRDB 内并移动已释放内存，改为 23 个 RRDB 后只加一次；
+  RDB conv5 被多余地激活；RRDB 整体 0.2 残差漏接（此前 23 层累计放大到
+  `1.44e+13`）。参考输入也从未量化的 F32 改为量化 RGB24，消除 RGB 对照的
+  伪失败。
+  新增 `native/tests/lcat_l2_test.c`：先做 CUDA conv 逐元素自检
+  `max=1.862645e-08`，再对 32×24→64×48 固定帧对齐 spandrel F32：
+  `n=9216 max=1.263618e-05 rms=1.134013e-06 cos=1.000000000`；
+  RGB24 取整后 `max_byte=0 mismatch(>1)=0/9216`。
+  运行时接线：新增 `lcat_media_decode_video()` 用 ffprobe 读取几何/fps 并经
+  ffmpeg 解码为平面 RGB24；`lcatrt.c` 的 mode 3 先走 mode 2 的 sol 快速底片，
+  再解码/超分/重编码 H.264+AAC，结果 JSON 新增 `super_resolution`
+  （backend/scale/model/frames）和 mode 3 `conditioning_note`，输出路径为
+  `<base>_sr2x.mp4`，`width/height` 报告放大后的尺寸。`lcat_engine.c` 的
+  SR todo 更新为 FP16 与流式批处理两个剩余优化项；build info 现在声明
+  modes 1/2/3 均可真实出片。
+  K5 端到端测试扩展 mode 3，并用 `LCAT_K5_ONLY=3` 支持单模式回归：
+  32×32 底片超分到 64×64，`status:ok`、`dry_run:false`、10 帧/0.4 s、
+  H.264+AAC、27708 bytes，`upscale_decode/esrgan_forward/upscale_encode`
+  阶段均出现，`[ALL PASS]`。同时修正 `k5_phase()` 的 `clock_t`/秒单位混用，
+  mode-3 阶段时间戳不再为负。
+  CUDA 全量构建、L2/L1/ops/cuda 回归、CPU-only 全量构建与 smoke、
+  .NET Release 构建均通过。质量缺口：当前 RRDBNet 是 F32 且每次 conv
+  逐帧上传/下载，FP16 tensor-core 与批量流式管道仍待优化；G6b UMT5
+  全栈偏差仍独立于本任务。
 - [ ] L3 模式 4 MuseTalk 1.5 唇形同步 UNet
 - [ ] L4 双人 SAM3 文本掩码分离（若需外部模型则明确边界）
 - [ ] L5 四种模式全部真实出片，WebUI 去掉 dry-run 默认
@@ -540,13 +580,15 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + K3（Wan2.1 VAE latent → RGB 与分段拼接）+ K4（FFmpeg h264 + 音轨封装）
 + K5（模式 1/2 端到端真实 MP4）+ K6（24 GB 显存调度）
 + L1（模式 2 sol_attn 块稀疏注意力与门控）
++ L2（模式 3 RealESRGAN x2 RRDBNet 与 RGB24 decode/upscale/encode 管道）
 已交付：time embedding、modulation、patch embedding、音频投影与 speaker
 位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层
 Whisper 输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样、
 J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、K2 的卷积/
 归一化算子、K3 的 RGB 解码/拼接、K4 的真实 MP4 写入、K5 的
-`Generate(dry_run=false)` 模式 1/2 端到端出片、K6 的 DiT/VAE 互斥驻留与
-L1 的 sol_attn（eager F32 逐元素对齐、门控与真实权重 DiT 接入）均已验证。
-下一步 L2 实现模式 3 的 RealESRGAN x2 超分。
+`Generate(dry_run=false)` 模式 1/2 端到端出片、K6 的 DiT/VAE 互斥驻留、
+L1 的 sol_attn（eager F32 逐元素对齐、门控与真实权重 DiT 接入）与
+L2 的 RealESRGAN x2（spandrel F32/RGB24 逐元素/逐字节对齐、模式 3 真实 MP4）
+均已验证。下一步 L3 实现模式 4 的 MuseTalk 1.5 唇形同步 UNet。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

@@ -1542,3 +1542,77 @@ fail:
     lcat_f32_free(&host);
     return 0;
 }
+
+/* ------------------------------------------------------------------------ */
+/* L2: RealESRGAN 3x3 conv2d (zero pad, stride 1).                           */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_conv2d_f32_kernel(const float *x, const float *w,
+                                       const float *bias, float *out,
+                                       int in_ch, int H, int W, int out_ch,
+                                       int pad) {
+    __shared__ float scratch[256];
+    int o = blockIdx.x, py = blockIdx.y, px = blockIdx.z, tid = threadIdx.x;
+    /* Each thread owns a disjoint slice of the C*3*3 kernel taps.  Computing
+     * the full dot product in every thread and reducing would multiply the
+     * convolution by blockDim.x (256) and overflow deep RRDB stacks. */
+    int taps = in_ch * 9;
+    float acc = 0.0f;
+    for (int t = tid; t < taps; t += blockDim.x) {
+        int c = t / 9;
+        int r = t % 9;
+        int kh = r / 3, kw = r % 3;
+        int iy = py + kh - pad;
+        int ix = px + kw - pad;
+        if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;
+        acc += w[(((size_t)o * in_ch + c) * 3 + kh) * 3 + kw] *
+               x[((size_t)c * H + iy) * W + ix];
+    }
+    float sum = block_reduce_sum(acc, scratch);
+    if (tid == 0) out[((size_t)o * H + py) * W + px] = sum + (bias ? bias[o] : 0.0f);
+}
+
+int lcat_cuda_conv2d_f32(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
+                         const float *bias, int pad, lcat_f32_tensor *out) {
+    if (!x || !w || !out || !x->data || !w->data || x->ndim != 3 ||
+        w->ndim != 4 || w->shape[2] != 3 || w->shape[3] != 3 ||
+        x->shape[0] != w->shape[1] || pad != 1 ||
+        x->shape[1] <= 0 || x->shape[2] <= 0 || w->shape[0] <= 0 ||
+        x->shape[1] > INT_MAX || x->shape[2] > INT_MAX || w->shape[0] > INT_MAX)
+        return set_error_msg("conv2d: expect x[C,H,W], w[O,C,3,3], pad=1");
+    int C = (int)x->shape[0], H = (int)x->shape[1], W = (int)x->shape[2];
+    int O = (int)w->shape[0];
+    size_t xn = (size_t)C * H * W, wn = (size_t)O * C * 9, on = (size_t)O * H * W;
+    float *dx = NULL, *dw = NULL, *db = NULL, *dout = NULL;
+    lcat_f32_tensor host = {0};
+    int64_t shape[3] = {O, H, W};
+    if (!alloc_output(&host, 3, shape, on)) return 0;
+    if (cudaMalloc((void **)&dx, xn * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&dw, wn * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&dout, on * sizeof(float)) != cudaSuccess) {
+        set_cuda_error("conv2d cudaMalloc", cudaGetLastError());
+        goto fail;
+    }
+    if (bias && cudaMalloc((void **)&db, (size_t)O * sizeof(float)) != cudaSuccess) {
+        set_cuda_error("conv2d bias cudaMalloc", cudaGetLastError());
+        goto fail;
+    }
+    {
+        cudaError_t err = cudaMemcpy(dx, x->data, xn * sizeof(float), cudaMemcpyHostToDevice);
+        if (!set_cuda_error("conv2d x upload", err)) goto fail;
+        err = cudaMemcpy(dw, w->data, wn * sizeof(float), cudaMemcpyHostToDevice);
+        if (!set_cuda_error("conv2d w upload", err)) goto fail;
+        if (db) {
+            err = cudaMemcpy(db, bias, (size_t)O * sizeof(float), cudaMemcpyHostToDevice);
+            if (!set_cuda_error("conv2d bias upload", err)) goto fail;
+        }
+    }
+    lcat_conv2d_f32_kernel<<<dim3(O, H, W), 256>>>(dx, dw, db, dout, C, H, W, O, pad);
+    if (!finish_kernel() || !download_output(dout, &host, on)) goto fail;
+    *out = host;
+    cudaFree(dx); cudaFree(dw); cudaFree(db); cudaFree(dout);
+    return 1;
+fail:
+    cudaFree(dx); cudaFree(dw); cudaFree(db); cudaFree(dout);
+    lcat_f32_free(&host);
+    return 0;
+}

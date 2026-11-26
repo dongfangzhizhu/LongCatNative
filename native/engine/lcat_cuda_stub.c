@@ -105,6 +105,11 @@ int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
     (void)q; (void)k; (void)v; (void)speakers; (void)out; return 0;
 }
 
+int lcat_cuda_conv2d_f32(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
+                         const float *bias, int pad, lcat_f32_tensor *out) {
+    (void)x; (void)w; (void)bias; (void)pad; (void)out; return 0;
+}
+
 int lcat_cuda_vae_conv3d_f32(const lcat_conv3d_desc *desc,
                              int in_t, int in_h, int in_w,
                              const float *x, const float *weight,

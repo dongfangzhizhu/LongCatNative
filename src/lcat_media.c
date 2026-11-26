@@ -279,6 +279,116 @@ static unsigned char *read_binary_pipe(const char *cmd, size_t *out_size,
     return buf;
 }
 
+int lcat_media_decode_video(lcatrt_handle *h, const char *path,
+                            unsigned char **rgb, int *frames,
+                            int *width, int *height, int *fps,
+                            char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (rgb) *rgb = NULL;
+    if (frames) *frames = 0;
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (fps) *fps = 0;
+    if (!h || !path || !*path || !rgb || !frames || !width || !height || !fps)
+        return LCATRT_ERR_INVALID_ARGUMENT;
+
+    char *json = NULL;
+    int rc = lcat_media_probe(h, path, &json);
+    if (rc != LCATRT_OK) {
+        if (error && error_size && !error[0]) snprintf(error, error_size, "ffprobe failed for %s", path);
+        return rc;
+    }
+    cJSON *root = cJSON_Parse(json);
+    free(json);
+    if (!root) {
+        if (error && error_size) snprintf(error, error_size, "invalid ffprobe JSON for %s", path);
+        return LCATRT_ERR_FFMPEG;
+    }
+    cJSON *streams = cJSON_GetObjectItemCaseSensitive(root, "streams");
+    cJSON *video = NULL;
+    if (streams) {
+        cJSON *it = streams->child;
+        while (it) {
+            const char *type = lcat_json_str(it, "codec_type", "");
+            if (strcmp(type, "video") == 0) { video = it; break; }
+            it = it->next;
+        }
+    }
+    int w = video ? lcat_json_int(video, "width", 0) : 0;
+    int ht = video ? lcat_json_int(video, "height", 0) : 0;
+    int nframes = video ? lcat_json_int(video, "nb_frames", 0) : 0;
+    const char *rate = video ? lcat_json_str(video, "r_frame_rate", "25/1") : "25/1";
+    double num = atof(rate), den = 1.0;
+    const char *slash = strchr(rate, '/');
+    if (slash && atof(slash + 1) > 0.0) den = atof(slash + 1);
+    int rate_i = (int)(num / den + 0.5);
+    if (w <= 0 || ht <= 0 || rate_i <= 0) {
+        cJSON_Delete(root);
+        if (error && error_size) snprintf(error, error_size, "ffprobe did not report video geometry/fps: %s", path);
+        return LCATRT_ERR_FFMPEG;
+    }
+
+    char *ff = ff_path(h, "ffmpeg");
+    char *qff = ff ? lcat_shell_quote(ff) : NULL;
+    char *qin = lcat_shell_quote(path);
+    if (!qff || !qin) {
+        free(ff); free(qff); free(qin); cJSON_Delete(root);
+        if (error && error_size) snprintf(error, error_size, "out of memory quoting ffmpeg arguments");
+        return LCATRT_ERR_OUT_OF_MEMORY;
+    }
+    char cmd[4096];
+#ifdef _WIN32
+    snprintf(cmd, sizeof(cmd),
+             "%s -v error -i %s -map 0:v:0 -an -f rawvideo -pix_fmt rgb24 pipe:1 2>NUL",
+             qff, qin);
+#else
+    snprintf(cmd, sizeof(cmd),
+             "%s -v error -i %s -map 0:v:0 -an -f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null",
+             qff, qin);
+#endif
+    size_t bytes = 0;
+    int decode_rc = -1;
+    unsigned char *raw = read_binary_pipe(cmd, &bytes, &decode_rc);
+    free(ff); free(qff); free(qin); cJSON_Delete(root);
+    if (!raw || decode_rc != 0) {
+        free(raw);
+        if (error && error_size) snprintf(error, error_size, "ffmpeg decode failed for %s (exit %d)", path, decode_rc);
+        return LCATRT_ERR_FFMPEG;
+    }
+    size_t frame_bytes = (size_t)3 * w * ht;
+    if (frame_bytes == 0 || bytes < frame_bytes || (bytes % frame_bytes) != 0) {
+        free(raw);
+        if (error && error_size) snprintf(error, error_size, "unexpected raw video size %zu for %dx%d", bytes, w, ht);
+        return LCATRT_ERR_FFMPEG;
+    }
+    int actual = (int)(bytes / frame_bytes);
+    if (nframes > 0 && actual != nframes) {
+        free(raw);
+        if (error && error_size) snprintf(error, error_size, "frame count mismatch: ffprobe=%d decoded=%d", nframes, actual);
+        return LCATRT_ERR_FFMPEG;
+    }
+    unsigned char *planar = (unsigned char *)malloc(bytes);
+    if (!planar) {
+        free(raw);
+        if (error && error_size) snprintf(error, error_size, "video frame buffer OOM");
+        return LCATRT_ERR_OUT_OF_MEMORY;
+    }
+    for (int f = 0; f < actual; ++f)
+        for (int y = 0; y < ht; ++y)
+            for (int x = 0; x < w; ++x) {
+                const unsigned char *src = raw + ((size_t)f * ht + y) * w * 3 + x * 3;
+                for (int c = 0; c < 3; ++c)
+                    planar[((size_t)f * 3 + c) * ht * w + (size_t)y * w + x] = src[c];
+            }
+    free(raw);
+    *rgb = planar;
+    *frames = actual;
+    *width = w;
+    *height = ht;
+    *fps = rate_i;
+    return LCATRT_OK;
+}
+
 int lcat_media_decode_image(lcatrt_handle *h, const char *path,
                             int width, int height, float *out,
                             char *error, size_t error_size) {

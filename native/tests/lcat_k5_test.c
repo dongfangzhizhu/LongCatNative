@@ -17,6 +17,7 @@
 
 static int saw_vae_load = 0;
 static int saw_vae_release = 0;
+static int saw_upscale = 0;
 
 static void must(int cond, const char *msg) {
     if (!cond) { fprintf(stderr, "FAIL: %s\n", msg); exit(1); }
@@ -26,6 +27,7 @@ static int on_progress(const char *phase, int done, int total, void *opaque) {
     (void)opaque;
     if (phase && strcmp(phase, "vae_load") == 0) saw_vae_load = 1;
     if (phase && strcmp(phase, "vae_release") == 0) saw_vae_release = 1;
+    if (phase && strcmp(phase, "esrgan_forward") == 0) saw_upscale = 1;
     printf("  progress %s %d/%d\n", phase, done, total);
     return 0;
 }
@@ -128,7 +130,7 @@ static int double_field(const char *json, const char *name, double *out) {
     return 1;
 }
 
-static int probe_ok(lcatrt_handle *h, const char *path) {
+static int probe_ok(lcatrt_handle *h, const char *path, int want_w, int want_h) {
     char *json = NULL;
     int w = 0, ht = 0, frames = 0, pass = 1;
     double duration = 0.0;
@@ -139,8 +141,8 @@ static int probe_ok(lcatrt_handle *h, const char *path) {
         return 0;
     }
     if (!has(json, "h264") || !has(json, "aac")) { printf("  missing h264/aac\n"); pass = 0; }
-    if (!int_field(json, "\"width\"", &w) || w != W) { printf("  width=%d\n", w); pass = 0; }
-    if (!int_field(json, "\"height\"", &ht) || ht != H) { printf("  height=%d\n", ht); pass = 0; }
+    if (!int_field(json, "\"width\"", &w) || w != want_w) { printf("  width=%d want=%d\n", w, want_w); pass = 0; }
+    if (!int_field(json, "\"height\"", &ht) || ht != want_h) { printf("  height=%d want=%d\n", ht, want_h); pass = 0; }
     if (!int_field(json, "\"nb_frames\"", &frames) || frames != TARGET_FRAMES) {
         printf("  nb_frames=%d want=%d\n", frames, TARGET_FRAMES); pass = 0;
     }
@@ -159,7 +161,7 @@ static int run_mode(lcatrt_handle *h, const char *mode, const char *image,
     lcatrt_callbacks cb = { on_progress, NULL, NULL };
     int rc;
     int pass = 1;
-    saw_vae_load = saw_vae_release = 0;
+    saw_vae_load = saw_vae_release = saw_upscale = 0;
     snprintf(request, sizeof(request),
         "{\"mode\":\"%s\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
         "\"width\":%d,\"height\":%d,\"fps\":%d,\"seed\":42,"
@@ -189,15 +191,54 @@ static int run_mode(lcatrt_handle *h, const char *mode, const char *image,
     }
     printf("K5 %s result: %s\n", mode, json);
     lcatrt_free_string(json);
-    if (!probe_ok(h, output)) pass = 0;
+    if (!probe_ok(h, output, W, H)) pass = 0;
+    return pass;
+}
+
+static int run_mode3(lcatrt_handle *h, const char *image,
+                     const char *audio, const char *output, const char *final) {
+    char request[4096];
+    char *json = NULL;
+    lcatrt_callbacks cb = { on_progress, NULL, NULL };
+    int rc;
+    int pass = 1;
+    saw_vae_load = saw_vae_release = saw_upscale = 0;
+    snprintf(request, sizeof(request),
+        "{\"mode\":\"3\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
+        "\"width\":%d,\"height\":%d,\"fps\":%d,\"seed\":42,"
+        "\"segment_frames\":9,\"overlap_frames\":1,\"dit_layers\":2,"
+        "\"text_max_len\":160,\"dry_run\":false,\"output_path\":\"%s\"}",
+        image, audio, W, H, FPS, output);
+    rc = lcatrt_generate(h, request, &cb, &json);
+    if (rc != LCATRT_OK || !json) {
+        printf("  mode 3 generate failed rc=%d: %s\n", rc, lcatrt_last_error(h));
+        free(json);
+        return 0;
+    }
+    if (!has(json, "\"status\":\"ok\"") || !has(json, "\"dry_run\":false") ||
+        !has(json, "\"content_type\":\"video/mp4\"") ||
+        !has(json, "\"super_resolution\"") || !has(json, "\"scale\":2")) {
+        printf("  unexpected mode-3 result: %s\n", json);
+        pass = 0;
+    }
+    if (!saw_vae_load || !saw_vae_release) {
+        printf("  VAE was not loaded/released per segment: load=%d release=%d\n",
+               saw_vae_load, saw_vae_release);
+        pass = 0;
+    }
+    if (!saw_upscale) { printf("  RRDBNet upscale stage did not run\n"); pass = 0; }
+    printf("K5 mode 3 result: %s\n", json);
+    lcatrt_free_string(json);
+    if (!probe_ok(h, final, W * 2, H * 2)) pass = 0;
     return pass;
 }
 
 int main(void) {
     const char *dir = getenv("LCAT_K5_OUT_DIR");
-    char image[600], audio[600], out1[600], out2[600];
+    char image[600], audio[600], out1[600], out2[600], out3[600], out3_sr[600];
     char err[1024] = {0};
     lcatrt_handle *h = NULL;
+    const char *only = getenv("LCAT_K5_ONLY");
     int rc, pass = 1;
 
     if (!dir || !*dir) dir = ".";
@@ -205,7 +246,10 @@ int main(void) {
     snprintf(audio, sizeof(audio), "%s/k5_input.wav", dir);
     snprintf(out1, sizeof(out1), "%s/k5_premium.mp4", dir);
     snprintf(out2, sizeof(out2), "%s/k5_sol.mp4", dir);
+    snprintf(out3, sizeof(out3), "%s/k5_lowres_sr.mp4", dir);
+    snprintf(out3_sr, sizeof(out3_sr), "%s/k5_lowres_sr_sr2x.mp4", dir);
     slashify(image); slashify(audio); slashify(out1); slashify(out2);
+    slashify(out3); slashify(out3_sr);
     setvbuf(stdout, NULL, _IONBF, 0);
 
     must(write_ppm(image), "write test image");
@@ -216,8 +260,9 @@ int main(void) {
         fprintf(stderr, "FAIL create: %s\n", err);
         return 1;
     }
-    if (!run_mode(h, "1", image, audio, out1)) pass = 0;
-    if (!run_mode(h, "2", image, audio, out2)) pass = 0;
+    if (!only || strstr(only, "1")) { if (!run_mode(h, "1", image, audio, out1)) pass = 0; }
+    if (!only || strstr(only, "2")) { if (!run_mode(h, "2", image, audio, out2)) pass = 0; }
+    if (!only || strstr(only, "3")) { if (!run_mode3(h, image, audio, out3, out3_sr)) pass = 0; }
     lcatrt_destroy(h);
     printf("%s\n", pass ? "ALL PASS" : "SOME CHECKS FAILED");
     return pass ? 0 : 1;

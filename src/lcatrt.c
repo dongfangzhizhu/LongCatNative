@@ -9,6 +9,7 @@
 #include "lcat_umt5.h"
 #include "lcat_whisper.h"
 #include "lcat_vae_decoder.h"
+#include "lcat_realesrgan.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -64,8 +65,9 @@ char *LCATRT_CALL lcatrt_build_info(void) {
     cJSON_AddStringToObject(o, "cuda_device", lcat_cuda_device_name());
     cJSON_AddStringToObject(o, "note",
         "Planning, model discovery, device query, FFmpeg utilities and CPU/CUDA "
-        "primitive kernels are live; modes 1/2 can produce real MP4 via the native "
-        "UMT5/Whisper/DiT/sampler/VAE graph (quality gaps reported per mode).");
+        "primitive kernels are live; modes 1/2/3 can produce real MP4 via the native "
+        "UMT5/Whisper/DiT/sampler/VAE graph and RRDBNet x2 SR (quality gaps reported "
+        "per mode).");
     return lcat_json_print(o);
 }
 
@@ -177,6 +179,7 @@ typedef struct {
     char error[1024];
     char output_path[1400];
     int64_t bytes;
+    int sr_frames;       /* L2: frames written by the mode-3 SR stage */
     cJSON *phases;
     cJSON *vram_plan;     /* K6 residency budget, also emitted in result JSON */
 } gen_job;
@@ -686,6 +689,103 @@ cleanup:
     return status;
 }
 
+/* --- L2: mode 3 RealESRGAN x2 post-processing --------------------------- */
+static int gen_upscale(gen_job *job, cJSON *req, int *width, int *height,
+                       double *elapsed) {
+    double t0 = (double)clock() / CLOCKS_PER_SEC;
+    lcatrt_handle *h = job->handle;
+    unsigned char *rgb = NULL, *up_rgb = NULL;
+    float *up_f32 = NULL;
+    lcat_realesrgan_model *sr = NULL;
+    int frames = 0, w = 0, ht = 0, fps = 0;
+    char error[512] = {0}, final_path[1400] = {0};
+    int status = LCATRT_OK;
+
+    const char *model = h->models.upscale.present ? h->models.upscale.path
+                        : lcat_json_str(req, "sr_model_path",
+                            "C:/AI_Models/LongCat/upscale_models/RealESRGAN_x2plus.safetensors");
+    if (!model || !*model || !lcat_file_exists(model))
+        return k5_fail(job, LCATRT_ERR_MODEL, "RealESRGAN safetensors not found: %s",
+                       model ? model : "(none)");
+
+    gen_progress(job, "upscale_decode", 0, 100);
+    status = lcat_media_decode_video(h, job->output_path, &rgb, &frames,
+                                     &w, &ht, &fps, error, sizeof(error));
+    if (status != LCATRT_OK)
+        return k5_fail(job, status, "%s", error);
+    gen_progress(job, "upscale_decode", 100, 100);
+    k5_phase(job, "upscale_decode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    *elapsed += 0.5;
+
+    if ((w & 1) || (ht & 1)) {
+        status = k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+                         "RealESRGAN requires even input dimensions, got %dx%d", w, ht);
+        goto cleanup;
+    }
+
+    gen_progress(job, "esrgan_forward", 0, 100);
+    sr = lcat_realesrgan_load(model, error, sizeof(error));
+    if (!sr) { status = LCATRT_ERR_MODEL; goto cleanup; }
+    if (!lcat_realesrgan_upscale_rgb24(sr, rgb, frames, w, ht,
+                                       &up_rgb, error, sizeof(error))) {
+        status = LCATRT_ERR_GENERATE;
+        goto cleanup;
+    }
+    gen_progress(job, "esrgan_forward", 100, 100);
+    k5_phase(job, "esrgan_forward", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    *elapsed += 1.0;
+
+    {
+        size_t n = (size_t)frames * 3 * (size_t)(w * 2) * (size_t)(ht * 2);
+        up_f32 = (float *)malloc(n * sizeof(float));
+        if (!up_f32) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+        /* Media writer consumes [-1,1] planar F32; SR output is [0,255]. */
+        for (size_t i = 0; i < n; ++i)
+            up_f32[i] = (float)up_rgb[i] / 127.5f - 1.0f;
+    }
+
+    {
+        const char *base = job->output_path;
+        const char *dot = strrchr(base, '.');
+        size_t stem = dot ? (size_t)(dot - base) : strlen(base);
+        if (stem >= sizeof(final_path) - 12) { status = LCATRT_ERR_INVALID_ARGUMENT; goto cleanup; }
+        snprintf(final_path, sizeof(final_path), "%.*s_sr2x.mp4", (int)stem, base);
+    }
+
+    gen_progress(job, "upscale_encode", 0, 100);
+    status = lcat_media_write_mp4(h, final_path, up_f32, frames,
+                                  w * 2, ht * 2, fps,
+                                  lcat_json_str(req, "audio_path", ""),
+                                  error, sizeof(error));
+    if (status != LCATRT_OK) {
+        snprintf(job->error, sizeof(job->error), "%s", error);
+        goto cleanup;
+    }
+    gen_progress(job, "upscale_encode", 100, 100);
+    k5_phase(job, "upscale_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    *elapsed += 0.5;
+
+    snprintf(job->output_path, sizeof(job->output_path), "%s", final_path);
+    job->sr_frames = frames;
+    *width = w * 2;
+    *height = ht * 2;
+    {
+        FILE *fp = fopen(final_path, "rb");
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+            job->bytes = ftell(fp);
+            fclose(fp);
+        }
+    }
+
+cleanup:
+    lcat_realesrgan_free(sr);
+    free(up_f32); free(up_rgb); free(rgb);
+    if (status != LCATRT_OK && !job->error[0])
+        snprintf(job->error, sizeof(job->error), "%s", error);
+    return status;
+}
+
 /* The generation worker walks the real stage plan, emitting monotonic
  * progress. When kernels are unavailable it fails explicitly at the first
  * engine-backed stage instead of silently returning a fake video. */
@@ -739,10 +839,18 @@ static void gen_run(gen_job *job) {
                 break;
             }
             elapsed += 0.5;
-        } else if ((strcmp(mode, "premium") == 0 || strcmp(mode, "sol") == 0) &&
+        } else if ((strcmp(mode, "premium") == 0 || strcmp(mode, "sol") == 0 ||
+                    strcmp(mode, "lowres_sr") == 0) &&
                    strstr(call, "umt5+whisper+dit_forward+wan_vae_decode") != NULL) {
-            /* K5: real mode-1/2 inference graph. */
-            int rc = gen_longcat(job, req, mode, width, height, &elapsed);
+            /* K5: real mode-1/2/3 inference graph.  Mode 3 uses the same sol
+             * attention fast path as mode 2 before the 2x SR stage. */
+            const char *gen_mode = (strcmp(mode, "lowres_sr") == 0) ? "sol" : mode;
+            int rc = gen_longcat(job, req, gen_mode, width, height, &elapsed);
+            if (rc != LCATRT_OK) { job->result_status = rc; break; }
+        } else if (strcmp(mode, "lowres_sr") == 0 &&
+                   strstr(call, "esrgan_forward") != NULL) {
+            /* L2: mode 3 RRDBNet 2x post-processing. */
+            int rc = gen_upscale(job, req, &width, &height, &elapsed);
             if (rc != LCATRT_OK) { job->result_status = rc; break; }
         } else {
             /* Engine-backed stage: be explicit that inference is not shipped. */
@@ -799,6 +907,22 @@ static void gen_run(gen_job *job) {
                     "layers 2..45 within the sigma window; reference image uses a "
                     "downsampled-latent approximation; LoRA bypass delta and UMT5 "
                     "G6b full-stack quality gap remain");
+            } else if (strcmp(mode, "lowres_sr") == 0) {
+                cJSON *sr = cJSON_CreateObject();
+                cJSON_AddStringToObject(sr, "backend",
+                    "native RRDBNet 23 blocks, 3 RDB/block, 5 conv/RDB");
+                cJSON_AddNumberToObject(sr, "scale", 2);
+                cJSON_AddStringToObject(sr, "model",
+                    job->handle->models.upscale.present
+                        ? job->handle->models.upscale.path
+                        : lcat_json_str(req, "sr_model_path", ""));
+                cJSON_AddNumberToObject(sr, "frames", job->sr_frames);
+                cJSON_AddItemToObject(result, "super_resolution", sr);
+                cJSON_AddStringToObject(result, "conditioning_note",
+                    "mode 3 native path: LongCat fast canvas with sol_attn, then "
+                    "RealESRGAN x2 RRDBNet upscale; RGB24 output matches spandrel "
+                    "byte-for-byte on the L2 reference frame; LoRA bypass delta and "
+                    "UMT5 G6b full-stack quality gap remain");
             } else {
                 cJSON_AddStringToObject(result, "conditioning_note",
                     "mode 1 native path: reference image uses a downsampled-latent "

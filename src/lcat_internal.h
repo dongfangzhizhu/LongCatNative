@@ -124,6 +124,11 @@ int lcat_media_decode_image(lcatrt_handle *h, const char *path,
 int lcat_media_decode_audio(lcatrt_handle *h, const char *path,
                             int sample_rate, float **out, int *samples,
                             char *error, size_t error_size);
+/* Decode a video to planar RGB24 [frames,3,H,W] bytes. Caller frees *rgb. */
+int lcat_media_decode_video(lcatrt_handle *h, const char *path,
+                            unsigned char **rgb, int *frames,
+                            int *width, int *height, int *fps,
+                            char *error, size_t error_size);
 
 /* --- pipeline planner (lcat_pipeline.c) -------------------------------- */
 /* Build the deterministic stage plan for a request. Sets width/height on

@@ -99,6 +99,12 @@ int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
                                         const float *v, int speakers,
                                         lcat_f32_tensor *out);
 
+/* L2 RealESRGAN: 2-D 3x3 convolution with zero padding.
+ * x is [in_ch,H,W], w is [out_ch,in_ch,3,3], bias is [out_ch] or NULL,
+ * out is [out_ch,H,W] (pad=1, stride=1). */
+int lcat_cuda_conv2d_f32(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
+                         const float *bias, int pad, lcat_f32_tensor *out);
+
 /* --- Wan VAE K2 primitives ------------------------------------------------ */
 /* Host pointers in/out; each call uploads, launches, synchronises and copies
  * the result back. Descriptor and tensor layout are defined in lcat_vae_ops.h. */

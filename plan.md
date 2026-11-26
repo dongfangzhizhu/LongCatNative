@@ -667,7 +667,28 @@
     ref_rms=9.912426e-01 cosine=1.000000000`；RGB24
     `196608 bytes mismatch=4 mismatch>1=0`，首像素 `[98,90,74]` 完全一致；ALL PASS。
     CUDA 全量构建 + L5a 对齐通过，CPU-only 增量构建、smoke 与 ops 回归通过。
-  - [ ] L5b MuseTalk Whisper tiny 音频编码器 + 50 fps conditioning 与 pe
+  - [x] L5b MuseTalk Whisper tiny 音频编码器 + 50 fps conditioning 与 pe
+    交付 `native/engine/lcat_whisper_tiny.c/.h` 与 `native/tests/lcat_l5b_test.c`。
+    通过宏覆盖几何（WH_DIM=384 / WH_HEADS=6 / WH_LAYERS=4 / WH_MELS=80 /
+    WH_FF=1536）复用 I1 的 Whisper large-v3 算子实现，`LCAT_WHISPER_TINY_ONLY`
+    排除 I2 投影代码，避免重复实现；large-v3 32 层回归未受影响。
+    按 `musetalk_fast.py` 真实链路：hidden states 取 5 个平面，顺序为
+    conv+pos、layer0、layer1、layer2、final LayerNorm——transformers 的
+    `output_hidden_states` 会丢弃最后一层 raw state，因此 repack 源索引为
+    `[0,1,2,3,5]`。`lcat_musetalk_audio_chunks()` 实现 30 s/16 kHz 分段、
+    `audio_fps=50`、pad_left/right=2、每帧 10 token × 5 平面 = 50 维，
+    并叠加 MuseTalk 的 sin/cos positional encoding，输出 `[frames,50,384]`。
+    调试中发现两个假偏差：hidden 平面顺序错（取了最后 raw layer 而非 final
+    LN）、参考导出布局错（`[1500,5,384]` 而非 native 的 `[5,1500,384]`），均已修正。
+    实测对 MuseTalk 1.5 真实 whisper 权重与 `work/reference_l5b.py` 的
+    transformers F32 参考（2 s / 32000 samples 音频）：
+    `hidden n=2880000 max=2.586365e-03 rms=4.402774e-06 cos=1.000000000`，
+    `final n=576000 max=5.769730e-04 rms=4.863573e-06 cos=1.000000000`，
+    `prompts n=960000 max=1.013279e-04 rms=4.251081e-06 cos=1.000000000`；ALL PASS。
+    CUDA 全量构建与数值对齐通过；large-v3 32 层回归
+    （`LCAT_WHISPER_REF=.../h7_ref WHISPER_LAYERS=32`）cos=0.999999992，ALL PASS；
+    CPU-only 构建可编译通过，但 Whisper encode 依赖 CUDA kernel，运行 L5b 测试
+    会明确报错，不声称 CPU-only runtime 通过。
   - [ ] L5c 人脸预处理外部边界 + blending，mode 4 端到端真实 MP4
 
 ## M. 验证与交付纪律
@@ -716,7 +737,8 @@ L1 的 sol_attn（eager F32 逐元素对齐、门控与真实权重 DiT 接入�
 L2 的 RealESRGAN x2（spandrel F32/RGB24 逐元素/逐字节对齐、模式 3 真实 MP4）
 与 L3 的 MuseTalk 1.5 UNet（diffusers F32 t=0/100 逐元素对齐）、L4 的
 双人外部 SAM3 mask 消费与双音频投影、L5a 的 SD-VAE decoder（真实权重
-cosine=1.0、RGB24 逐字节对齐）均已验证。下一步 L5b 推进 MuseTalk Whisper
-tiny 音频编码器与 50 fps conditioning，最终完成模式 4 真实 MP4。
+cosine=1.0、RGB24 逐字节对齐）、L5b 的 MuseTalk Whisper tiny 编码器与
+50 fps conditioning/PE（hidden/final/prompts cosine=1.0）均已验证。
+下一步 L5c 推进人脸预处理外部边界与 blending，最终完成模式 4 真实 MP4。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

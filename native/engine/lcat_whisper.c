@@ -16,18 +16,45 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Defaults are Whisper large-v3.  lcat_whisper_tiny.c includes this file with
+ * the same macros overridden for Whisper tiny; keep every geometry constant
+ * overridable so both checkpoints share one audited implementation. */
+#ifndef WH_DIM
 #define WH_DIM       1280
+#endif
+#ifndef WH_HEADS
 #define WH_HEADS     20
+#endif
+#ifndef WH_HEAD_DIM
 #define WH_HEAD_DIM  64
+#endif
+#ifndef WH_FF
 #define WH_FF        5120
+#endif
+#ifndef WH_LAYERS
 #define WH_LAYERS    32
+#endif
+#ifndef WH_MELS
 #define WH_MELS      128
+#endif
+#ifndef WH_FFT
 #define WH_FFT       400
+#endif
+#ifndef WH_HOP
 #define WH_HOP       160
+#endif
+#ifndef WH_SAMPLES
 #define WH_SAMPLES   480000
+#endif
+#ifndef WH_FRAMES
 #define WH_FRAMES    3000
+#endif
+#ifndef WH_TOKENS
 #define WH_TOKENS    1500
+#endif
+#ifndef WH_EPS
 #define WH_EPS       1e-5f
+#endif
 #ifndef M_PI
 #  define M_PI 3.14159265358979323846
 #endif
@@ -326,7 +353,7 @@ int lcat_whisper_encode(const char *model_path,
 
     int layers = options && options->layers > 0 ? options->layers : WH_LAYERS;
     if (layers < 1 || layers > WH_LAYERS) {
-        failf(error, error_size, "whisper_encode: layers must be 1..32"); return 0;
+        failf(error, error_size, "whisper_encode: layers must be 1..%d", WH_LAYERS); return 0;
     }
 
     lcat_st_header h;
@@ -417,6 +444,12 @@ int lcat_whisper_encode(const char *model_path,
         if (layer == 0) {
             dump_whisper("l0_q", &q); dump_whisper("l0_k", &k); dump_whisper("l0_v", &v);
         }
+        if (layer == WH_LAYERS - 1) {
+            char dt[64];
+            snprintf(dt, sizeof(dt), "l%d_q", layer); dump_whisper(dt, &q);
+            snprintf(dt, sizeof(dt), "l%d_k", layer); dump_whisper(dt, &k);
+            snprintf(dt, sizeof(dt), "l%d_v", layer); dump_whisper(dt, &v);
+        }
 
         qv = q; kv = k; vv = v; av = att;
         qv.ndim = kv.ndim = vv.ndim = 3;
@@ -428,10 +461,12 @@ int lcat_whisper_encode(const char *model_path,
         }
         att = av; memset(&av, 0, sizeof(av));
         if (layer == 0) dump_whisper("l0_attn", &att);
+        if (layer == WH_LAYERS - 1) { char dt[64]; snprintf(dt, sizeof(dt), "l%d_attn", layer); dump_whisper(dt, &att); }
         att.ndim = 2; att.shape[0] = WH_TOKENS; att.shape[1] = WH_DIM;
         snprintf(name, sizeof(name), "model.encoder.layers.%d.self_attn.out_proj", layer);
         LOAD_LIN(proj, "");
         if (!linear_fwd(&att, &w, &bias, &proj, error, error_size, "attn.o")) goto cleanup;
+        if (layer == WH_LAYERS - 1) { char dt[64]; snprintf(dt, sizeof(dt), "l%d_proj", layer); dump_whisper(dt, &proj); }
         add_inplace(&x, &proj);
 
         {
@@ -451,6 +486,7 @@ int lcat_whisper_encode(const char *model_path,
             }
             lcat_f32_free(&lnw); lcat_f32_free(&lnb);
         }
+        if (layer == WH_LAYERS - 1) { char dt[64]; snprintf(dt, sizeof(dt), "l%d_norm2", layer); dump_whisper(dt, &norm); }
         snprintf(name, sizeof(name), "model.encoder.layers.%d.fc1", layer);
         LOAD_LIN(a, "");
         lcat_f32_tensor wa = w, ba = bias; memset(&w, 0, sizeof(w)); memset(&bias, 0, sizeof(bias));
@@ -458,9 +494,11 @@ int lcat_whisper_encode(const char *model_path,
         lcat_f32_free(&wa); lcat_f32_free(&ba);
         if (!lcat_cuda_gelu_f32(&a, &norm)) { failf(error, error_size, "fc1 gelu: %s", lcat_cuda_last_error()); goto cleanup; }
         lcat_f32_free(&a); a = norm; memset(&norm, 0, sizeof(norm));
+        if (layer == WH_LAYERS - 1) { char dt[64]; snprintf(dt, sizeof(dt), "l%d_gelu", layer); dump_whisper(dt, &a); }
         snprintf(name, sizeof(name), "model.encoder.layers.%d.fc2", layer);
         LOAD_LIN(ffn, "");
         if (!linear_fwd(&a, &w, &bias, &ffn, error, error_size, "fc2")) goto cleanup;
+        if (layer == WH_LAYERS - 1) { char dt[64]; snprintf(dt, sizeof(dt), "l%d_ffn", layer); dump_whisper(dt, &ffn); }
         add_inplace(&x, &ffn);
 #undef LOAD_LIN
         if (all_layers)
@@ -498,6 +536,7 @@ cleanup:
     return ok;
 }
 
+#ifndef LCAT_WHISPER_TINY_ONLY
 /* ------------------------------------------------------------------------ */
 /* I2: Whisper hidden states -> MultiTalk audio conditioning features        */
 /* ------------------------------------------------------------------------ */
@@ -615,3 +654,4 @@ cleanup:
     lcat_f32_free(out);
     return 0;
 }
+#endif /* LCAT_WHISPER_TINY_ONLY */

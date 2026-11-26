@@ -21,6 +21,11 @@ dist/nuget/
 work/
 *.log
 !work/.gitkeep
+# Root-level outputs from native end-to-end tests run from repo root
+/k5_*.ppm
+/k5_*.wav
+/k5_*.mp4
+/smoke.mp4
 
 # Editor / OS
 .vs/

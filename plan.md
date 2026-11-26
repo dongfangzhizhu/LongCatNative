@@ -748,6 +748,16 @@
   本轮验证分两次进程运行：模式 1/2/3 同进程、模式 4 单模式（`LCAT_M3_ONLY=4`），
   两部分均 ALL PASS，证明 M3 输出与 L5c 独立 MP4 测试一致；四模式全量单进程
   复跑另在后台进行，不把未完成的结果写入本记录。
+- [x] M4 发布说明与最终验收清单
+  交付 `docs/RELEASE_NOTES.md`：记录发布范围（ABI v1 additive）、实测构建环境、
+  四模式真实出片数据表、关键算子数值对齐摘要、平台/集成验证、外部边界与未收敛项
+  （G6b/G8/F9、SAM3/68 点/jaw mask 外部预处理、F32 近似、显存估算口径、小样本回归
+  规模），以及可勾选的最终验收清单和复现命令。同步刷新 `README.md` 的交付状态
+  （不再声称“骨架/不支持出片”）、四模式回归脚本说明与验证记录；
+  `docs/ROADMAP.md` 的 M0–M7 进度、`docs/ENGINE_TODO.md` 的状态提示保持一致。
+  .NET `LongCatNative.sln` Release 构建 20.1 s 成功（0 warning/0 error）；
+  CUDA 全量构建与基础测试、四模式回归均通过。剩余 G6b/G8/F9 在清单中明确
+  标记为未验收通过项，不冒充完成。
 ---
 
 ## 里程碑依赖
@@ -791,7 +801,7 @@ cosine=1.0、RGB24 逐字节对齐）、L5b 的 MuseTalk Whisper tiny 编码器�
 50 fps conditioning/PE（hidden/final/prompts cosine=1.0）、L5c 的人脸预处理
 外部边界与 Lanczos4+mask paste blending（blend diff>1=0）、模式 4 端到端
 真实 MP4（512×512 H.264/AAC/10 帧）、M3 的四模式回归（逐模式 ffprobe
-校验 codec/尺寸/帧数/时长）均已验证。L5 父任务已关闭，
+校验 codec/尺寸/帧数/时长）与 M4 的发布说明/验收清单均已验证。L5 父任务已关闭，
 WebUI 默认真实出片。下一步聚焦剩余质量项：G6b（UMT5 完整 24 层全局
 cosine≈0.156，F32 深残差累积；H6 已确认来自文本编码器而非 DiT 计算图）、
 G8（单次编码约 100 s → 目标 < 10 s）与 F9（数值稳定性收敛）。这些是已知

@@ -8,33 +8,37 @@
               (四模式表单/作业队列)   (JSON ABI)   (C11, 无 Python/PyTorch/Gradio)
 ```
 
-## ⚠️ 交付边界（务必先读）
+## 交付状态（务必先读）
 
-本项目**目前是一个可运行、可编译、跨平台的原生运行时骨架**，不是端到端出片的成品。
+本项目是 **Python-free 的原生运行时**：C/CUDA 推理引擎 + .NET P/Invoke 封装 +
+ASP.NET Core WebUI。四种模式的 `Generate(dry_run=false)` 都能产出真实 H.264/AAC MP4；
+平台编译仍覆盖 MSVC/MinGW 与 Linux，但真实推理依赖 CUDA kernel。
 
 | 层 | 状态 |
 |---|---|
-| C ABI (`include/lcatrt.h`) | ✅ 完成，稳定 JSON 契约 |
+| C ABI (`include/lcatrt.h`) | ✅ 完成，稳定 JSON 契约（v1，新增字段均为 additive） |
 | 跨平台构建（Win MSVC/MinGW + Linux gcc） | ✅ 双平台实测编译 + smoke 通过 |
 | 生命周期 / 设备发现（nvidia-smi） | ✅ 真实可用（实测识别 RTX 4090 24GB） |
-| safetensors 头部解析 / 权重清单 | ✅ 真实可用（实测列出 15.97GB 主模型等 9 项） |
-| FFmpeg 探测 / 24kHz 音频裁剪 | ✅ 真实可用 |
-| 四模式阶段编排 + 进度回调 + 取消 | ✅ 真实可用（dry-run） |
+| safetensors 头部解析 / 权重清单 / mmap | ✅ 真实可用（实测列出 15.97GB 主模型等 9 项） |
+| FFmpeg 探测 / 音频裁剪 / H.264+AAC 封装 | ✅ 真实可用 |
+| 四模式阶段编排 + 进度回调 + 取消 | ✅ 真实可用 |
 | .NET P/Invoke 封装（SafeHandle/async） | ✅ 完成，smoke 通过 |
-| WebUI（对齐 Gradio 四模式六分辨率） | ✅ 完成，HTTP 全流程验证通过 |
-| M1 基础算子层（safetensors ConvRot 读取 + CPU kernel） | ✅ 完成（真实 15.97GB 权重验证通过） |
-| M1.5 CUDA 算子层（ConvRot/matmul/RMSNorm/RoPE/SwiGLU/attention） | ✅ 完成（RTX 4090 实测，6 类算子与 CPU reference 数值对齐） |
-| M2a UMT5 SentencePiece tokenizer（直读 `spiece_model`） | ✅ 完成（中英文 token ID 与 sentencepiece 0.2.0 完全一致） |
-| **UMT5 transformer forward / DiT / Whisper / Wan VAE 推理** | ❌ **TODO**（见 `docs/ROADMAP.md` M2–M6） |
-| **MuseTalk UNet / RealESRGAN 推理** | ❌ **TODO**（M7） |
+| WebUI（对齐 Gradio 四模式六分辨率） | ✅ 完成，默认真实出片（D7） |
+| M1 基础算子层 + M1.5 CUDA 算子层 | ✅ 完成（GPU↔CPU 数值对齐） |
+| M2a UMT5 SentencePiece tokenizer | ✅ 完成（token ID 与 sentencepiece 0.2.0 一致） |
+| DiT 48 层 / Whisper large-v3 / Wan2.1 VAE / 采样器 | ✅ 完成，已接入端到端出片 |
+| MuseTalk 1.5 UNet / SD-VAE / RealESRGAN x2 | ✅ 完成，模式 3/4 真实出片 |
+| 24GB 显存调度（DiT 常驻 + VAE 用完即释） | ✅ 完成（K6） |
 
 > 开发路线与 h3 算子复用审计见 [`docs/ROADMAP.md`](docs/ROADMAP.md)；
-> M1 之前需移植的完整算子清单见 [`docs/ENGINE_TODO.md`](docs/ENGINE_TODO.md)。
+> M1 之前需移植的完整算子清单见 [`docs/ENGINE_TODO.md`](docs/ENGINE_TODO.md)；
+> 发布说明与验收清单见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)。
 
-**关键点**：`Generate(dry_run=false)` 在遇到引擎算子阶段时会**明确返回 `UNSUPPORTED`**
-并指出缺失的内核，绝不伪造视频。这是"完全 Python-free 深度"目标下的诚实中间态 ——
-把 h3 那样的 13.6B int8-convrot DiT + 三个编码器 + VAE + MuseTalk + 超分完整移植到 C/CUDA
-是数人月的核心算子工程，本次先交付可扩展的完整外壳与算子契约。
+**已知边界**：UMT5 完整 24 层与 ComfyUI 的全局 cosine ≈ 0.156（G6b，单层/首块已对齐，
+深残差 F32 累积尚未收敛）；CPU-only 构建可通过大部分算子与边界测试，但 Whisper 编码
+依赖 CUDA kernel，模式 4 与音频相关链路只在 CUDA 构建上运行；模式 4 所需的 68 点、
+BiSeNet jaw mask、底片 latent 以及模式 3 双人 SAM3 文本掩码属于外部预处理边界，
+native 侧只消费版本化缓存。所有边界都会在结果 JSON 中如实声明，不伪造对齐或出片。
 
 ## 目录
 
@@ -67,6 +71,16 @@ scripts\build-native-cuda.cmd
 
 该脚本会显式组装 MSVC/SDK 环境并运行 GPU↔CPU 对齐测试；若安全策略拦截
 `reg.exe`，需在安全中心放行后重试，或手工运行同一脚本。
+
+四模式真实出片回归（需先完成 CUDA 构建，并准备仓库外的 MuseTalk face cache）：
+
+```bat
+scripts\test-all-modes.cmd
+```
+
+该测试在单个进程内以 `dry_run=false` 跑完模式 1/2/3/4，并逐模式用 ffprobe
+校验 codec、分辨率、帧数与时长；可用 `LCAT_M3_FACE_DIR` 指向 face cache 目录，
+`LCAT_M3_ONLY=4` 只跑指定模式。
 
 ### Linux / WSL
 
@@ -172,6 +186,9 @@ float[] cond = rt.EncodeText(
 - M2：`lcat_tokenizer_test` ALL PASS（token ID 与 SentencePiece 参考一致）；
   `lcat_umt5_test` 真实权重 ALL PASS（约 100 s，形状/有限性/padding 检查）；
   逐层与 ComfyUI 对齐详见 `docs/ROADMAP.md`（完整 24 层数值尚未收敛）
+- 四模式真实出片：`scripts\test-all-modes.cmd`（CUDA 构建）逐模式校验 H.264/AAC、
+  帧数/时长；独立的 `lcat_k5_test`（模式 1/2/3）与 `lcat_l5c_mp4_test`（模式 4）
+  亦为 ALL PASS。完整数据与已知缺口见 `docs/RELEASE_NOTES.md`
 
 ## 许可与来源
 

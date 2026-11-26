@@ -91,12 +91,16 @@
 - [x] M1 基础算子与 convrot 反量化
 - [x] M1.5 CUDA 算子层（GPU↔CPU 数值对齐实测通过）
 - [x] M2a UMT5 SentencePiece tokenizer（中英文 token ID 与参考实现一致）
-- [~] M2 UMT5 transformer forward（已可运行；见下方「M2 对齐现状」）
-- [ ] M3 DiT
-- [ ] M4 音频
-- [ ] M5 采样
-- [ ] M6 VAE + 出片
-- [ ] M7 增量模式
+- [~] M2 UMT5 transformer forward（已可运行并接入出片；完整 24 层全局对齐仍未收敛，
+  见下方「M2 对齐现状」与 `plan.md` G6b）
+- [x] M3 DiT（48 层双流 + 音频 cross-attn + 单步 noise pred 对齐）
+- [x] M4 音频（Whisper large-v3 / 50 fps tiny / MultiTalk 投影 / 双人 concat）
+- [x] M5 采样（OPSD4 + DMD4 + sigma 逐步日志 + rank128 LoRA 模块表）
+- [x] M6 Wan2.1 VAE + FFmpeg 出片 + 24GB 显存调度（模式 1/2 真实 MP4）
+- [x] M7 增量模式（sol_attn / RealESRGAN x2 / MuseTalk 1.5，四模式真实出片）
+
+对应逐任务验证记录与剩余质量缺口见 `plan.md`；发布说明与验收清单见
+`docs/RELEASE_NOTES.md`。
 
 ## M2 对齐现状（2026-11-25）
 

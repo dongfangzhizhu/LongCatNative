@@ -36,6 +36,8 @@ public sealed class LcatGenerateRequest
     public string? ImagePath { get; set; }
     public string? AudioPath { get; set; }
     public string? Audio2Path { get; set; }
+    public string? Mask1Path { get; set; }
+    public string? Mask2Path { get; set; }
     public string? BaseVideoPath { get; set; }
     public double BaseClipSec { get; set; } = 8.0;
     public int Width { get; set; } = 480;
@@ -70,6 +72,8 @@ public sealed class LcatGenerateRequest
         if (ImagePath is not null) d["image_path"] = ImagePath;
         if (AudioPath is not null) d["audio_path"] = AudioPath;
         if (Audio2Path is not null) d["audio2_path"] = Audio2Path;
+        if (Mask1Path is not null) d["mask_1_path"] = Mask1Path;
+        if (Mask2Path is not null) d["mask_2_path"] = Mask2Path;
         if (BaseVideoPath is not null) d["base_video_path"] = BaseVideoPath;
         if (OutputPath is not null) d["output_path"] = OutputPath;
         return JsonSerializer.Serialize(d, LcatRuntimeOptions.JsonOpts);

@@ -129,6 +129,17 @@ int lcat_media_decode_video(lcatrt_handle *h, const char *path,
                             unsigned char **rgb, int *frames,
                             int *width, int *height, int *fps,
                             char *error, size_t error_size);
+/* L4: decode one external SAM3 mask image to the DiT speaker-mask grid.
+ * `out` receives grid_w*grid_h bytes (0 or 255) using nearest sampling. */
+int lcat_media_decode_speaker_mask(lcatrt_handle *h, const char *path,
+                                   int width, int height, int grid_w, int grid_h,
+                                   unsigned char *out,
+                                   char *error, size_t error_size);
+/* L4: build [3,grid_w*grid_h] F32 rows: speaker1, speaker2, background. */
+int lcat_speaker_masks_build(const unsigned char *mask1,
+                             const unsigned char *mask2,
+                             int grid_w, int grid_h, float *out,
+                             char *error, size_t error_size);
 
 /* --- pipeline planner (lcat_pipeline.c) -------------------------------- */
 /* Build the deterministic stage plan for a request. Sets width/height on

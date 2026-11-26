@@ -123,6 +123,8 @@ LCATRT_API char *LCATRT_CALL lcatrt_pipeline_info(lcatrt_handle *handle);
  *   "image_path": "...",           // person reference image (modes 1/2/3)
  *   "audio_path": "...",           // full speech audio
  *   "audio2_path": "...",          // dual-speaker second voice
+ *   "mask_1_path": "...",          // external SAM3 text mask for speaker 1
+ *   "mask_2_path": "...",          // external SAM3 text mask for speaker 2
  *   "base_video_path": "...",      // schema A: reuse an existing base clip
  *   "base_clip_sec": 8.0,          // schema A: base clip seconds (4..20)
  *   "width": 480, "height": 832,
@@ -136,6 +138,12 @@ LCATRT_API char *LCATRT_CALL lcatrt_pipeline_info(lcatrt_handle *handle);
  *   "output_path": "...",          // optional destination mp4
  *   "dry_run": false               // true: build full plan, no inference
  * }
+ *
+ * For dual=true modes 1/2/3, audio2_path plus both mask paths are required.
+ * SAM3 text-prompt segmentation itself is an external preprocessing boundary:
+ * the Python-free runtime decodes and validates the generated masks, resizes
+ * them to (height/16, width/16) with nearest sampling, and feeds speaker 1,
+ * speaker 2 and the derived background rows to the DiT audio attention.
  *
  * On success *out_json receives malloc'd JSON:
  *   { "status":"ok", "mode":"sol", "output":"...mp4", "width":480,

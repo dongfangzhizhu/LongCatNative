@@ -9,6 +9,8 @@ public sealed class GenerateApiRequest
     public string? ImagePath { get; set; }
     public string? AudioPath { get; set; }
     public string? Audio2Path { get; set; }
+    public string? Mask1Path { get; set; }
+    public string? Mask2Path { get; set; }
     public string? BaseVideoPath { get; set; }
     public double BaseClipSec { get; set; } = 8.0;
     public int Width { get; set; } = 480;
@@ -24,7 +26,8 @@ public sealed class GenerateApiRequest
     public LcatGenerateRequest ToNative(string outputPath) => new()
     {
         Mode = Mode, ImagePath = ImagePath, AudioPath = AudioPath,
-        Audio2Path = Audio2Path, BaseVideoPath = BaseVideoPath,
+        Audio2Path = Audio2Path, Mask1Path = Mask1Path, Mask2Path = Mask2Path,
+        BaseVideoPath = BaseVideoPath,
         BaseClipSec = BaseClipSec, Width = Width, Height = Height, Seed = Seed,
         Dual = Dual, UseBypassLora = UseBypassLora, EnableSrAfter = EnableSrAfter,
         OverlapFrames = OverlapFrames, SolTau = SolTau,

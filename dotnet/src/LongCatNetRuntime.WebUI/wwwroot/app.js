@@ -11,7 +11,7 @@ const $ = (id) => document.getElementById(id);
 let cfg = null;
 let currentJobId = null;
 let pollTimer = null;
-let uploaded = { image: null, audio: null, audio2: null, base: null };
+let uploaded = { image: null, audio: null, audio2: null, mask1: null, mask2: null, base: null };
 
 function toast(msg) {
   let t = $('toast');
@@ -121,6 +121,7 @@ function buildRequest() {
   return {
     mode: document.querySelector('input[name=mode]:checked').value,
     imagePath: uploaded.image, audioPath: uploaded.audio, audio2Path: uploaded.audio2,
+    mask1Path: uploaded.mask1, mask2Path: uploaded.mask2,
     baseVideoPath: uploaded.base,
     baseClipSec: Number($('baseClipSec').value) || 8,
     width: w, height: h, seed: Number($('seed').value) || 42,
@@ -243,5 +244,9 @@ $('dropBase').addEventListener('click', () => $('fileBase').click());
 $('fileBase').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'base', 'baseName', false));
 $('dropAudio2').addEventListener('click', () => $('fileAudio2').click());
 $('fileAudio2').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'audio2', 'audio2Name', false));
+$('dropMask1').addEventListener('click', () => $('fileMask1').click());
+$('fileMask1').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'mask1', 'mask1Name', false));
+$('dropMask2').addEventListener('click', () => $('fileMask2').click());
+$('fileMask2').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'mask2', 'mask2Name', false));
 
 document.addEventListener('DOMContentLoaded', () => { init().then(renderStagesFromPlan); });

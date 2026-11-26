@@ -86,8 +86,11 @@
 
     <details class="accordion">
       <summary>双人对话模式（仅模式 1/2/3 适用）</summary>
-      <label><input type="checkbox" id="dual" /> 启用双人模式（需两个音频）</label>
+      <label><input type="checkbox" id="dual" /> 启用双人模式（需两个音频和两张 SAM3 文本掩码）</label>
       <div class="drop small" id="dropAudio2"><input type="file" id="fileAudio2" accept="audio/*" hidden /><span id="audio2Name">点击上传第二人语音</span></div>
+      <div class="drop small" id="dropMask1"><input type="file" id="fileMask1" accept="image/*" hidden /><span id="mask1Name">点击上传说话人 1 掩码（SAM3 外部生成）</span></div>
+      <div class="drop small" id="dropMask2"><input type="file" id="fileMask2" accept="image/*" hidden /><span id="mask2Name">点击上传说话人 2 掩码（SAM3 外部生成）</span></div>
+      <div class="hint">SAM3 文本提示分割在外部 ComfyUI 预生成；原生引擎只读取、二值化并缩放到 (height/16, width/16) 后送入音频交叉注意力。</div>
     </details>
 
     <div class="actions">

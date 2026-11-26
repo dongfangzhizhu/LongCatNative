@@ -578,7 +578,40 @@
   边界：本任务只交付唇形同步 UNet 算子与数值对齐；模式 4 完整出片仍需
   SD-VAE base-clip 缓存、Whisper 50 fps 分块、68 点/ jaw mask、前后向混合
   与 NVENC 管道（见 kMuseTodo，后续 L5/M3 处理）。
-- [ ] L4 双人 SAM3 文本掩码分离（若需外部模型则明确边界）
+- [x] L4 双人 SAM3 文本掩码分离（若需外部模型则明确边界）
+  核对 `longcat_avatar_2speakers.json` 与 ComfyUI `SAM3_Detect` 后确认：真实
+  双人链路用 `sam3.1_multiplex_fp16.safetensors` 对 `"woman"` / `"man"` 文本提示
+  生成两张 mask，经过 `MaskPreview` 进入 `LongCatAvatarToVideo.mode.mask_1/mask_2`；
+  ComfyUI 再把 mask 按 nearest-exact 缩放到渲染尺寸、按 nearest 降到
+  `(height//16,width//16)`，二值化后拼成 `[speaker1,speaker2,background]`
+  的 `speaker_masks`。该 checkpoint 当前未安装，且完整文本检测/SAM decoder/
+  CLIP 文本编码/1008² 预处理无法在 Python-free 原生工程内即时复刻，因此明确
+  边界为外部预处理；原生端只消费已生成的 mask。
+  交付 `mask_1_path` / `mask_2_path` 两个 additive 请求字段（公共 C ABI 仍为
+  v1）：`lcat_media_decode_speaker_mask()` 用 FFmpeg gray + nearest 解码到目标
+  渲染尺寸，再用与 `F.interpolate(..., mode="nearest")` 一致的下采样索引取到
+  DiT mask 网格；`lcat_speaker_masks_build()` 生成三通道 F32。runtime 的
+  `gen_longcat()` 现在读取 `audio2_path`，两路 Whisper large-v3 编码后各自
+  生成 `[frames,5,5,1280]`，拼成 `[2,frames,5,5*1280]` 交给
+  `lcat_dit_audio_project()`，输出 `[2,frames,32,768]`；
+  `k5_predict_ctx` 同步设置 `num_speakers=2`、`speaker_masks` 与
+  `speaker_masks_count`，由 H4 的 speaker attention map / positions 和音频
+  cross-attn 消费。短的第二路音频补静音，长音频按主音轨 30 s 窗口截断；
+  缺少 `audio2_path` / 任一 mask 在推理前明确返回 `LCATRT_ERR_INVALID_ARGUMENT`。
+  `lcat_pipeline_plan()` 在 dual 阶段参数中列出三份外部输入、mask 通道顺序与
+  `sam3_boundary`；生成结果新增 `dual_speaker` 对象，报告路径、mask 网格、
+  外部边界与 `planned_external_mask_boundary` / `consumed_by_dit_audio_attention`
+  状态。`lcat_engine_todo_json()` 为模式 1/2/3 增加 `sam3_text_detector`
+  外部边界说明。.NET `LcatGenerateRequest`、WebUI `GenerateApiRequest`、前端双人
+  面板同步增加两张 mask 的上传与透传。
+  新增 `native/tests/lcat_l4_test.c` 与 `lcat_l4_test` target：用 PGM 掩码验证
+  4×4 speaker 网格的逐像素最近采样、`[1,1,0,0]/[0,0,0,1]/[0,0,1,0]` 三通道
+  语义、dry-run 的 SAM3 边界声明，以及缺少第二音频/第二 mask 的显式错误；
+  CUDA 与 CPU-only 两套构建均通过，测试 ALL PASS。
+  回归：CUDA 全量构建 + L4/I3/H4/L1/L2 测试、`LCAT_K5_ONLY=3` 真出片
+  （10 帧/0.4 s、H.264/AAC、27708 bytes）、CPU-only 全量构建 + L4/smoke/ops、
+  .NET Release 构建均通过。模式 4 MuseTalk 仍不含 68 点/jaw mask；本任务不
+  声称原生实现 SAM3 检测器。
 - [ ] L5 四种模式全部真实出片，WebUI 去掉 dry-run 默认
 
 ## M. 验证与交付纪律
@@ -616,6 +649,7 @@ H2（单层）+ H3（48 层双流）+ H4（音频链路）+ H5（引擎函数表
 + L1（模式 2 sol_attn 块稀疏注意力与门控）
 + L2（模式 3 RealESRGAN x2 RRDBNet 与 RGB24 decode/upscale/encode 管道）
 + L3（模式 4 MuseTalk 1.5 UNet 与 diffusers F32 逐元素对齐）
++ L4（双人 SAM3 外部 mask 边界、双 Whisper 音频投影与三通道 speaker_masks）
 已交付：time embedding、modulation、patch embedding、音频投影与 speaker
 位置均与 ComfyUI 参考向量对齐；H6 的 1 层/2 层 noise pred、I1 的 1 层/32 层
 Whisper 输出、I2 的特征与投影、J1 的 sigma/split、J2/J3/J4 的采样、
@@ -624,7 +658,8 @@ J5 的 LoRA 增量、J6 的分段表、J7 的逐步日志、K1 的 VAE 配置、
 `Generate(dry_run=false)` 模式 1/2 端到端出片、K6 的 DiT/VAE 互斥驻留、
 L1 的 sol_attn（eager F32 逐元素对齐、门控与真实权重 DiT 接入）与
 L2 的 RealESRGAN x2（spandrel F32/RGB24 逐元素/逐字节对齐、模式 3 真实 MP4）
-与 L3 的 MuseTalk 1.5 UNet（diffusers F32 t=0/100 逐元素对齐）
-均已验证。下一步 L4 评估双人 SAM3 文本掩码分离的模型边界与原生实现路径。
+与 L3 的 MuseTalk 1.5 UNet（diffusers F32 t=0/100 逐元素对齐）、L4 的
+双人外部 SAM3 mask 消费与双音频投影均已验证。下一步 L5 推进四种模式全部
+真实出片，并在 WebUI 去掉 dry-run 默认值。
 已知质量缺口仍是 G6b（UMT5 完整 24 层全局 cosine≈0.156，F32 深残差累积）：
 H6 已确认该偏差来自文本编码器而非 DiT 计算图，接入完整 conditioning 后需单独收敛。

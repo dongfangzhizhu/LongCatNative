@@ -525,3 +525,106 @@ cleanup:
     free(ff);
     return status;
 }
+
+/* ------------------------------------------------------------------------- */
+/* L4: external SAM3 masks                                                    */
+/* ------------------------------------------------------------------------- */
+int lcat_media_decode_speaker_mask(lcatrt_handle *h, const char *path,
+                                   int width, int height, int grid_w, int grid_h,
+                                   unsigned char *out,
+                                   char *error, size_t error_size) {
+    char *ff = NULL, *qff = NULL, *qin = NULL;
+    char cmd[4096];
+    unsigned char *raw = NULL;
+    size_t size = 0, want = 0;
+    int n = 0, rc = -1, status = LCATRT_ERR_INVALID_ARGUMENT;
+
+    if (error && error_size) error[0] = '\0';
+    if (!h || !path || !*path || !out || width <= 0 || height <= 0 ||
+        grid_w <= 0 || grid_h <= 0 || grid_w > width || grid_h > height) {
+        if (error && error_size)
+            snprintf(error, error_size, "invalid speaker mask decode arguments");
+        goto cleanup;
+    }
+    if (!lcat_file_exists(path)) {
+        if (error && error_size) snprintf(error, error_size, "speaker mask not found: %s", path);
+        lcat_set_error(h, "speaker mask not found: %s", path);
+        goto cleanup;
+    }
+
+    ff = ff_path(h, "ffmpeg");
+    if (!ff) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+    qff = lcat_shell_quote(ff);
+    qin = lcat_shell_quote(path);
+    if (!qff || !qin) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+
+    /* ComfyUI first resizes the SAM3 mask to the render size with
+     * nearest-exact, then samples it at (height//16, width//16) with nearest.
+     * We do the same in two explicit steps so the second mapping matches
+     * torch.nn.functional.interpolate(..., mode="nearest"). */
+#ifdef _WIN32
+    n = snprintf(cmd, sizeof(cmd),
+        "%s -y -hide_banner -loglevel error -i %s -frames:v 1"
+        " -vf scale=%d:%d:flags=neighbor -f rawvideo -pix_fmt gray pipe:1 2>NUL",
+        qff, qin, width, height);
+#else
+    n = snprintf(cmd, sizeof(cmd),
+        "%s -y -hide_banner -loglevel error -i %s -frames:v 1"
+        " -vf scale=%d:%d:flags=neighbor -f rawvideo -pix_fmt gray pipe:1 2>/dev/null",
+        qff, qin, width, height);
+#endif
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+        if (error && error_size) snprintf(error, error_size, "ffmpeg mask command too long");
+        goto cleanup;
+    }
+    raw = read_binary_pipe(cmd, &size, &rc);
+    want = (size_t)width * (size_t)height;
+    if (!raw || rc != 0 || size < want) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "ffmpeg speaker mask decode failed (exit=%d bytes=%zu want=%zu)",
+                     rc, size, want);
+        lcat_set_error(h, "ffmpeg speaker mask decode failed for %s (exit %d)", path, rc);
+        status = LCATRT_ERR_FFMPEG;
+        goto cleanup;
+    }
+
+    for (int gy = 0; gy < grid_h; ++gy) {
+        int sy = ( gy * height) / grid_h;
+        if (sy >= height) sy = height - 1;
+        for (int gx = 0; gx < grid_w; ++gx) {
+            int sx = (gx * width) / grid_w;
+            if (sx >= width) sx = width - 1;
+            out[(size_t)gy * (size_t)grid_w + (size_t)gx] =
+                raw[(size_t)sy * (size_t)width + (size_t)sx] > 0 ? 255 : 0;
+        }
+    }
+    status = LCATRT_OK;
+
+cleanup:
+    free(raw);
+    free(qin);
+    free(qff);
+    free(ff);
+    return status;
+}
+
+int lcat_speaker_masks_build(const unsigned char *mask1,
+                             const unsigned char *mask2,
+                             int grid_w, int grid_h, float *out,
+                             char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!mask1 || !mask2 || !out || grid_w <= 0 || grid_h <= 0) {
+        if (error && error_size) snprintf(error, error_size, "invalid speaker mask build arguments");
+        return LCATRT_ERR_INVALID_ARGUMENT;
+    }
+    size_t plane = (size_t)grid_w * (size_t)grid_h;
+    for (size_t i = 0; i < plane; ++i) {
+        float p1 = mask1[i] > 0 ? 1.0f : 0.0f;
+        float p2 = mask2[i] > 0 ? 1.0f : 0.0f;
+        out[i] = p1;
+        out[plane + i] = p2;
+        out[2 * plane + i] = (p1 == 0.0f && p2 == 0.0f) ? 1.0f : 0.0f;
+    }
+    return LCATRT_OK;
+}

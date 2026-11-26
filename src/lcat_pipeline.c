@@ -106,6 +106,21 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
         cJSON_AddNumberToObject(g, "fps", 25);
         cJSON_AddNumberToObject(g, "seed", lcat_json_int(request, "seed", 42));
         cJSON_AddBoolToObject(g, "dual_speaker", dual);
+        if (dual) {
+            /* L4: the detector itself stays outside the Python-free runtime.
+             * These are the exact external artifacts the native path consumes. */
+            cJSON_AddStringToObject(g, "audio2_path",
+                                    lcat_json_str(request, "audio2_path", ""));
+            cJSON_AddStringToObject(g, "mask_1_path",
+                                    lcat_json_str(request, "mask_1_path", ""));
+            cJSON_AddStringToObject(g, "mask_2_path",
+                                    lcat_json_str(request, "mask_2_path", ""));
+            cJSON_AddStringToObject(g, "speaker_mask_order",
+                                    "speaker1,speaker2,background");
+            cJSON_AddStringToObject(g, "sam3_boundary",
+                                    "SAM3 text-prompt segmentation is external; "
+                                    "native runtime resizes and validates the masks");
+        }
         cJSON_AddBoolToObject(g, "bypass_lora", bypass);
         cJSON_AddBoolToObject(g, "sol_attn", use_sol);
         if (use_sol) {
@@ -137,6 +152,10 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
     cJSON_AddStringToObject(root, "engine_version", LCATRT_VERSION);
     cJSON_AddBoolToObject(root, "engine_kernels_available", lcat_engine_available() != 0);
     cJSON_AddItemToObject(root, "stages", stages);
+    if (dual && strcmp(mode, "schema_a") != 0)
+        cJSON_AddStringToObject(root, "dual_speaker_boundary",
+            "SAM3 text masks are generated outside LongCatNative; runtime "
+            "consumes mask_1_path/mask_2_path plus audio2_path");
     cJSON *todo = cJSON_Parse(lcat_engine_todo_json(mode));
     if (todo) cJSON_AddItemToObject(root, "todo", todo);
     else cJSON_AddArrayToObject(root, "todo");

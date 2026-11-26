@@ -112,7 +112,8 @@ static const char *kModes12Todo =
     "{\"op\":\"lora_bypass\",\"why\":\"rank128 module table is live; delta injection into the DiT weight stream pending\"},"
     "{\"op\":\"sol_attn_exact_token_aug\",\"why\":\"block-sparse sol_attn is live; F32 token_aug uses whole-block routing while the compiled INT8 kernel uses per-row histogram bins\"},"
     "{\"op\":\"umt5_full_alignment\",\"why\":\"G6b full 24-layer cosine ~= 0.156; MP4 is real but text fidelity is degraded\"},"
-    "{\"op\":\"whisper_long_audio\",\"why\":\"audio conditioning is capped at one 30 s Whisper window\"}"
+    "{\"op\":\"whisper_long_audio\",\"why\":\"audio conditioning is capped at one 30 s Whisper window\"},"
+    "{\"op\":\"sam3_text_detector\",\"why\":\"SAM3 text-prompt segmentation is an external preprocessing boundary; native dual-speaker path consumes generated mask_1_path/mask_2_path\"}"
     "]";
 
 static const char *kMuseTodo =
@@ -127,7 +128,8 @@ static const char *kMuseTodo =
 static const char *kSrTodo =
     "["
     "{\"op\":\"esrgan_fp16\",\"why\":\"F32 RRDBNet is live and byte-exact on the L2 RGB24 reference; FP16 tensor-core path pending\"},"
-    "{\"op\":\"sr_streaming\",\"why\":\"per-frame CUDA conv uploads/downloads weights and activations; batched streaming pipe pending\"}"
+    "{\"op\":\"sr_streaming\",\"why\":\"per-frame CUDA conv uploads/downloads weights and activations; batched streaming pipe pending\"},"
+    "{\"op\":\"sam3_text_detector\",\"why\":\"SAM3 text-prompt segmentation is an external preprocessing boundary; native dual-speaker path consumes generated mask_1_path/mask_2_path\"}"
     "]";
 
 const char *lcat_engine_todo_json(const char *mode) {

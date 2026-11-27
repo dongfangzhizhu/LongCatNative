@@ -79,6 +79,10 @@ int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *g,
 int lcat_cuda_dev_add(float *d, const float *s, int64_t n) {
     (void)d; (void)s; (void)n; return 0;
 }
+int lcat_cuda_dev_apply_rope(float *q, float *k, const float *c, const float *s,
+                             int64_t r, int64_t d, int hk) {
+    (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hk; return 0;
+}
 int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
                             int h, int d, int s, int ks, int c, float *o) {
     (void)q; (void)k; (void)v; (void)h; (void)d; (void)s; (void)ks; (void)c;

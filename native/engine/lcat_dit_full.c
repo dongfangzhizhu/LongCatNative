@@ -440,6 +440,130 @@ done:
     return ok;
 }
 
+/* M8e: self-attention chain of the noise stream on the device.
+ *
+ * norm1 -> adaLN -> q/k/v -> rmsnorm q/k -> RoPE -> attention over
+ * [cond | noise] K/V -> o -> gated residual.  This is the last chain that was
+ * still shuttling 511 MB activations across PCIe once per op; the attention
+ * itself runs the same bf16 tensor-core core, now with device operands.
+ * Returns 0 so the caller can fall back to the host path. */
+static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
+                         float *const *m_noise,
+                         const lcat_f32_tensor *qw, const lcat_f32_tensor *qb,
+                         const lcat_f32_tensor *kw, const lcat_f32_tensor *kb,
+                         const lcat_f32_tensor *vw, const lcat_f32_tensor *vb,
+                         const lcat_f32_tensor *ow, const lcat_f32_tensor *ob,
+                         const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
+                         const float *pe_noise,
+                         const lcat_f32_tensor *kc, const lcat_f32_tensor *vc,
+                         char *error, size_t size) {
+    const int64_t rows = noise_len, D = LCAT_DIT_DIM;
+    const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    const int64_t cond_kv = (kc && kc->data) ? kc->shape[0] : 0;
+    const int64_t total_kv = rows + cond_kv;
+    if (rows <= 0 || x_noise->shape[0] != rows) return 0;
+
+    float *d_x = NULL, *d_nm = NULL, *d_q = NULL, *d_k = NULL, *d_v = NULL;
+    float *d_att = NULL, *d_o = NULL, *d_kall = NULL, *d_vall = NULL;
+    float *d_cos = NULL, *d_sin = NULL, *d_gate = NULL;
+    float *d_qb = NULL, *d_kb = NULL, *d_vb = NULL, *d_ob = NULL;
+    float *d_qnw = NULL, *d_knw = NULL, *d_m0 = NULL, *d_m1 = NULL;
+    void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
+    void *scratch = NULL;
+    int ok = 0;
+
+    d_x = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_nm = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_q = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_k = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_v = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_att = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_o = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_kall = lcat_cuda_dev_alloc((size_t)total_kv * D);
+    d_vall = lcat_cuda_dev_alloc((size_t)total_kv * D);
+    d_cos = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_sin = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_gate = lcat_cuda_dev_alloc((size_t)D);
+    d_qb = lcat_cuda_dev_alloc((size_t)D);
+    d_kb = lcat_cuda_dev_alloc((size_t)D);
+    d_vb = lcat_cuda_dev_alloc((size_t)D);
+    d_ob = lcat_cuda_dev_alloc((size_t)D);
+    d_qnw = lcat_cuda_dev_alloc((size_t)HD);
+    d_knw = lcat_cuda_dev_alloc((size_t)HD);
+    d_m0 = lcat_cuda_dev_alloc((size_t)D);
+    d_m1 = lcat_cuda_dev_alloc((size_t)D);
+    scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)D * 2);
+    if (!d_x || !d_nm || !d_q || !d_k || !d_v || !d_att || !d_o || !d_kall ||
+        !d_vall || !d_cos || !d_sin || !d_gate || !d_qb || !d_kb || !d_vb ||
+        !d_ob || !d_qnw || !d_knw || !d_m0 || !d_m1 || !scratch) {
+        failf(error, size, "self dev: device OOM");
+        goto done;
+    }
+    wq = lcat_cuda_dev_weight_bf16(qw->data, qw->shape[0], qw->shape[1]);
+    wk = lcat_cuda_dev_weight_bf16(kw->data, kw->shape[0], kw->shape[1]);
+    wv = lcat_cuda_dev_weight_bf16(vw->data, vw->shape[0], vw->shape[1]);
+    wo = lcat_cuda_dev_weight_bf16(ow->data, ow->shape[0], ow->shape[1]);
+    if (!wq || !wk || !wv || !wo) {
+        failf(error, size, "self dev: weight upload failed");
+        goto done;
+    }
+    if (!lcat_cuda_dev_upload(d_x, x_noise->data, (size_t)rows * D) ||
+        !lcat_cuda_dev_upload(d_cos, pe_noise, (size_t)rows * D) ||
+        !lcat_cuda_dev_upload(d_sin, pe_noise + rows * D, (size_t)rows * D) ||
+        !lcat_cuda_dev_upload(d_gate, m_noise[2], (size_t)D) ||
+        !lcat_cuda_dev_upload(d_m0, m_noise[0], (size_t)D) ||
+        !lcat_cuda_dev_upload(d_m1, m_noise[1], (size_t)D) ||
+        !lcat_cuda_dev_upload(d_qb, qb->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_kb, kb->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_vb, vb->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_ob, ob->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_qnw, qn->data, (size_t)HD) ||
+        !lcat_cuda_dev_upload(d_knw, kn->data, (size_t)HD)) {
+        failf(error, size, "self dev upload: %s", lcat_cuda_last_error());
+        goto done;
+    }
+    ok = lcat_cuda_dev_layernorm(d_x, NULL, NULL, rows, D, d_nm) &&
+         lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
+         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wq, D, d_qb, d_q, scratch) &&
+         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wk, D, d_kb, d_k, scratch) &&
+         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wv, D, d_vb, d_v, scratch) &&
+         lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
+         lcat_cuda_dev_rmsnorm(d_k, d_knw, rows * H, HD, d_k) &&
+         lcat_cuda_dev_apply_rope(d_q, d_k, d_cos, d_sin, rows, D, 1);
+    if (!ok) { failf(error, size, "self dev qkv: %s", lcat_cuda_last_error()); goto done; }
+    /* K/V for the attention are [cond | noise]; the cond half is the cached
+     * post-RoPE K/V, uploaded as-is, the noise half is copied on device. */
+    if (cond_kv > 0) {
+        ok = lcat_cuda_dev_upload(d_kall, kc->data, (size_t)cond_kv * D) &&
+             lcat_cuda_dev_upload(d_vall, vc->data, (size_t)cond_kv * D) &&
+             lcat_cuda_dev_copy(d_kall + cond_kv * D, d_k, (size_t)rows * D) &&
+             lcat_cuda_dev_copy(d_vall + cond_kv * D, d_v, (size_t)rows * D);
+    } else {
+        ok = lcat_cuda_dev_copy(d_kall, d_k, (size_t)rows * D) &&
+             lcat_cuda_dev_copy(d_vall, d_v, (size_t)rows * D);
+    }
+    if (!ok) { failf(error, size, "self dev kv: %s", lcat_cuda_last_error()); goto done; }
+    ok = lcat_cuda_attention_tc_dev(d_q, d_kall, d_vall, rows, total_kv, H, HD,
+                                    0, d_att) &&
+         lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_ob, d_o, scratch) &&
+         lcat_cuda_dev_gated_residual(d_x, d_o, d_gate, rows * D, D) &&
+         lcat_cuda_dev_sync() &&
+         lcat_cuda_dev_download(x_noise->data, d_x, (size_t)rows * D);
+    if (!ok) failf(error, size, "self dev attn: %s", lcat_cuda_last_error());
+done:
+    lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_nm); lcat_cuda_dev_free(d_q);
+    lcat_cuda_dev_free(d_k); lcat_cuda_dev_free(d_v); lcat_cuda_dev_free(d_att);
+    lcat_cuda_dev_free(d_o); lcat_cuda_dev_free(d_kall); lcat_cuda_dev_free(d_vall);
+    lcat_cuda_dev_free(d_cos); lcat_cuda_dev_free(d_sin); lcat_cuda_dev_free(d_gate);
+    lcat_cuda_dev_free(d_qb); lcat_cuda_dev_free(d_kb); lcat_cuda_dev_free(d_vb);
+    lcat_cuda_dev_free(d_ob); lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
+    lcat_cuda_dev_free(d_m0); lcat_cuda_dev_free(d_m1);
+    lcat_cuda_dev_free((float *)scratch);
+    lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
+    lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    return ok;
+}
+
 /* One transformer block on the two streams. All weights for `layer` are
  * loaded here and freed on return, so peak weight memory is one block. */
 static int block_two_stream(const lcat_st_header *h, int layer,
@@ -618,6 +742,20 @@ static int block_two_stream(const lcat_st_header *h, int layer,
 
     /* ---- noise stream ---------------------------------------------------- */
     {
+        /* M8e: try the whole self-attention chain on the device first. */
+        lcat_f32_tensor *kc_d = cache && cache->k[layer].data ? &cache->k[layer]
+                              : (kc_local.data ? &kc_local : NULL);
+        lcat_f32_tensor *vc_d = cache && cache->v[layer].data ? &cache->v[layer]
+                              : (vc_local.data ? &vc_local : NULL);
+        if (dit_dev_enabled() && (!lora || lora->active < 0) &&
+            self_attn_dev(x_noise, noise_len, m_noise, &qw, &qb, &kw, &kb,
+                          &vw, &vb, &ow, &ob, &qn, &kn, pe_noise, kc_d, vc_d,
+                          error, size)) {
+            dump_dit("noise_after_attn", x_noise);
+            goto self_done;
+        }
+    }
+    {
         CALL(lcat_cuda_layernorm_f32(x_noise, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 noise");
         CALL(lcat_cuda_affine_f32(&normed, m_noise[1], m_noise[0], &ada), "adaLN noise");
         dump_dit("n_ada", &ada);
@@ -768,6 +906,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         if (kall.data != kn_out.data) { lcat_f32_free(&kall); lcat_f32_free(&vall); }
         dump_dit("noise_after_attn", x_noise);
 
+self_done:
         /* text cross-attention */
         LOAD("norm3.weight", n3g, 0);  LOAD("norm3.bias", n3b, 0);
         LOAD("cross_attn.q.weight", cqw, 1);  LOAD("cross_attn.q.bias", cqb, 0);

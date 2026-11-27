@@ -2967,6 +2967,20 @@ int lcat_cuda_dev_add(float *dst, const float *src, int64_t n) {
     return 1;
 }
 
+/* In-place 3D RoPE on device-resident q and k ([rows, dim], cos/sin are
+ * [rows, dim] each, back to back in the caller's pe buffer). */
+int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
+                             const float *sin, int64_t rows, int64_t dim,
+                             int has_k) {
+    if (!q || !cos || !sin || rows <= 0 || dim <= 0 || (dim & 1))
+        return set_error_msg("dev_apply_rope: bad arguments");
+    int64_t pairs = rows * (dim / 2);
+    if (pairs > INT_MAX) return set_error_msg("dev_apply_rope: too many pairs");
+    lcat_apply_rope_kernel<<<(int)((pairs + 255) / 256), 256>>>(
+        q, has_k ? k : NULL, cos, sin, (int)pairs, (int)dim, has_k);
+    return 1;
+}
+
 /* Self/cross attention over device-resident [seq, heads, dim] tensors. */
 int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
                             int heads, int dim, int seq, int kv_seq, int causal,

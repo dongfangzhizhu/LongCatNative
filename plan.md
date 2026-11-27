@@ -1161,6 +1161,32 @@
     75.1 s 产出 32×32/10 帧 H.264/AAC MP4；.NET Release 0 warning/0 error。
 ---
 
+## M8i. 设备端 ConvRot → bf16 权重转换（M8e 权重常驻的第一步）
+
+- [x] M8i **ConvRot int8/scales 可在 device 上直接转成 DiT 可用的 bf16 权重**
+  M8e 剩余首项要求「int8 常驻 + 逐 matmul 反量化到 bf16」。完整常驻缓存
+  还需重构 `block_two_stream` 的权重所有权，本次先交付可独立验收的
+  算术/布局基础：
+  - `lcat_cuda.cu/.h` 新增 `lcat_cuda_convrot_dequantize_bf16_dev()` 与
+    主机包装 `lcat_cuda_convrot_dequantize_bf16()`：沿用
+    `lcat_convrot_dequant_kernel` 的 F32 H256 蝶形运算（`scale*1/16`
+    fold 顺序完全一致），只在最终 store 处写 `__nv_bfloat16`，并支持
+    `transpose=1` 输出 `[in,out]` 的 GEMM 布局。device 变体接收常驻的
+    int8/scales 指针、无主机 staging、无同步，后续 GEMM 由流顺序保证可见；
+    CPU-only stub 与 CMake/两套构建脚本同步补齐。
+  - 新增 `native/tests/lcat_convrot_bf16_test.c`：用 512×4096 的确定性
+    int8 权重 + F32 scales，分别走「主机反量化 → 主机转置 → bf16 上传」
+    与新「设备反量化 → bf16 转置输出」，再用同一个
+    `lcat_cuda_dev_linear_wbf16` 计算 128×4096×512 乘积。线性输出
+    **max abs diff = 0.000000e+00**，证明 bf16 位型与旧路径逐位一致。
+  - 回归：`lcat_cuda_test` / `lcat_j5_test` / `lcat_dev_ops_test` 全 PASS；
+    CPU-only 侧 stub 与新测试 `gcc -fsyntax-only` 通过。
+  - **尚未完成**：把 48 层 int8/scales 一次性载入并保持为 device 常驻
+    缓存，再让 `ffn_dev_run` / `cross_attn_dev` / `self_attn_dev` 消费
+    该缓存；这一步会消除每层约 1.07 GB bf16 H2D 与 620 ms 读盘，
+    是 M8e 权重项的最终验收条件。
+---
+
 ## 里程碑依赖
 
 ```
@@ -1244,7 +1270,8 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，up3 占 70%；
 按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）与
 M8e（三条主链已 device 常驻，单层 14.4 → 5.1 s；但离参考的 5.13 s/步还差
-约 47×，剩余首项是权重未常驻：每层 1.07 GB bf16 H2D + 620 ms 读盘）。
+约 47×，剩余首项是权重未常驻：每层 1.07 GB bf16 H2D + 620 ms 读盘；
+**M8i** 已交付设备端 ConvRot→bf16 转换与逐位等价测试，常驻缓存仍未接线）。
 M8e 原第 1 项"tc 注意力两遍扫 key"已由 **M8h** 解决：单遍 flash 默认启用，
 37 440 token 稳态 883.6 → 716.2 ms（19%）；原第 4 项
 "LoRA 生效时三条链全部回退主机路径"已由 **M8f** 解决：LoRA delta 现在在

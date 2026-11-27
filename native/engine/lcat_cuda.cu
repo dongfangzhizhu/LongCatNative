@@ -174,6 +174,48 @@ __global__ void lcat_convrot_dequant_kernel(const int8_t *q, const float *scales
     out[index] = block_values[tid];
 }
 
+/* M8i: dequantise ConvRot weights straight to bf16 in the layout the DiT
+ * device linear layers consume.  The arithmetic is the same F32 butterfly as
+ * lcat_convrot_dequant_kernel; only the final store differs, so the bf16
+ * result matches the old host-dequant -> transpose -> bf16 upload path. */
+__global__ void lcat_convrot_dequant_bf16_kernel(const int8_t *__restrict__ q,
+                                                 const float *__restrict__ scales,
+                                                 int columns, int groups, int rows,
+                                                 int transpose,
+                                                 __nv_bfloat16 *__restrict__ out) {
+    __shared__ float block_values[256];
+    int tid = threadIdx.x;
+    int row = blockIdx.x / groups;
+    int group = blockIdx.x - row * groups;
+    int offset = row * columns + group * 256;
+
+    block_values[tid] = (float)q[offset + tid] * (scales[row] * 0.0625f);
+    __syncthreads();
+
+    const int strides[4] = {1, 4, 16, 64};
+    for (int pass = 0; pass < 4; ++pass) {
+        int stride = strides[pass];
+        int lane = tid % stride;
+        int subgroup = tid / (4 * stride);
+        int base = subgroup * 4 * stride;
+        float x0 = block_values[base + lane];
+        float x1 = block_values[base + stride + lane];
+        float x2 = block_values[base + 2 * stride + lane];
+        float x3 = block_values[base + 3 * stride + lane];
+        float sum = (x0 + x1) + (x2 + x3);
+        __syncthreads();
+        block_values[base + lane] = sum - 2.0f * x3;
+        block_values[base + stride + lane] = sum - 2.0f * x2;
+        block_values[base + 2 * stride + lane] = sum - 2.0f * x1;
+        block_values[base + 3 * stride + lane] = sum - 2.0f * x0;
+        __syncthreads();
+    }
+    int col = group * 256 + tid;
+    size_t index = transpose ? (size_t)col * (size_t)rows + (size_t)row
+                             : (size_t)(row * columns + col);
+    out[index] = __float2bfloat16(block_values[tid]);
+}
+
 int lcat_cuda_convrot_dequantize(const int8_t *q, const float *scales,
                                  uint64_t rows, uint64_t columns, float *out) {
     if (!q || !scales || !out || !rows || !columns || (columns % 256)) return 0;
@@ -235,6 +277,60 @@ int lcat_cuda_convrot_dequantize_device(const int8_t *q, const float *scales,
     *device_out = d_out;
     return 1;
 fail:
+    cudaFree(d_q); cudaFree(d_scales); cudaFree(d_out);
+    return 0;
+}
+
+/* M8i: device-resident int8/scales -> device-resident bf16 weights.  No host
+ * staging and no synchronisation; the following GEMM is stream-ordered. */
+int lcat_cuda_convrot_dequantize_bf16_dev(const int8_t *q, const float *scales,
+                                          uint64_t rows, uint64_t columns,
+                                          int transpose, void **device_out) {
+    if (!device_out) return set_error_msg("convrot_bf16_dev: null output");
+    *device_out = NULL;
+    if (!q || !scales || !rows || !columns || (columns % 256))
+        return set_error_msg("convrot_bf16_dev: bad arguments");
+    uint64_t groups64 = columns / 256;
+    uint64_t blocks64 = rows * groups64;
+    if (groups64 > INT_MAX || blocks64 > INT_MAX)
+        return set_error_msg("convrot_bf16_dev: shape too large");
+
+    __nv_bfloat16 *d_out = NULL;
+    if (!set_cuda_error("cudaMalloc(convrot_bf16_dev)",
+            cudaMalloc((void **)&d_out,
+                       (size_t)(rows * columns) * sizeof(*d_out))))
+        return 0;
+    lcat_convrot_dequant_bf16_kernel<<<(int)blocks64, 256>>>(
+        q, scales, (int)columns, (int)groups64, (int)rows, transpose, d_out);
+    if (!set_cuda_error("convrot_bf16_dev kernel", cudaGetLastError())) {
+        cudaFree(d_out);
+        return 0;
+    }
+    *device_out = d_out;
+    return 1;
+}
+
+/* Host-buffer convenience wrapper used by tests and by the first-stage
+ * weight cache: upload int8/scales once, then dequantise on the device. */
+int lcat_cuda_convrot_dequantize_bf16(const int8_t *q, const float *scales,
+                                      uint64_t rows, uint64_t columns,
+                                      int transpose, void **device_out) {
+    if (!device_out) return set_error_msg("convrot_bf16: null output");
+    *device_out = NULL;
+    if (!q || !scales || !rows || !columns || (columns % 256))
+        return set_error_msg("convrot_bf16: bad arguments");
+    int8_t *d_q = NULL;
+    float *d_scales = NULL;
+    void *d_out = NULL;
+    if (!upload_array(q, (size_t)(rows * columns), &d_q)) return 0;
+    if (!upload_array(scales, (size_t)rows, &d_scales)) goto cleanup;
+    if (!lcat_cuda_convrot_dequantize_bf16_dev(d_q, d_scales, rows, columns,
+                                               transpose, &d_out))
+        goto cleanup;
+    cudaFree(d_q); cudaFree(d_scales);
+    *device_out = d_out;
+    return 1;
+cleanup:
     cudaFree(d_q); cudaFree(d_scales); cudaFree(d_out);
     return 0;
 }

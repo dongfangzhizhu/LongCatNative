@@ -96,6 +96,18 @@ int lcat_cuda_convrot_dequantize_device(const int8_t *quantized,
                                         const float *scales, uint64_t rows,
                                         uint64_t columns, int transpose,
                                         float **device_out);
+/* M8i: dequantise ConvRot int8 weights directly to the bf16 layout consumed
+ * by lcat_cuda_dev_linear_wbf16.  The *_dev variant expects device-resident
+ * q/scales (for a persistent DiT weight cache); the other uploads host
+ * buffers.  Release the returned pointer with lcat_cuda_free_device(). */
+int lcat_cuda_convrot_dequantize_bf16_dev(const int8_t *quantized,
+                                          const float *scales, uint64_t rows,
+                                          uint64_t columns, int transpose,
+                                          void **device_out);
+int lcat_cuda_convrot_dequantize_bf16(const int8_t *quantized,
+                                      const float *scales, uint64_t rows,
+                                      uint64_t columns, int transpose,
+                                      void **device_out);
 void lcat_cuda_free_device(float *device_ptr);
 int lcat_cuda_matmul_f32_device_b(const lcat_f32_tensor *a,
                                   const float *device_b, int b_rows, int b_cols,

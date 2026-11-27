@@ -103,6 +103,18 @@ int lcat_cuda_convrot_dequantize_device(const int8_t *q, const float *scales,
     (void)q; (void)scales; (void)rows; (void)columns; (void)transpose;
     (void)device_out; return 0;
 }
+int lcat_cuda_convrot_dequantize_bf16_dev(const int8_t *q, const float *scales,
+                                          uint64_t rows, uint64_t columns,
+                                          int transpose, void **device_out) {
+    (void)q; (void)scales; (void)rows; (void)columns; (void)transpose;
+    (void)device_out; return 0;
+}
+int lcat_cuda_convrot_dequantize_bf16(const int8_t *q, const float *scales,
+                                      uint64_t rows, uint64_t columns,
+                                      int transpose, void **device_out) {
+    (void)q; (void)scales; (void)rows; (void)columns; (void)transpose;
+    (void)device_out; return 0;
+}
 void lcat_cuda_free_device(float *device_ptr) { (void)device_ptr; }
 int lcat_cuda_matmul_f32_device_b(const lcat_f32_tensor *a,
                                   const float *device_b, int b_rows, int b_cols,

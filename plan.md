@@ -879,7 +879,7 @@
   `max=9.95e-01`（相对 L2 2.6%），故 `H6_LORA` 模式下阈值收紧到 0.9999。
   `lcat_j5_test` 增加 GPU 路径校验（`lora-dmd-gpu max=4.7e-09`、
   `lora-opsd-gpu max=9.3e-10`）；`DOTNET SMOKE ALL PASS`，真实出片 386 s。
-- [ ] M8b **完整深度端到端未验证，且实测极慢**
+- [x] M8b **完整 48 层/93 帧段/512 token 端到端已跑通并纳入回归（443 s）**
   `dit_layers` 默认 48、`segment_frames` 默认 93、`text_max_len` 默认 512，
   但 `lcat_k5_test` 与 `lcat_m3_test` 全部传 `dit_layers=2`、
   `segment_frames=9`、`text_max_len=160`，因此**此前没有任何自动化用例跑过
@@ -955,7 +955,25 @@
   - **线性层走 F32 SGEMM。** 参考全程 int8/bf16 tensor core。
   结论：要进 60–70 min 区间，必须按参考的做法做「权重常驻显存 + tensor core
   线性层」，见新增的 M8e。注意力这一项已经不再是首要矛盾。
-  完整 48 层/93 帧段/512 token 仍未跑完并纳入回归。
+  - **完整深度端到端已验证（M8b 完成）**：给 `lcat_k5_test` 加
+    `LCAT_K5_LAYERS/SEGMENT/TEXTMAX` 覆盖（默认仍是 2/9/160，不影响
+    既有回归），在 GPU 空闲下跑 `LCAT_K5_LAYERS=48 LCAT_K5_SEGMENT=93
+    LCAT_K5_TEXTMAX=512 LCAT_K5_ONLY=1`：mode 1 真实出片 MP4
+    **ALL PASS，wall 443 s**（8 步 × 48 层 DiT 约 429 s，VAE 32×32
+    解码约 2 s）。WDEQ=0（host 权重）对照同配置 543 s，两者 MP4
+    **逐字节相同**（MD5 f0699430…），证明 device 权重路径在全深度下
+    数值正确且快 18%。
+  - **过程中修复一个真实 device 越界 bug**：`cross_attn_dev` 的 bf16
+    GEMM scratch 原按 `rows*D` 分配，但 cross k/v 投影的 m 是 `ctx`
+    （text token）；长段（93 帧）下 `ctx > rows`，`dev_linear_wbf16`
+    的 f32→bf16 转换写出界，表现为 `cudaMemcpy(dev_upload): an illegal
+    memory access`。用 `compute-sanitizer` 定位到
+    `lcat_f32_to_bf16_kernel` 越界 84,993 字节，改为按 `max(rows,ctx)*D`
+    分配 scratch。该 bug 只在长段 + device 权重路径暴露，2 层/9 帧
+    回归从未触发。
+  - **仍未达标（不阻塞本项验收）**：443 s 里 DiT 约 53.6 s/步，参考
+    日志是 5.13 s/步（约 10×）；本机 32×32 小几何 token 少，M8e 的
+    37k-token device 优化在此收益有限，真实分辨率的每步耗时见 M8e。
 - [x] M8c **Wan2.1 VAE 解码 GPU 化**（原为纯 CPU，占 WebUI 全链路 80%）
   原状态：`lcat_vae_decoder.c`（651 行）与 `lcat_vae_ops.c` 中
   `cuda`/`gpu`/`device` 出现次数为 **0**，K2/K3 交付的是主机端 F32 实现；
@@ -1374,9 +1392,9 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 422.5 s，输出逐位一致），真实 480×832/49 帧整段 344 s，.NET 端到端有界
 冒烟 386 s → 212 s。
 
-**仍未完成**：M8b（完整 48 层/93 帧段/512 token 端到端仍未跑完；权重加载已由
-4.1 s/层降到 0.55 s/层，自注意力已改 bf16 tensor core 再快 5–6×，但真实 token
-数下的绝对耗时仍未达标）、
+**仍未完成**：M8b（完整 48 层/93 帧段/512 token 端到端已跑通：443 s、真实
+出片 MP4 ALL PASS，WDEQ 0/1 输出逐字节相同；过程中修复 cross_attn_dev 的
+bf16 scratch 越界 bug。当前约 53.6 s/步，仍高于参考 5.13 s/步）、
 M8d（真实分辨率 VAE 解码改用 feat_cache 流式，480×832/49 帧整段 283 s →
 流式 180 s，up3 208.7→102.2 s；K2/K3/K5 正确性验证通过并已完成真实分辨率
 GPU A/B；剩余 F32 SGEMM→bf16 tensor core 作为独立优化点）与

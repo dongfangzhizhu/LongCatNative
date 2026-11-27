@@ -19,6 +19,22 @@ static int saw_vae_load = 0;
 static int saw_vae_release = 0;
 static int saw_upscale = 0;
 
+/* M8b: full-depth end-to-end probe.  Defaults preserve the small, fast K5
+ * regression; LCAT_K5_LAYERS/SEGMENT/TEXTMAX override the request fields so
+ * the 48-layer / 93-frame / 512-token default pipeline can be measured. */
+static int k5_layers(void) {
+    const char *v = getenv("LCAT_K5_LAYERS");
+    return v && *v ? atoi(v) : 2;
+}
+static int k5_segment(void) {
+    const char *v = getenv("LCAT_K5_SEGMENT");
+    return v && *v ? atoi(v) : 9;
+}
+static int k5_textmax(void) {
+    const char *v = getenv("LCAT_K5_TEXTMAX");
+    return v && *v ? atoi(v) : 160;
+}
+
 static void must(int cond, const char *msg) {
     if (!cond) { fprintf(stderr, "FAIL: %s\n", msg); exit(1); }
 }
@@ -165,9 +181,10 @@ static int run_mode(lcatrt_handle *h, const char *mode, const char *image,
     snprintf(request, sizeof(request),
         "{\"mode\":\"%s\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
         "\"width\":%d,\"height\":%d,\"fps\":%d,\"seed\":42,"
-        "\"segment_frames\":9,\"overlap_frames\":1,\"dit_layers\":2,"
-        "\"text_max_len\":160,\"dry_run\":false,\"output_path\":\"%s\"}",
-        mode, image, audio, W, H, FPS, output);
+        "\"segment_frames\":%d,\"overlap_frames\":1,\"dit_layers\":%d,"
+        "\"text_max_len\":%d,\"dry_run\":false,\"output_path\":\"%s\"}",
+        mode, image, audio, W, H, FPS, k5_segment(), k5_layers(),
+        k5_textmax(), output);
     rc = lcatrt_generate(h, request, &cb, &json);
     if (rc != LCATRT_OK || !json) {
         printf("  %s generate failed rc=%d: %s\n", mode, rc, lcatrt_last_error(h));
@@ -206,9 +223,10 @@ static int run_mode3(lcatrt_handle *h, const char *image,
     snprintf(request, sizeof(request),
         "{\"mode\":\"3\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
         "\"width\":%d,\"height\":%d,\"fps\":%d,\"seed\":42,"
-        "\"segment_frames\":9,\"overlap_frames\":1,\"dit_layers\":2,"
-        "\"text_max_len\":160,\"dry_run\":false,\"output_path\":\"%s\"}",
-        image, audio, W, H, FPS, output);
+        "\"segment_frames\":%d,\"overlap_frames\":1,\"dit_layers\":%d,"
+        "\"text_max_len\":%d,\"dry_run\":false,\"output_path\":\"%s\"}",
+        image, audio, W, H, FPS, k5_segment(), k5_layers(),
+        k5_textmax(), output);
     rc = lcatrt_generate(h, request, &cb, &json);
     if (rc != LCATRT_OK || !json) {
         printf("  mode 3 generate failed rc=%d: %s\n", rc, lcatrt_last_error(h));

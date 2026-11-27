@@ -653,7 +653,13 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
     d_n3b = lcat_cuda_dev_alloc((size_t)D);
     d_qnw = lcat_cuda_dev_alloc((size_t)HD);
     d_knw = lcat_cuda_dev_alloc((size_t)HD);
-    scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)D * 2);
+    /* M8b fix: cross k/v GEMMs use m=ctx (text tokens), which can exceed the
+     * noise rows on long segments.  dev_linear_wbf16 casts the whole m*k input
+     * into `scratch`, so it must hold max(rows,ctx)*D bf16 elements. */
+    {
+        int64_t scratch_rows = rows > ctx ? rows : ctx;
+        scratch = lcat_cuda_dev_alloc_bytes((size_t)scratch_rows * (size_t)D * 2);
+    }
     if (!d_x || !d_fn || !d_cq || !d_qn || !d_att || !d_o || !d_ctx || !d_ck ||
         !d_kn || !d_cv || !d_n3g || !d_n3b || !d_qnw || !d_knw || !scratch) {
         failf(error, size, "cross dev: device OOM");

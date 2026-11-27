@@ -1034,27 +1034,36 @@
   - 新增 `lcat_dev_ops_test`（CMake 目标）：同一 31 200×4096×4096 矩阵乘
     分别走主机往返与 device 常驻，结果 **max abs 0.000e+00、cosine
     1.000000000**（逐位一致），耗时 **390.8 ms → 27.2 ms（14.4×）**。
-  - **FFN 链已改为 device 常驻**（`ffn_dev_run`）：w1/w3 → SwiGLU → w2 →
-    gated residual 整条链只在入口/出口各一次传输（原来每个 chunk 要 9 次）。
-    权重一次性转 bf16 常驻（`dev_weight_bf16`），两个流共用同一份权重。
-    `LCAT_DIT_DEV=0` 可钉住主机路径。
-    实测单层（37 440 token）：`rest` **11 193.9 → 7 372.6 ms（1.52×）**，
-    单层总耗时 **14 440.5 → 10 470.3 ms（1.38×）**，输出 rms
-    19 810.447085 → 19 810.447115（相对差 3e-8），
-    `lcat_dit_align_test` 的 noise pred cosine 仍 0.999999988。
-    注意：device 路径目前只覆盖**无 LoRA** 的情形（LoRA delta 仍在主机端
-    逐模块相加），所以采样阶段（OPSD/DMD adapter 常开）暂时走主机路径。
-  待办（必须做完才能接近参考）：
-  1. 自注意力链（norm1/adaLN/qkv/rmsnorm/rope/attention/o/gated）与
-     交叉注意力链改 device 常驻；自注意力需要 tc 注意力的 device 入参变体
-     （现有 `lcat_cuda_attention_tc_f32` 只收主机张量，退回 F32 核会从
-     0.115 s 变成 2.5 s）；
-  2. LoRA delta 融合到 device（`lcat_lora_delta_cuda` 已经是设备端 GEMM，
-     只需让它把结果累加进同一个输出缓冲，避免每层 21 次额外 613 MB 下载）；
-  3. 权重按名字缓存在显存（bf16 全量 27 GB 放不下，需 int8 常驻 +
-     逐 matmul 反量化到 bf16 分块，参考的 `comfy_kitchen_int8` 就是这条）；
-  4. 重测单层，目标 < 1 s，再对齐参考的 5.13 s/步。
-  预期收益：剩余 `rest` 7.4 s → 约 0.5 s，是当前投入产出最高的一项。
+  - **三条主链已全部 device 常驻**（`LCAT_DIT_DEV=0` 可整体回退主机路径）：
+    - `ffn_dev_run`：w1/w3 → SwiGLU → w2 → gated residual；
+    - `cross_attn_dev`：norm3 → q/k/v → rmsnorm → attention → o → residual；
+    - `self_attn_dev`：norm1 → adaLN → q/k/v → rmsnorm → RoPE →
+      `[cond|noise]` 注意力 → o → gated residual，K/V 拼接改为设备拷贝，
+      注意力走新增的 `lcat_cuda_attention_tc_dev`。
+    新增 device 算子：`dev_add`、`dev_apply_rope`、`dev_alloc_bytes`，
+    以及 `attn_tc_dev_core`（把 tc 注意力拆成 device 入参核心 +
+    两个薄包装，避免自注意力链要么退回 F32 核、要么搬三个 511 MB 算子）。
+  实测 37 440 token 单层（逐层计时，累计）：
+  | 阶段 | 单层耗时 | 相对最初 |
+  |---|---|---|
+  | 起点（F32 全主机） | 14 400 ms | 1.00× |
+  | + FFN 常驻 | 10 470 ms | 1.38× |
+  | + 交叉注意力常驻 | 9 260 ms | 1.55× |
+  | + 自注意力常驻 | **5 055 ms** | **2.85×** |
+  输出 rms 与主机路径完全一致（19 810.447115），
+  `lcat_dit_align_test` 的 noise pred cosine 仍 0.999999988。
+  当前 5 055 ms 的构成：weights（读盘+转置）约 620 ms、
+  tc 注意力约 2 300 ms、其余约 2 100 ms。
+  待办（按投入产出排序）：
+  1. **注意力本身成了最大项**（约 2.3 s/层）。两遍扫 key 的设计让 QK^T 算了
+     两遍，等效只有约 13 TFLOPS；改成单遍 flash（累加器按 corr 重标定）
+     或加大 tile / 减少每 tile 同步，预期降到 ~1.5 s；
+  2. **权重常驻**：每层仍有约 1.07 GB 的 bf16 权重 H2D（bf16 全量 27 GB 放不下
+     24 GB，需 int8 常驻 + 逐 matmul 反量化到 bf16 分块），外加 620 ms 读盘；
+  3. RoPE 的 cos/sin 每层重传 1 GB，应在 forward 层算一次、设备常驻；
+  4. LoRA delta 融合进 device 输出缓冲（现在 LoRA 生效时三条链都会回退到主机
+     路径，采样阶段因此拿不到上述收益）；
+  5. 收敛后重测单层，再对齐参考的 5.13 s/步（48 层）。
 ---
 
 ## 里程碑依赖
@@ -1133,6 +1142,7 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 数下的绝对耗时仍未达标）、
 M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，up3 占 70%；
 按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）与
-M8e（激活值每算子往返 PCIe：单 GEMM 里 upload+download 占 92%、gemm 仅 12 ms，
-单层 `rest` 10.4 s 中约 30 GB 是激活往返；参考整块常驻显存，
-这是当前首要瓶颈，目标 25×）。
+M8e（三条主链已 device 常驻，单层 14.4 → 5.1 s；但离参考的 5.13 s/步还差
+约 47×，剩余项按序为：tc 注意力本身约 2.3 s/层（两遍扫 key 只有约 13 TFLOPS）、
+权重未常驻（每层 1.07 GB bf16 H2D + 620 ms 读盘）、RoPE 的 cos/sin 每层重传
+1 GB、LoRA 生效时三条链全部回退主机路径）。

@@ -279,14 +279,19 @@ int lcat_umt5_encode_text(const char *model_path, const char *text,
         lcat_f32_free(&row);
     }
 
-    LCAT_LOAD("encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight", relw);
+    /* G6d: ComfyUI gives EVERY block its own relative-attention-bias table.
+     * T5Stack builds the blocks with
+     *     relative_attention_bias = ((not relative_attention) or (i == 0))
+     * where relative_attention = (model_type != "umt5"), so for UMT5 that
+     * expression is True for all 24 blocks; T5Attention.forward then calls
+     * compute_bias() whenever self.relative_attention_bias is not None,
+     * overwriting the past_bias handed down from the previous block.
+     * Reusing encoder.block.0's table for every layer was the residual G6b gap. */
     bias = (lcat_f32_tensor *)calloc(1, sizeof(lcat_f32_tensor));
-    if (!bias || !build_relative_bias(&relw, seq, &bias->data,
-                                      error, error_size)) goto cleanup;
+    if (!bias) { failf(error, error_size, "out of memory for relative bias"); goto cleanup; }
     bias->ndim = 3; bias->shape[0] = LCAT_UMT5_HEADS;
     bias->shape[1] = seq; bias->shape[2] = seq;
     dump_tensor("x_in", &x);
-    dump_tensor("past_bias", bias);
 
     for (int layer = 0; layer < LCAT_UMT5_LAYERS; ++layer) {
         char name[256];
@@ -317,6 +322,20 @@ int lcat_umt5_encode_text(const char *model_path, const char *text,
         qv.shape[0] = kv.shape[0] = vv.shape[0] = seq;
         qv.shape[1] = kv.shape[1] = vv.shape[1] = LCAT_UMT5_HEADS;
         qv.shape[2] = kv.shape[2] = vv.shape[2] = LCAT_UMT5_DIM;
+        snprintf(name, sizeof(name),
+                 "encoder.block.%d.layer.0.SelfAttention.relative_attention_bias.weight", layer);
+        LCAT_LOAD(name, relw);
+        free(bias->data);
+        bias->data = NULL;
+        if (!build_relative_bias(&relw, seq, &bias->data, error, error_size)) {
+            lcat_f32_free(&relw); goto cleanup;
+        }
+        lcat_f32_free(&relw);
+        {
+            char dn[32];
+            snprintf(dn, sizeof(dn), "past_bias%02d", layer);
+            dump_tensor(dn, bias);
+        }
         LCAT_CALL(lcat_cuda_attention_bias_f32(&qv, &kv, &vv,
                                                bias->data, mask, &attn));
         if (layer <= 1) {

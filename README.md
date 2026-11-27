@@ -34,8 +34,9 @@ ASP.NET Core WebUI。四种模式的 `Generate(dry_run=false)` 都能产出真�
 > M1 之前需移植的完整算子清单见 [`docs/ENGINE_TODO.md`](docs/ENGINE_TODO.md)；
 > 发布说明与验收清单见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)。
 
-**已知边界**：UMT5 完整 24 层与 ComfyUI 的全局 cosine ≈ 0.156（G6b，单层/首块已对齐，
-深残差 F32 累积尚未收敛）；CPU-only 构建可通过大部分算子与边界测试，但 Whisper 编码
+**已知边界**：UMT5 完整 24 层对 ComfyUI 的全局 cosine 已收敛至 0.999999989
+（24 层逐层 1.000000000；G6c 修 F16 subnormal 解码、G6d 修逐层 relative
+attention bias）；CPU-only 构建可通过大部分算子与边界测试，但 Whisper 编码
 依赖 CUDA kernel，模式 4 与音频相关链路只在 CUDA 构建上运行；模式 4 所需的 68 点、
 BiSeNet jaw mask、底片 latent 以及模式 3 双人 SAM3 文本掩码属于外部预处理边界，
 native 侧只消费版本化缓存。所有边界都会在结果 JSON 中如实声明，不伪造对齐或出片。

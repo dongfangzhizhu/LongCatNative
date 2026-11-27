@@ -112,10 +112,11 @@
   CMake、CUDA/CPU-only 两套构建脚本加入 `lcat_f8_test`；
   CUDA 全量构建 + ops/tokenizer 回归、CPU-only 构建 + smoke/K1 回归通过，
   `LCAT_K5_ONLY=3` 真实出片回归 ALL PASS（10 帧/0.4 s、64×64、27708 bytes）。
-- [!] F9 数值稳定性收敛（见 G6b）：依赖 G6b 的 bit-level 对齐。G6c 修复了
-  F16 subnormal 解码错误后全局 cosine 由 0.156 提升到 0.403，但剩余偏差
-  仍需复刻 ComfyUI 量化 GEMM 的累加行为，未完全收敛；G8 的流式权重路径
-  不改变数值，仅为性能优化。
+- [x] F9 数值稳定性收敛（见 G6b/G6c/G6d）：已随 G6d 收敛。最终 embedding 对
+  ComfyUI cosine **0.999999989**（max 1.575e-04、rmsErr 4.7e-06、refRms
+  3.1e-02），24 层逐层 cosine 均为 1.000000000。历史路径：0.156（F16
+  subnormal bug）→ 0.403（G6c 修复）→ 0.99999999（G6d 逐层 rel bias 修复）。
+  G8 的流式权重路径不改变数值，仅为性能优化。
 
 ## G. M2 — UMT5 文本编码器
 
@@ -127,27 +128,42 @@
 - [x] G7 ABI / .NET / WebUI 集成（B10、C6、D6）
 - [x] G6a bit-level 反量化诊断：原生 `wi_0` 与 ComfyUI 反量化结果
   4194 万元素最大绝对误差 5.96e-07、RMS 误差 3.66e-08 → 权重加载不是偏差来源
-- [!] G6b **数值对齐收敛（阻塞，部分收敛）**：逐元素 embedding/位置 bias 一致、
-  block0 cosine≈1.0、单层注入 cosine≈1.0001。2026-11-27 复诊断：用 encoder
-  重导 `work/umt5_current` 逐块对比 ComfyUI `work/comfy_blocks`：block0
-  cos=1.000000/max=0.105，block1 cos=0.997676，block23 cos=0.648110，最终
-  embedding cos=0.156329；注入实验（native block1 → ComfyUI block2）cos≈1.0001，
-  TF32 on/off 参考 0.156329/0.156336，注意力改 double+expf 差异 <1e-6 后回退。
-  旧结论把残余差异归因于 q/k/v GEMM 累加顺序被 24 层残差放大，"必须逐 bit
-  复刻 cuBLAS/PyTorch kernel，独立引擎做不到"。**G6c 证伪了其中的关键前提**：
-  真因之一是 `lcat_tensor.c` 的 `half_to_float()` 对 F16 subnormal 使用了
-  错误的偏置指数（127-shift 应为 113-shift），把每个次正规数放大 2^14 倍。
-  UMT5 的 layer_norm 权重在固定列含 0x0197 等值（真值 2.43e-05 被解成 0.397），
-  24 层逐层污染并被残差链累积。修复后全局 cosine 0.156 → 0.403
-  （`work/g6b_fixed/final_emb.bin` vs `work/umt5_comfy.bin` 前 64 行，
-  max=1.086 rmsErr=0.0385 refRms=0.0315），逐层验证：norm1/q1/k1/v1 对
-  float64 独立重算 cos≥0.99999999（q max 6.3e-05），attention cos=1.0
-  （max 1.2e-06），FFN cos=1.0（max 3.2e-04）；即单层算子已全部正确。
-  残余 ~0.4 的 gap 来自 ComfyUI int8_convrot 量化 GEMM 自身的低精度累加
-  （从 ComfyUI block0 出发用纯 float64 算完整 layer1 也只得 cos 0.997672，
-  说明参考侧每层本就带 ~0.2% 量化噪声）。要完全收敛需在原生 GEMM 中复刻
-  comfy_kitchen 量化核的累加行为，非简单精度可解决。此项保留 `[!]`，
-  不冒充完成；G6c 记录已修复的真实 bug。
+- [x] G6b **数值对齐收敛（已收敛）**：最终 embedding 对 ComfyUI
+  cosine=0.999999989、max=1.575e-04、rmsErr=4.7e-06（refRms 3.1e-02），
+  24 层逐层 cosine 全部 1.000000000。收敛过程留下两条被证伪的旧结论，
+  记录如下以免后人重走：
+  (1) 曾归因于「q/k/v GEMM 累加顺序被 24 层残差放大，必须逐 bit 复刻
+  cuBLAS/PyTorch kernel」——G6c 用 F16 subnormal 解码 bug 证伪；
+  (2) 曾归因于「ComfyUI int8_convrot 量化 GEMM 自身的低精度累加（每层
+  ~0.2% 量化噪声）」——G6d 用逐算子真值证伪。**真因是 G6d 的逐层
+  relative attention bias**。
+- [x] G6d **逐层 relative attention bias（G6b 真因，已修复）**
+  重新用 nn.Module forward hook 抓 ComfyUI `encoder.block.1` 逐算子真值
+  （`work/g6b_truth/`：ln1/q/k/v/o/ln2/wi0/wi1/wo 各 512×D），在 float64 下
+  逐段复算，定位到**唯一**偏离环节是 attention：
+  - RMSNorm、`q/k/v`、`wi_0/wi_1`、`wo` 与真值 cosine=1.000000000、
+    max 6.6e-07…1.9e-06 —— 即「I8 ConvRot 反量化 + 普通 F32 GEMM」就是
+    ComfyUI 的真实算术，**不存在 int8 激活量化、也不存在 fp16 中间态**
+    （实测激活 512×4096 中仅 0.02% 可被 binary16 精确表示，且
+    `T5.forward` 用 `out_dtype=kwargs.get("dtype", torch.float32)` 取 fp32）。
+    据此推翻 G6b 里「需复刻 comfy_kitchen 量化核累加」的判断。
+  - attention 单独复算只得 cos=0.998529（max 487）。根因：`t5.py` 的
+    `T5Stack` 传 `relative_attention_bias=((not relative_attention) or (i == 0))`，
+    而 `relative_attention = (model_type != "umt5")`，UMT5 下该式对**全部
+    24 层**为真；`T5Attention.forward` 只要该模块存在就调 `compute_bias()`
+    覆盖上一层传下来的 `past_bias`。**原生引擎只加载
+    `encoder.block.0...relative_attention_bias.weight` 并 24 层复用**，
+    这是残余 gap 的真因。改用 block 1 自己的表后 attention cos 立刻
+    1.000000000（max 5.7e-04）；logit 缩放仍为 1（`k*sqrt(4096/64)` 与
+    SDPA 的 `1/sqrt(64)` 相消），padding mask 必须保留。
+  修复：`lcat_umt5.c` 把 rel bias 的加载/构建移入层循环，每层读
+  `encoder.block.%d.layer.0.SelfAttention.relative_attention_bias.weight`
+  并重建 `[heads, seq, seq]`；`past_bias` dump 改为逐层 `past_bias%02d`。
+  验证：24 层逐层 cosine 全部 1.000000000（绝对误差随 ComfyUI 残差流
+  增长而增大，rmsErr 从 2.3e-03 到 1.1e-01，相对误差恒 ~1e-5，属 F32
+  累加顺序差异）；最终 embedding cosine 0.402580 → 0.999999989。
+  `lcat_umt5_test` 增加 golden 回归：内嵌 ComfyUI 参考的 8×64=512 个
+  浮点值，要求 cosine ≥ 0.999（共享表的旧代码只得 0.303620，必定失败）。
 - [x] G6c **F16 subnormal 解码 bug（G6b 真因之一，已修复）**
   定位并修复 `native/engine/lcat_tensor.c` 的 `half_to_float()`：`exp==0` 且
   `mant!=0`（次正规数）分支把 F32 偏置指数写成 `exp - shift + 127`，正确值
@@ -868,10 +884,14 @@ cosine=1.0、RGB24 逐字节对齐）、L5b 的 MuseTalk Whisper tiny 编码器�
 真实 MP4（512×512 H.264/AAC/10 帧）、M3 的四模式回归（逐模式 ffprobe
 校验 codec/尺寸/帧数/时长）、M4 的发布说明/验收清单与 G8 编码加速
 （196 s → 5.17 s）均已验证。L5 父任务已关闭，WebUI 默认真实出片。
-剩余质量项 G6b 与依赖它的 F9 仍标记为 `[!]`：G6c 定位并修复了
-`half_to_float()` 的 F16 subnormal 解码 bug（2^14 倍放大，污染 24 层
-layer_norm），全局 cosine 由 0.156 提升到 0.403（`lcat_g6b_test` 41 个
-subnormal 全 PASS）。逐层 float64 独立重算确认 attention/FFN/norm/qkv
-单层算子全部正确（cos≥0.99999999）；残余 ~0.4 gap 来自 ComfyUI
-int8_convrot 量化 GEMM 自身的低精度累加，需复刻其量化核累加行为才能完全
-收敛。`docs/RELEASE_NOTES.md` 验收清单保留为未完成，不冒充收敛。
+数值对齐质量项 G6b 与依赖它的 F9 已关闭。收敛由两次真实 bug 修复构成：
+G6c 修正 `half_to_float()` 的 F16 subnormal 偏置指数（127-shift 应为
+113-shift，2^14 倍放大，污染 24 层 layer_norm），全局 cosine 0.156 → 0.403
+（`lcat_g6b_test` 41 个 subnormal 全 PASS）；G6d 用 nn.Module hook 抓取
+ComfyUI `encoder.block.1` 逐算子真值并逐段 float64 复算，证明
+「I8 ConvRot 反量化 + F32 GEMM」就是 ComfyUI 的真实算术（q/k/v/wi0/wi1/wo
+全部 cosine=1.000000000），唯一偏离的 attention 源于**每个 block 有独立的
+relative attention bias**，而原生引擎 24 层复用了 block 0 的表。改为逐层
+加载后，24 层 cosine 全部 1.000000000，最终 embedding cosine
+**0.999999989**（max 1.575e-04）。`lcat_umt5_test` 已内嵌 ComfyUI 参考切片
+做 golden 回归（阈值 0.999）。`docs/RELEASE_NOTES.md` 验收清单同步更新。

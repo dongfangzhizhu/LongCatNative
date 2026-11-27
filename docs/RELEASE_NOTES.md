@@ -82,6 +82,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | L5b Whisper tiny | hidden/final/prompts cosine 均 1.0 |
 | L5c face blend | blend diff>1=0，resize 最大差 2 |
 | G6c F16 subnormal | 202752 元素 / 41 subnormal / 0 bad；修复后 UMT5 cosine 0.156→0.403 |
+| G6d 逐层 rel bias | 24 层逐层 cosine 1.000000000；最终 embedding cosine 0.999999989（max 1.575e-04） |
 
 ## 5. 平台与集成验证
 
@@ -103,20 +104,29 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 
 ## 6. 已知边界与未收敛项（非验收通过项）
 
-1. **G6b（阻塞，部分收敛）**：UMT5 完整 24 层自由传播与 ComfyUI 的全局 cosine
-   原为 ≈ 0.156。G6c 定位并修复了一个真实 bug：`lcat_tensor.c` 的
-   `half_to_float()` 把 F16 次正规数放大 2^14 倍（偏置指数 127-shift 应为
-   113-shift），污染 UMT5 24 层 layer_norm 权重（全模型 41 个 subnormal）。
-   修复后全局 cosine 提升为 **0.402580**（`lcat_g6b_test` 202752 元素 / 41
-   subnormal / 0 bad ALL PASS）。逐层用 float64 独立重算验证：attention
-   cos=1.0（max 1.2e-06）、FFN cos=1.0（max 3.2e-04）、norm/q/k/v cos≥0.99999999，
-   即单层算子全部正确。残余 ~0.4 gap 来自 ComfyUI int8_convrot 量化 GEMM
-   自身的低精度累加（从 ComfyUI block0 出发用纯 float64 算完整 layer1 也只得
-   cos 0.997672，说明参考侧每层自带 ~0.2% 量化噪声）；要完全收敛需在原生
-   GEMM 复刻 comfy_kitchen 量化核的累加行为。H6 已确认与 DiT 计算图无关。
-   **该偏差仍影响最终 conditioning 的逐元素一致性，未标记为验收通过**。
-2. **F9**：数值稳定性收敛依赖 G6b；G6c 修复 F16 bug 后部分收敛，仍未完全收敛；
-   G8 编码性能已优化至 5.17 s（见下节），不再是未收敛项。
+1. **G6b / F9（已收敛，不再是边界项）**：UMT5 完整 24 层自由传播对 ComfyUI 的
+   全局 cosine 现为 **0.999999989**（max 1.575e-04、rmsErr 4.7e-06、refRms
+   3.1e-02），24 层逐层 cosine 全部 1.000000000。收敛由两次真实 bug 修复构成。
+   G6c 修正 `lcat_tensor.c` 的 `half_to_float()`：F16 次正规数偏置指数
+   `127-shift` 应为 `113-shift`，此前把每个次正规数放大 2^14 倍，污染 UMT5
+   24 层 layer_norm 权重（全模型 41 个 subnormal），cosine 0.156 → 0.402580。
+   G6d 重做参考采集（nn.Module forward hook 抓 `encoder.block.1` 的
+   ln1/q/k/v/o/ln2/wi0/wi1/wo 真值），在 float64 下逐段复算，得到两个结论：
+   (a) 「I8 ConvRot 反量化 + 普通 F32 GEMM」**就是** ComfyUI 的真实算术——
+   q/k/v/wi0/wi1/wo 与真值 cosine=1.000000000、max 6.6e-07…1.9e-06，因此
+   不存在 int8 激活量化噪声，也不存在 fp16 中间态（激活仅 0.02% 可被
+   binary16 精确表示；`T5.forward` 以 `out_dtype=kwargs.get("dtype",
+   torch.float32)` 取 fp32）。此前「需复刻 comfy_kitchen 量化核累加」的
+   判断被证伪。(b) 唯一偏离环节是 attention（cos 0.998529）：`t5.py` 的
+   `T5Stack` 传 `relative_attention_bias=((not relative_attention) or (i==0))`，
+   而 `relative_attention=(model_type != "umt5")`，UMT5 下该式对**全部 24 层**
+   为真，`T5Attention.forward` 会覆盖上一层传下的 `past_bias`；原生引擎此前
+   只加载 `encoder.block.0` 的表并 24 层复用。改为逐层加载后 attention
+   cos 立即 1.000000000（max 5.7e-04）。注意 logit 缩放仍为 1
+   （`k*sqrt(4096/64)` 与 SDPA 的 `1/sqrt(64)` 相消），padding mask 必须保留。
+   `lcat_umt5_test` 已内嵌 ComfyUI 参考切片（8×64=512 个浮点值）做 golden
+   回归，要求 cosine ≥ 0.999；共享表的旧代码只得 0.303620，必定失败。
+2. **F9**：随 G6b/G6d 收敛而关闭，见上一条。
 3. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
    仓库外脚本产出 `LCFACE1` 缓存；模式 3 双人 SAM3 文本掩码由外部检测器产出，
    native 端只消费 mask，不声称实现检测器。
@@ -140,9 +150,10 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 - [x] WebUI 默认真实出片，dry-run 可显式开启
 - [x] 外部预处理边界在请求/结果 JSON 与错误路径中明确声明
 - [x] `plan.md` 逐任务状态与验证记录先于 git commit 更新
-- [ ] G6b UMT5 完整 24 层数值收敛（`[!]` 阻塞，G6c 修复 F16 subnormal bug 后 cosine 0.156→0.403，仍未完全收敛，见第 6 节）
+- [x] G6b UMT5 完整 24 层数值收敛（cosine 0.999999989、24 层逐层 1.000000000；G6c 修 F16 subnormal、G6d 修逐层 rel bias，见第 6 节）
+- [x] G6d 逐层 relative attention bias（attention cos 0.998529→1.000000000，`lcat_umt5_test` golden 回归阈值 0.999）
 - [x] G8 编码性能优化至 < 10 s（实测 5.17 s，输出逐项一致）
-- [ ] F9 数值稳定性收敛（`[!]` 依赖 G6b）
+- [x] F9 数值稳定性收敛（随 G6b/G6d 关闭）
 
 ## 8. 复现命令
 

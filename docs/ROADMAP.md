@@ -91,8 +91,9 @@
 - [x] M1 基础算子与 convrot 反量化
 - [x] M1.5 CUDA 算子层（GPU↔CPU 数值对齐实测通过）
 - [x] M2a UMT5 SentencePiece tokenizer（中英文 token ID 与参考实现一致）
-- [~] M2 UMT5 transformer forward（已可运行并接入出片；完整 24 层全局对齐仍未收敛，
-  见下方「M2 对齐现状」与 `plan.md` G6b）
+- [x] M2 UMT5 transformer forward（完整 24 层对 ComfyUI 全局 cosine 0.999999989，
+  逐层 1.000000000；G6c 修 F16 subnormal、G6d 修逐层 rel bias，
+  见下方「M2 对齐现状」与 `plan.md` G6b/G6c/G6d）
 - [x] M3 DiT（48 层双流 + 音频 cross-attn + 单步 noise pred 对齐）
 - [x] M4 音频（Whisper large-v3 / 50 fps tiny / MultiTalk 投影 / 双人 concat）
 - [x] M5 采样（OPSD4 + DMD4 + sigma 逐步日志 + rank128 LoRA 模块表）
@@ -102,23 +103,25 @@
 对应逐任务验证记录与剩余质量缺口见 `plan.md`；发布说明与验收清单见
 `docs/RELEASE_NOTES.md`。
 
-## M2 对齐现状（2026-11-25）
+## M2 对齐现状（2026-11-27 收敛）
 
 `native/engine/lcat_umt5.c` 已实现 24 层 UMT5-XXL forward：ConvRot 权重逐层反量化、
-T5 RMSNorm、无缩放自注意力 + relative position bias、gated GELU FFN、padding mask，
-输出 `[1,512,4096]`。ABI 新增 `lcatrt_encode_text`，.NET `LcatRuntime.EncodeText` 与
-WebUI `POST /api/text/encode` 已接通。
+T5 RMSNorm、无缩放自注意力 + **逐层** relative position bias、gated GELU FFN、
+padding mask，输出 `[1,512,4096]`。ABI 新增 `lcatrt_encode_text`，.NET
+`LcatRuntime.EncodeText` 与 WebUI `POST /api/text/encode` 已接通。
 
-逐层数值核对（真实 5.3 GB 权重）：
+逐层数值核对（真实 5.3 GB 权重，逐算子真值由 nn.Module forward hook 抓取）：
 
 - token embedding 与参考逐行 cosine = 1.0；
-- 相对位置 bias 数组逐元素完全一致；
-- block 0 输出 cosine ≈ 1.0000（max abs err ≈ 0.1）；
-- 用原生 block 1 输出**强制注入** ComfyUI block 2 时，cosine ≈ 1.0001
-  → 单层算子实现正确；
-- 但完整 24 层自由传播后，最终 embedding 与 ComfyUI 全局 cosine ≈ 0.156。
+- RMSNorm / `q` / `k` / `v` / `wi_0` / `wi_1` / `wo` 对 ComfyUI 逐算子真值
+  cosine = 1.000000000，max abs err 6.6e-07…1.9e-06
+  → **「I8 ConvRot 反量化 + 普通 F32 GEMM」就是参考侧的真实算术**；
+- 24 层逐层输出 cosine 全部 1.000000000（绝对误差随残差流增长，相对误差 ~1e-5）；
+- 最终 embedding 对 ComfyUI 全局 cosine **0.999999989**（max 1.575e-04）。
 
-结论：差异来自每层 F32 舍入在深残差流中的累积/放大，不是结构错误。
-在接入 DiT 之前仍需进一步做数值稳定性收敛（候选：与参考同序的 Hadamard 乘法、
-FP64 累加或导出参考反量化权重做 bit-level 对齐）。**M2 暂标记为部分完成，
-不把其输出当作已验证 conditioning 使用。**
+历史路径：0.156（F16 subnormal 解码 bug，G6c 修复）→ 0.403 → 0.99999999
+（逐层 relative attention bias，G6d 修复）。此前「差异来自 F32 舍入累积、
+需 FP64 累加或 bit-level 复刻」的结论已被证伪：参考侧没有 int8 激活量化、
+也没有 fp16 中间态，偏差完全由两个确定性 bug 造成。`lcat_umt5_test` 已内嵌
+ComfyUI 参考切片做 golden 回归（阈值 0.999）。**M2 标记为完成，其输出可作为
+已验证 conditioning 使用。**

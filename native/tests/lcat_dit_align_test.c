@@ -93,11 +93,16 @@ int main(int argc, char **argv) {
     const size_t n_ctx = (size_t)CTX_TOKENS * DIM;
     const size_t n_ref = 16 * (T_FRAMES - TC_FRAMES) * LAT_H * LAT_W;
 
+    const char *lora_kind = getenv("H6_LORA");
+    int lora_on = lora_kind && *lora_kind;
+
     float *x_data = read_f32(dir, "x", n_x);
     float *cond_data = read_f32(dir, "cond", n_cond);
     float *ctx_data = read_f32(dir, "context", n_ctx);
     float *sigma_data = read_f32(dir, "sigma", 1);
-    float *ref_data = read_f32(dir, "noise_ref", n_ref);
+    /* reference_dit_lora.py writes noise_ref_lora.bin (base + bypass LoRA). */
+    float *ref_data = read_f32(dir, lora_on ? "noise_ref_lora" : "noise_ref",
+                               n_ref);
     float *te_data = read_f32(dir, "time_emb", 2 * LCAT_DIT_ADALN);
     if (!x_data || !cond_data || !ctx_data || !sigma_data || !ref_data ||
         !te_data) return 1;
@@ -129,8 +134,39 @@ int main(int argc, char **argv) {
     opts.ffn_chunk = 8192;
 
     char error[1024];
+
+    /* M8a: optional bypass LoRA, matching ComfyUI's LoraLoaderBypassModelOnly
+     * workflow. H6_LORA=dmd|opsd selects the adapter; the reference script
+     * applies the same adapter at strength 1.0. */
+    lcat_lora_ctx lora_ctx;
+    memset(&lora_ctx, 0, sizeof(lora_ctx));
+    if (lora_on) {
+        const char *dmd = getenv("H6_LORA_DMD");
+        if (!dmd || !*dmd)
+            dmd = "C:/AI_Models/LongCat/loras/"
+                  "longcat-avatar-1.6_dmd_lora_rank128_bf16.safetensors";
+        const char *opsd = getenv("H6_LORA_OPSD");
+        if (!opsd || !*opsd)
+            opsd = "C:/AI_Models/LongCat/loras/"
+                   "longcat-avatar-1.6_opsd_lora_rank128_bf16.safetensors";
+        if (!lcat_lora_init(&lora_ctx, dmd, opsd, error, sizeof(error))) {
+            printf("FAIL lora_init: %s\n", error);
+            return 1;
+        }
+        lcat_lora_adapter_id id = !strcmp(lora_kind, "opsd")
+                                      ? LCAT_LORA_OPSD : LCAT_LORA_DMD;
+        if (!lcat_lora_set_active(&lora_ctx, id, 1.0f, error, sizeof(error))) {
+            printf("FAIL lora_set_active: %s\n", error);
+            lcat_lora_free(&lora_ctx);
+            return 1;
+        }
+        opts.lora = &lora_ctx;
+        printf("  lora: %s strength 1.0\n", lora_kind);
+    }
+
     int ok = lcat_dit_forward(model, &x, sigma_data[0], &ctx, &cond, NULL,
                               &opts, &out, error, sizeof(error));
+    if (lora_on) lcat_lora_free(&lora_ctx);
     if (!ok) {
         printf("FAIL forward: %s\n", error);
         return 1;
@@ -176,8 +212,13 @@ int main(int argc, char **argv) {
 
     /* F32 GEMM accumulation in a 48-layer stack is the known source of small
      * drift. The one-layer reference must already agree to 2% of ref RMS and
-     * cosine 0.999; deeper runs are diagnostic (H6_LAYERS>1). */
-    int pass = finite && cosine > 0.999 && max_abs < 0.02 * rms_ref;
+     * cosine 0.999; deeper runs are diagnostic (H6_LAYERS>1).
+     *
+     * With H6_LORA the bar tightens to 0.9999: dropping the adapter entirely
+     * still scores 0.999803 against the LoRA reference (2.6% relative L2), so
+     * the base threshold alone could not tell the two apart. */
+    double min_cos = lora_on ? 0.9999 : 0.999;
+    int pass = finite && cosine > min_cos && max_abs < 0.02 * rms_ref;
     lcat_f32_free(&out);
     /* lcat_f32_free owns the buffers handed to init_tensor; only the
      * scratch reads with no owning tensor need an explicit free. */

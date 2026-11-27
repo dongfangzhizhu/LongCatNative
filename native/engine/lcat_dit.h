@@ -9,6 +9,7 @@
 
 #include "lcat_tensor.h"
 #include "lcat_sol_attn.h"
+#include "lcat_lora.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -86,6 +87,10 @@ typedef struct {
     /* L1: mode 2 block-sparse noise self-attention. NULL keeps dense
      * attention. The caller owns the options struct for the whole run. */
     const lcat_sol_attn_options *sol_attn;
+    /* M8a: rank-128 bypass LoRA (DMD/OPSD). NULL, or a context whose `active`
+     * is -1, keeps the base weights. The caller switches the active adapter
+     * between the OPSD and DMD sampling stages; nothing is reloaded. */
+    const lcat_lora_ctx *lora;
 } lcat_dit_options;
 
 /* Full LongCat DiT forward (single batch item, B=1).

@@ -109,7 +109,6 @@ cJSON *lcat_engine_selftest(void) {
 static const char *kModes12Todo =
     "["
     "{\"op\":\"wan_vae_encode\",\"why\":\"reference frame uses a downsampled-image latent approximation; VAE encoder port pending\"},"
-    "{\"op\":\"lora_bypass\",\"why\":\"rank128 module tables and the bypass delta kernel are verified in isolation (J5, lora-dmd max=2.8e-09) but the DiT forward does not apply them yet, so sampling runs on the base weights; use_bypass_lora is echoed into the plan only\"},"
     "{\"op\":\"sol_attn_exact_token_aug\",\"why\":\"block-sparse sol_attn is live; F32 token_aug uses whole-block routing while the compiled INT8 kernel uses per-row histogram bins\"},"
     "{\"op\":\"whisper_long_audio\",\"why\":\"audio conditioning is capped at one 30 s Whisper window\"},"
     "{\"op\":\"sam3_text_detector\",\"why\":\"SAM3 text-prompt segmentation is an external preprocessing boundary; native dual-speaker path consumes generated mask_1_path/mask_2_path\"}"

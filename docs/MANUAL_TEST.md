@@ -40,12 +40,16 @@ C/CUDA 引擎实现，经 .NET P/Invoke 暴露，WebUI 只是它的前端：
 
 1. 画面与口型的观感质量、不同人脸与音频的鲁棒性、长音频分段、以及完整 48 层在
    480×832 长片段下的显存换入换出稳定性。
-2. **LoRA 增量尚未挂到 DiT 前向**。`lcat_lora_delta()` 的 bypass 增量本身已在
-   `lcat_j5_test` 中与参考对齐（`lora-dmd max=2.8e-09`），但 `lcat_dit_full.c`
-   没有调用它，`use_bypass_lora` 目前只被写进计划/结果 JSON。也就是说四种模式
-   的采样实际跑在**基模权重**上，与 ComfyUI 工作流（OPSD4→DMD4 + rank128 LoRA）
-   不完全等价。结果 JSON 的 `todo` 数组里 `lora_bypass` 一条如实声明了这一点。
+2. **完整深度（48 层 / 93 帧段 / 512 token）不可用**，见第 6 节实测表；
+   另见 `plan.md` M8b（DiT 每步每层重新反量化+上传）与 M8c（Wan2.1 VAE
+   解码仍是纯 CPU，是 80% 耗时所在）。
 3. 自动化只能证明"结构正确、数值对齐、能出合法 MP4"，不能证明"好看、像参考"。
+
+**已补齐的一项（此前列为边界，现已实现）**：rank128 DMD/OPSD LoRA 已按
+ComfyUI 的 `LoraLoaderBypassModelOnly` 语义注入 DiT 前向——9 类投影逐层加
+`up(down(x))*alpha/rank`，采样时 OPSD 4 步用 OPSD、DMD 4 步用 DMD。
+单层单步对 ComfyUI 参考 cosine **0.999999988**。`use_bypass_lora=false`
+可显式关掉；默认 `true` 时若 LoRA 文件缺失会在生成前报错而不是静默降级。
 
 ## 2. 前置条件
 

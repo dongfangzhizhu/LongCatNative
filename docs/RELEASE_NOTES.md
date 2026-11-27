@@ -83,6 +83,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | L5c face blend | blend diff>1=0，resize 最大差 2 |
 | G6c F16 subnormal | 202752 元素 / 41 subnormal / 0 bad；修复后 UMT5 cosine 0.156→0.403 |
 | G6d 逐层 rel bias | 24 层逐层 cosine 1.000000000；最终 embedding cosine 0.999999989（max 1.575e-04） |
+| M8a DiT + LoRA | 单层单步 noise pred cosine 0.999999988（DMD max 5.9e-03 / OPSD max 6.0e-03）；忽略 LoRA 只得 0.999803、max 9.95e-01 |
 
 ## 5. 平台与集成验证
 
@@ -127,15 +128,34 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
    `lcat_umt5_test` 已内嵌 ComfyUI 参考切片（8×64=512 个浮点值）做 golden
    回归，要求 cosine ≥ 0.999；共享表的旧代码只得 0.303620，必定失败。
 2. **F9**：随 G6b/G6d 收敛而关闭，见上一条。
-3. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
+3. **M8a LoRA（已实现，不再是边界项）**：DiT 前向现按 ComfyUI 的
+   `LoraLoaderBypassModelOnly` 语义注入 rank128 DMD/OPSD LoRA——9 类投影
+   （self_attn q/k/v/o、cross_attn q/k/v、ffn w1/w2/w3）逐层加
+   `up(down(x))*strength*alpha/rank`，`cross_attn.o` 因不在 LoRA 表中
+   （文件恰为 48×9×3=1440 个 tensor）保持基模。采样时按阶段切换 adapter：
+   OPSD 4 步用 OPSD、DMD 4 步用 DMD，基模权重从不重载。
+   单层单步对 ComfyUI 参考 cosine **0.999999988**（DMD max 5.9e-03、
+   OPSD max 6.0e-03），与不带 LoRA 的基线同量级。仍为 F32 计算。
+4. **M8b 完整深度未验证且实测极慢**：`dit_layers` 默认 48、`segment_frames`
+   93、`text_max_len` 512，但所有自动化用例都传 2/9/160。以默认值实测
+   32×32、0.4 s 音频跑 54 min 27 s 仍未出片（进程持续推进，非死锁）。
+   DiT 15.9 GB int8 在 24 GB 卡上按层换入换出，当前每步每层都重新反量化 +
+   上传权重；cond 流 K/V 缓存已实现但**生产路径尚未启用**（`k5_predict`
+   未设 `opts.cond_cache`），每步都重算 cond 流。
+5. **M8c Wan2.1 VAE 解码是纯 CPU 实现**：`lcat_vae_decoder.c` /
+   `lcat_vae_ops.c` 零 CUDA 调用。64×64 单段解码 7 min 03 s，占 WebUI
+   全链路 1046 s 的约 80%；耗时随像素线性增长，480×832 相比 64×64 是
+   97.5 倍像素，据此单段解码 >10 h。对照模式 4 的 `lcat_sd_vae.c`
+   在 512×512×10 帧只需数分钟。**真实分辨率因此从未被验证过。**
+6. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
    仓库外脚本产出 `LCFACE1` 缓存；模式 3 双人 SAM3 文本掩码由外部检测器产出，
    native 端只消费 mask，不声称实现检测器。
-4. **近似实现**：模式 1/2/3 结果 JSON 如实标注 VAE encoder 近似、LoRA delta 与
+7. **近似实现**：模式 1/2/3 结果 JSON 如实标注 VAE encoder 近似与
    sol_attn 编译核的 F32 近似；MuseTalk/SD-VAE/RealESRGAN 当前为 F32，未启用
    FP16 tensor-core 与批量流式管道。
-5. **显存规划**：K6 的 `vram_plan` 按权重文件大小与文档化运行时张力估算，
+8. **显存规划**：K6 的 `vram_plan` 按权重文件大小与文档化运行时张力估算，
    非实时 allocator 计数；实测 4090 上换入换出后峰值驻留估算 17282 MB < 24564 MB。
-6. **回归规模**：端到端测试为 0.4 s / 10 帧小样本，用于验证链路与封装正确性，
+9. **回归规模**：端到端测试为 0.4 s / 10 帧小样本，用于验证链路与封装正确性，
    不等价于长视频质量或吞吐验收。
 
 ## 7. 最终验收清单

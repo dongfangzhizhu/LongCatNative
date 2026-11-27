@@ -78,6 +78,16 @@ int  lcat_lora_delta(const lcat_lora_ctx *ctx, int layer,
                      const lcat_f32_tensor *x, lcat_f32_tensor *delta,
                      char *error, size_t error_size);
 
+/* M8a: same delta, evaluated with F32 GEMM on the device.  The host version
+ * above accumulates in double so it stays bit-comparable with the J5
+ * reference; the DiT forward needs the throughput instead, and its inputs are
+ * already F32 activations.  Both apply the identical
+ * strength*alpha/rank scaling. */
+int  lcat_lora_delta_cuda(const lcat_lora_ctx *ctx, int layer,
+                          lcat_lora_module_id module,
+                          const lcat_f32_tensor *x, lcat_f32_tensor *delta,
+                          char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

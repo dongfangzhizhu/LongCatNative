@@ -1,5 +1,6 @@
 /* J5: rank-128 LoRA module table with ComfyUI bypass semantics. */
 #include "lcat_lora.h"
+#include "lcat_cuda.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -275,4 +276,53 @@ int lcat_lora_delta(const lcat_lora_ctx *ctx, int layer,
     delta->shape[1] = (int64_t)out_dim;
     delta->data = out;
     return 1;
+}
+
+int lcat_lora_delta_cuda(const lcat_lora_ctx *ctx, int layer,
+                         lcat_lora_module_id module,
+                         const lcat_f32_tensor *x, lcat_f32_tensor *delta,
+                         char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
+    if (!m || !x || !x->data || !delta || x->ndim != 2 ||
+        x->shape[1] != (int64_t)m->in_dim) {
+        failf(error, error_size, "lora_delta_cuda: bad arguments");
+        return 0;
+    }
+
+    char dn[256], un[256];
+    snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
+    snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
+    const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    lcat_f32_tensor down = {0}, up = {0}, down_t = {0}, up_t = {0};
+    lcat_f32_tensor hidden = {0}, prod = {0};
+    int ok = 0;
+    if (!lcat_st_read_f32(&a->header, dn, &down, error, error_size) ||
+        !lcat_st_read_f32(&a->header, un, &up, error, error_size))
+        goto cleanup;
+    /* PyTorch keeps lora_down as [rank,in] and lora_up as [out,rank]; the
+     * GEMM wants [in,rank] and [rank,out]. */
+    if (!lcat_f32_transpose(&down, &down_t) ||
+        !lcat_f32_transpose(&up, &up_t)) {
+        failf(error, error_size, "lora_delta_cuda: transpose failed");
+        goto cleanup;
+    }
+    if (!lcat_cuda_matmul_f32(x, &down_t, &hidden) ||
+        !lcat_cuda_matmul_f32(&hidden, &up_t, &prod)) {
+        failf(error, error_size, "lora_delta_cuda: %s", lcat_cuda_last_error());
+        goto cleanup;
+    }
+    {
+        float scale = ctx->strength * (m->alpha / (float)m->rank);
+        size_t n = (size_t)prod.shape[0] * (size_t)prod.shape[1];
+        for (size_t i = 0; i < n; ++i) prod.data[i] *= scale;
+    }
+    *delta = prod;
+    memset(&prod, 0, sizeof(prod));
+    ok = 1;
+cleanup:
+    lcat_f32_free(&down); lcat_f32_free(&up);
+    lcat_f32_free(&down_t); lcat_f32_free(&up_t);
+    lcat_f32_free(&hidden); lcat_f32_free(&prod);
+    return ok;
 }

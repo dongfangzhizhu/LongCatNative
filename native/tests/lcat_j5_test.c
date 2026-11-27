@@ -1,5 +1,6 @@
 /* J5: rank-128 LoRA module table and bypass delta against real weights. */
 #include "lcat_lora.h"
+#include "lcat_cuda.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -114,6 +115,32 @@ int main(void) {
     } else {
         pass &= compare("lora-opsd", delta.data, ref_opsd, N);
         lcat_f32_free(&delta);
+    }
+
+    /* M8a: the DiT forward uses the device path, so it must agree with the
+     * float64 host path that the reference dumps above were validated with. */
+    if (lcat_cuda_runtime_available()) {
+        lcat_f32_tensor gpu_delta = {0};
+        if (!lcat_lora_set_active(&ctx, LCAT_LORA_DMD, 1.0f, error, sizeof(error)) ||
+            !lcat_lora_delta_cuda(&ctx, 0, LCAT_LORA_SELF_ATTN_Q, &x_t,
+                                  &gpu_delta, error, sizeof(error))) {
+            printf("dmd delta_cuda failed: %s\n", error);
+            pass = 0;
+        } else {
+            pass &= compare("lora-dmd-gpu", gpu_delta.data, ref_dmd, N);
+            lcat_f32_free(&gpu_delta);
+        }
+        if (!lcat_lora_set_active(&ctx, LCAT_LORA_OPSD, 0.5f, error, sizeof(error)) ||
+            !lcat_lora_delta_cuda(&ctx, 0, LCAT_LORA_SELF_ATTN_Q, &x_t,
+                                  &gpu_delta, error, sizeof(error))) {
+            printf("opsd delta_cuda failed: %s\n", error);
+            pass = 0;
+        } else {
+            pass &= compare("lora-opsd-gpu", gpu_delta.data, ref_opsd, N);
+            lcat_f32_free(&gpu_delta);
+        }
+    } else {
+        printf("lora-*-gpu   SKIP (no CUDA runtime)\n");
     }
 
     lcat_lora_free(&ctx);

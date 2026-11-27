@@ -854,15 +854,31 @@
 > 但下面两项**没有完成**，且都会影响人工测试的观感结论。列出来是为了不让
 > `[x]` 的勾选掩盖事实。
 
-- [ ] M8a **LoRA 增量未挂到 DiT 前向**
+- [x] M8a **LoRA 增量已挂到 DiT 前向**
   `lcat_lora.c` 的模块表与 bypass 增量 `up(down(x))*strength*alpha/rank` 本身
-  已在 `lcat_j5_test` 与参考对齐（`lora-dmd max=2.8e-09`、`lora-opsd max=5.2e-10`），
-  但全仓库只有该测试调用 `lcat_lora_delta()`；`lcat_dit_full.c` 未调用，
-  `src/lcat_pipeline.c` 只把 `use_bypass_lora` 回显进计划/结果 JSON。
-  即四种模式的采样实际跑在**基模权重**上，与 ComfyUI 工作流
-  （OPSD4→DMD4 + rank128 DMD/OPSD LoRA）不等价，画面还原度不可与参考对照。
-  J5 当时的任务范围明确排除了这一步（"留待 J6/K6"），后续未补。
-  结果 JSON 的 `todo` 里 `lora_bypass` 一条已改为如实描述。
+  已在 `lcat_j5_test` 与参考对齐（`lora-dmd max=2.8e-09`、`lora-opsd max=5.2e-10`）。
+  此前全仓库只有该测试调用 `lcat_lora_delta()`，`lcat_dit_full.c` 未调用，
+  `src/lcat_pipeline.c` 只把 `use_bypass_lora` 回显进计划/结果 JSON，
+  四种模式的采样实际跑在基模权重上。
+  现交付：
+  - `lcat_lora_delta_cuda()`：同一语义改用设备端 F32 GEMM（down/up 转置后两次
+    `lcat_cuda_matmul_f32`），保留原 float64 主机实现给 J5 做参考对比。
+  - `linear_lora_fwd()` 注入 `block_two_stream` 的 9 类投影：self_attn q/k/v/o、
+    cross_attn q/k/v、ffn w1/w2/w3。**cross_attn.o 不注入**——LoRA 文件恰好
+    48×9×3=1440 个 tensor，模块表里没有它，与 ComfyUI 的目标模块一致。
+  - `k5_generate` 在采样前按阶段切换 adapter：OPSD 4 步用 OPSD，DMD 4 步用
+    DMD（对齐 `LoraLoaderBypassModelOnly`，基模 15.9 GB 从不重载）；
+    `use_bypass_lora=false` 可显式关闭，`true` 且 LoRA 缺失时报
+    `LCATRT_ERR_MODEL` 而不是静默降级。
+  - 结果 JSON 的 `todo` 删除 `lora_bypass` 一条（已实现）。
+  验证（`work/reference_dit_lora.py`，单层单步、真实 int8 权重 + 真实 LoRA）：
+  `noise pred cosine=0.999999988`（DMD，max 5.9e-03）、
+  `cosine=0.999999988`（OPSD，max 6.0e-03），与不带 LoRA 的基线（0.999999988）
+  同量级，即差异来自 int8 反量化而非 LoRA 路径。
+  该测试的判别力已核实：完全忽略 LoRA 时对 LoRA 参考只有 `cosine=0.999803`、
+  `max=9.95e-01`（相对 L2 2.6%），故 `H6_LORA` 模式下阈值收紧到 0.9999。
+  `lcat_j5_test` 增加 GPU 路径校验（`lora-dmd-gpu max=4.7e-09`、
+  `lora-opsd-gpu max=9.3e-10`）；`DOTNET SMOKE ALL PASS`，真实出片 386 s。
 - [ ] M8b **完整深度端到端未验证，且实测极慢**
   `dit_layers` 默认 48、`segment_frames` 默认 93、`text_max_len` 默认 512，
   但 `lcat_k5_test` 与 `lcat_m3_test` 全部传 `dit_layers=2`、
@@ -944,3 +960,16 @@ relative attention bias**，而原生引擎 24 层复用了 block 0 的表。改
 加载后，24 层 cosine 全部 1.000000000，最终 embedding cosine
 **0.999999989**（max 1.575e-04）。`lcat_umt5_test` 已内嵌 ComfyUI 参考切片
 做 golden 回归（阈值 0.999）。`docs/RELEASE_NOTES.md` 验收清单同步更新。
+
+M8a 已补齐：rank128 DMD/OPSD LoRA 现按 `LoraLoaderBypassModelOnly` 语义
+注入 DiT 前向的 9 类投影（self_attn q/k/v/o、cross_attn q/k/v、ffn w1/w2/w3；
+`cross_attn.o` 不在 LoRA 表中故保持基模），采样时 OPSD 4 步 / DMD 4 步
+各自切换 adapter 而不重载基模。`lcat_lora_delta_cuda()` 用设备端 F32 GEMM
+实现同一语义，原 float64 主机实现保留给 J5 做参考。验证：`work/reference_dit_lora.py`
+生成 ComfyUI 单层单步参考，native 带 LoRA 的 noise pred cosine
+**0.999999988**（DMD max 5.9e-03 / OPSD max 6.0e-03）；忽略 LoRA 时对同一
+参考只有 0.999803、max 9.95e-01，故 `H6_LORA` 模式阈值收紧到 0.9999。
+
+**仍未完成**：M8b（完整 48 层/93 帧段/512 token 端到端未验证，实测 54 min
+未出片；cond K/V 缓存已实现但生产路径未启用，每步重算 cond 流）与
+M8c（Wan2.1 VAE 解码纯 CPU，占 WebUI 全链路约 80%，真实分辨率不可用）。

@@ -6,6 +6,7 @@
 #include "lcat_sol_attn.h"
 #include "lcat_sampler.h"
 #include "lcat_segment.h"
+#include "lcat_lora.h"
 #include "lcat_umt5.h"
 #include "lcat_whisper.h"
 #include "lcat_vae_decoder.h"
@@ -358,6 +359,7 @@ typedef struct {
     size_t speaker_masks_count;
     int layers;
     float audio_strength;
+    const lcat_lora_ctx *lora;          /* M8a: NULL keeps the base weights */
 } k5_predict_ctx;
 
 static int k5_predict(const lcat_f32_tensor *x, float sigma,
@@ -376,6 +378,7 @@ static int k5_predict(const lcat_f32_tensor *x, float sigma,
     opts.sol_attn = p->sol;
     opts.speaker_masks = p->speaker_masks;
     opts.speaker_masks_count = p->speaker_masks_count;
+    opts.lora = p->lora;
     return lcat_dit_forward(p->model, x, sigma, p->context, NULL, NULL,
                             &opts, out, error, error_size);
 }
@@ -447,6 +450,8 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     lcat_whisper_options whisper_opts;
     lcat_wan21_vae_decoder *decoder = NULL;
     k5_predict_ctx pctx;
+    lcat_lora_ctx lora_ctx;
+    int lora_loaded = 0;
     lcat_sol_attn_options sol_opts;
     struct stat st;
 
@@ -454,6 +459,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     memset(&sched, 0, sizeof(sched));
     memset(&whisper_opts, 0, sizeof(whisper_opts));
     memset(&pctx, 0, sizeof(pctx));
+    memset(&lora_ctx, 0, sizeof(lora_ctx));
     dual = lcat_json_bool(req, "dual", 0);
     /* L1: LongCatSolAttention node parameters (mode 2 only).  start_percent
      * is 0.15 in the WebUI; ComfyUI converts it to sigma(0.85)=0.975409836,
@@ -665,6 +671,31 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     if (!segments || !stitched) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
     gen_progress(job, "prepare_segments", 100, 100);
 
+    /* M8a: ComfyUI's LongCat-Avatar workflow runs the 4 high-noise steps with
+     * the OPSD rank-128 LoRA and the 4 low-noise steps with the DMD one, using
+     * LoraLoaderBypassModelOnly so the 15.9 GB base weights never reload. */
+    if (lcat_json_bool(req, "use_bypass_lora", 1)) {
+        if (!h->models.lora_dmd.present || !h->models.lora_opsd.present) {
+            status = k5_fail(job, LCATRT_ERR_MODEL,
+                             "use_bypass_lora=true requires the DMD and OPSD "
+                             "rank-128 LoRAs (missing: %s%s); pass "
+                             "use_bypass_lora=false to sample base weights only",
+                             !h->models.lora_opsd.present
+                                 ? "opsd_lora_rank128 " : "",
+                             !h->models.lora_dmd.present
+                                 ? "dmd_lora_rank128" : "");
+            goto cleanup;
+        }
+        if (!lcat_lora_init(&lora_ctx, h->models.lora_dmd.path,
+                            h->models.lora_opsd.path,
+                            job->error, sizeof(job->error))) {
+            status = LCATRT_ERR_MODEL;
+            goto cleanup;
+        }
+        lora_loaded = 1;
+    }
+    pctx.lora = lora_loaded ? &lora_ctx : NULL;
+
     pctx.model = h->models.diffusion.path;
     pctx.context = &ctx2;
     pctx.layers = layers;
@@ -757,9 +788,21 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                       sched.items[i].noise_seed ^ 0x9e3779b97f4a7c15ULL);
         k5_blend_image(latent.data, t, lat_h, lat_w, image_lat);
 
+        if (lora_loaded &&
+            !lcat_lora_set_active(&lora_ctx, LCAT_LORA_OPSD, 1.0f,
+                                  job->error, sizeof(job->error))) {
+            status = LCATRT_ERR_MODEL; goto cleanup;
+        }
         if (!lcat_sample_opsd4(&noise, &latent, k5_predict, &pctx, &opsd,
-                               job->error, sizeof(job->error)) ||
-            !lcat_sample_dmd4(&opsd, k5_predict, &pctx, &final,
+                               job->error, sizeof(job->error))) {
+            status = LCATRT_ERR_GENERATE; goto cleanup;
+        }
+        if (lora_loaded &&
+            !lcat_lora_set_active(&lora_ctx, LCAT_LORA_DMD, 1.0f,
+                                  job->error, sizeof(job->error))) {
+            status = LCATRT_ERR_MODEL; goto cleanup;
+        }
+        if (!lcat_sample_dmd4(&opsd, k5_predict, &pctx, &final,
                               job->error, sizeof(job->error))) {
             status = LCATRT_ERR_GENERATE; goto cleanup;
         }
@@ -826,6 +869,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     status = LCATRT_OK;
 
 cleanup:
+    if (lora_loaded) lcat_lora_free(&lora_ctx);
     for (i = 0; i < segments_ready; ++i) free((void *)segments[i]);
     free(segments);
     free(stitched);

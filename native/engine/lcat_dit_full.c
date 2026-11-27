@@ -88,6 +88,30 @@ static int linear_fwd(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
     return ok;
 }
 
+/* M8a: Linear plus ComfyUI's bypass LoRA delta.  `mod` selects the adapter
+ * module for this projection; the modulation / patch / head projections have
+ * no LoRA entry and keep calling linear_fwd directly. */
+static int linear_lora_fwd(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
+                           const lcat_f32_tensor *b,
+                           const lcat_lora_ctx *lora, int layer,
+                           lcat_lora_module_id mod,
+                           lcat_f32_tensor *out, char *error, size_t size,
+                           const char *tag) {
+    if (!linear_fwd(x, w, b, out, error, size, tag)) return 0;
+    if (!lora || lora->active < 0) return 1;
+    lcat_f32_tensor delta = {0};
+    char local[256];
+    if (!lcat_lora_delta_cuda(lora, layer, mod, x, &delta, local, sizeof(local))) {
+        failf(error, size, "%s: lora: %s", tag, local);
+        lcat_f32_free(out);
+        return 0;
+    }
+    size_t n = (size_t)out->shape[0] * (size_t)out->shape[1];
+    for (size_t i = 0; i < n; ++i) out->data[i] += delta.data[i];
+    lcat_f32_free(&delta);
+    return 1;
+}
+
 /* Build per-token 3D RoPE cos/sin from (t,h,w) positions, axes (44,42,42). */
 static int build_rope(const int32_t *positions, int n, int heads,
                       float **cos_out, float **sin_out) {
@@ -182,6 +206,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             const float *speaker_masks, int num_speakers,
                             int mask_speakers,
                             float sigma, const lcat_sol_attn_options *sol,
+                            const lcat_lora_ctx *lora,
                             char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
@@ -268,9 +293,12 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         dump_dit("c_norm", &normed);
         CALL(lcat_cuda_affine_f32(&normed, m_cond[1], m_cond[0], &ada), "adaLN cond");
         dump_dit("c_ada", &ada);
-        if (!linear_fwd(&ada, &qw, &qb, &q, error, size, "self.q cond") ||
-            !linear_fwd(&ada, &kw, &kb, &k, error, size, "self.k cond") ||
-            !linear_fwd(&ada, &vw, &vb, &v, error, size, "self.v cond")) goto cleanup;
+        if (!linear_lora_fwd(&ada, &qw, &qb, lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                             &q, error, size, "self.q cond") ||
+            !linear_lora_fwd(&ada, &kw, &kb, lora, layer, LCAT_LORA_SELF_ATTN_K,
+                             &k, error, size, "self.k cond") ||
+            !linear_lora_fwd(&ada, &vw, &vb, lora, layer, LCAT_LORA_SELF_ATTN_V,
+                             &v, error, size, "self.v cond")) goto cleanup;
 
         lcat_f32_tensor qh = q, kh = k;
         qh.ndim = kh.ndim = 2;
@@ -307,7 +335,9 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             CALL(lcat_cuda_attention_f32(&qseg, &kseg, &vseg, 0, &aseg), "self attn cond");
             dump_dit("c_att", &aseg);
             as_flat(&aseg, b - a);
-            if (!linear_fwd(&aseg, &ow, &ob, &oseg, error, size, "self.o cond")) goto cleanup;
+            if (!linear_lora_fwd(&aseg, &ow, &ob, lora, layer,
+                                 LCAT_LORA_SELF_ATTN_O, &oseg,
+                                 error, size, "self.o cond")) goto cleanup;
             dump_dit("c_oproj", &oseg);
             for (int64_t t = 0; t < (b - a) * LCAT_DIT_DIM; ++t)
                 oacc.data[(size_t)a * LCAT_DIT_DIM + t] += oseg.data[t];
@@ -339,9 +369,12 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         CALL(lcat_cuda_layernorm_f32(x_noise, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 noise");
         CALL(lcat_cuda_affine_f32(&normed, m_noise[1], m_noise[0], &ada), "adaLN noise");
         dump_dit("n_ada", &ada);
-        if (!linear_fwd(&ada, &qw, &qb, &q, error, size, "self.q noise") ||
-            !linear_fwd(&ada, &kw, &kb, &k, error, size, "self.k noise") ||
-            !linear_fwd(&ada, &vw, &vb, &v, error, size, "self.v noise")) goto cleanup;
+        if (!linear_lora_fwd(&ada, &qw, &qb, lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                             &q, error, size, "self.q noise") ||
+            !linear_lora_fwd(&ada, &kw, &kb, lora, layer, LCAT_LORA_SELF_ATTN_K,
+                             &k, error, size, "self.k noise") ||
+            !linear_lora_fwd(&ada, &vw, &vb, lora, layer, LCAT_LORA_SELF_ATTN_V,
+                             &v, error, size, "self.v noise")) goto cleanup;
 
         lcat_f32_tensor qh = q, kh = k;
         qh.ndim = kh.ndim = 2;
@@ -429,7 +462,9 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                 (void)ks; (void)vs;
                 CALL(lcat_cuda_attention_f32(&qs, &ksub, &vsub, 0, &as), "self attn refmask");
                 as_flat(&as, qb - qa);
-                if (!linear_fwd(&as, &ow, &ob, &os, error, size, "self.o refmask")) goto cleanup;
+                if (!linear_lora_fwd(&as, &ow, &ob, lora, layer,
+                                     LCAT_LORA_SELF_ATTN_O, &os,
+                                     error, size, "self.o refmask")) goto cleanup;
                 for (int64_t t = 0; t < (qb - qa) * LCAT_DIT_DIM; ++t)
                     oacc.data[(size_t)qa * LCAT_DIT_DIM + t] += os.data[t];
                 lcat_f32_free(&as); lcat_f32_free(&os);
@@ -462,12 +497,16 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             att_is_view = 1;
             dump_dit("n_att_sol", &att);
             as_flat(&att, noise_len);
-            if (!linear_fwd(&att, &ow, &ob, &oproj, error, size, "self.o noise")) goto cleanup;
+            if (!linear_lora_fwd(&att, &ow, &ob, lora, layer,
+                                 LCAT_LORA_SELF_ATTN_O, &oproj,
+                                 error, size, "self.o noise")) goto cleanup;
         } else {
             CALL(lcat_cuda_attention_f32(&qn_out, &kall, &vall, 0, &att), "self attn noise");
             dump_dit("n_att", &att);
             as_flat(&att, noise_len);
-            if (!linear_fwd(&att, &ow, &ob, &oproj, error, size, "self.o noise")) goto cleanup;
+            if (!linear_lora_fwd(&att, &ow, &ob, lora, layer,
+                                 LCAT_LORA_SELF_ATTN_O, &oproj,
+                                 error, size, "self.o noise")) goto cleanup;
             dump_dit("n_oproj", &oproj);
             for (int64_t t = 0; t < (int64_t)noise_len * LCAT_DIT_DIM; ++t)
                 oacc.data[t] = oproj.data[t];
@@ -486,9 +525,15 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         LOAD("cross_attn.o.weight", cow, 1);  LOAD("cross_attn.o.bias", cob, 0);
         LOAD("cross_attn.norm_q.weight", cqn, 0);
         LOAD("cross_attn.norm_k.weight", ckn, 0);
-        if (!linear_fwd(&fn, &cqw, &cqb, &cq, error, size, "cross.q") ||
-            !linear_fwd(context, &ckw, &ckb, &ck, error, size, "cross.k") ||
-            !linear_fwd(context, &cvw, &cvb, &cv, error, size, "cross.v")) goto cleanup;
+        if (!linear_lora_fwd(&fn, &cqw, &cqb, lora, layer,
+                             LCAT_LORA_CROSS_ATTN_Q, &cq,
+                             error, size, "cross.q") ||
+            !linear_lora_fwd(context, &ckw, &ckb, lora, layer,
+                             LCAT_LORA_CROSS_ATTN_K, &ck,
+                             error, size, "cross.k") ||
+            !linear_lora_fwd(context, &cvw, &cvb, lora, layer,
+                             LCAT_LORA_CROSS_ATTN_V, &cv,
+                             error, size, "cross.v")) goto cleanup;
         {
             int ctx = (int)ck.shape[0];
             lcat_f32_tensor cqh = cq, ckh = ck;
@@ -532,10 +577,13 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             int count = noise_len - start < chunk ? noise_len - start : chunk;
             lcat_f32_tensor xs, hs1, hs3, gs, fs;
             if (!slice_tokens(&ada, start, start + count, &xs)) goto cleanup;
-            if (!linear_fwd(&xs, &w1, NULL, &hs1, error, size, "ffn.w1") ||
-                !linear_fwd(&xs, &w3, NULL, &hs3, error, size, "ffn.w3") ||
+            if (!linear_lora_fwd(&xs, &w1, NULL, lora, layer, LCAT_LORA_FFN_W1,
+                                 &hs1, error, size, "ffn.w1") ||
+                !linear_lora_fwd(&xs, &w3, NULL, lora, layer, LCAT_LORA_FFN_W3,
+                                 &hs3, error, size, "ffn.w3") ||
                 !lcat_cuda_silu_mul_f32(&hs1, &hs3, &gs)) goto cleanup;
-            if (!linear_fwd(&gs, &w2, NULL, &fs, error, size, "ffn.w2")) goto cleanup;
+            if (!linear_lora_fwd(&gs, &w2, NULL, lora, layer, LCAT_LORA_FFN_W2,
+                                 &fs, error, size, "ffn.w2")) goto cleanup;
             lcat_f32_tensor xseg;
             if (!slice_tokens(x_noise, start, start + count, &xseg)) goto cleanup;
             for (int64_t t = 0; t < (int64_t)count * LCAT_DIT_DIM; ++t)
@@ -558,10 +606,13 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             lcat_f32_tensor xs, hs1, hs3, gs, fs, xseg;
             if (!slice_tokens(&cada, start, start + count, &xs) ||
                 !slice_tokens(x_cond, start, start + count, &xseg)) goto cleanup;
-            if (!linear_fwd(&xs, &w1, NULL, &hs1, error, size, "ffn.w1 cond") ||
-                !linear_fwd(&xs, &w3, NULL, &hs3, error, size, "ffn.w3 cond") ||
+            if (!linear_lora_fwd(&xs, &w1, NULL, lora, layer, LCAT_LORA_FFN_W1,
+                                 &hs1, error, size, "ffn.w1 cond") ||
+                !linear_lora_fwd(&xs, &w3, NULL, lora, layer, LCAT_LORA_FFN_W3,
+                                 &hs3, error, size, "ffn.w3 cond") ||
                 !lcat_cuda_silu_mul_f32(&hs1, &hs3, &gs)) goto cleanup;
-            if (!linear_fwd(&gs, &w2, NULL, &fs, error, size, "ffn.w2 cond")) goto cleanup;
+            if (!linear_lora_fwd(&gs, &w2, NULL, lora, layer, LCAT_LORA_FFN_W2,
+                                 &fs, error, size, "ffn.w2 cond")) goto cleanup;
             for (int64_t t = 0; t < (int64_t)count * LCAT_DIT_DIM; ++t)
                 xseg.data[t] += fs.data[t] * m_cond[5][t % LCAT_DIT_DIM];
             lcat_f32_free(&hs1); lcat_f32_free(&hs3);
@@ -936,6 +987,7 @@ int lcat_dit_forward(const char *model_path,
                               opts && opts->speaker_masks ? opts->speaker_masks : NULL,
                               speakers, mask_speakers, timestep,
                               opts ? opts->sol_attn : NULL,
+                              opts ? opts->lora : NULL,
                               error, error_size)) goto cleanup;
     }
     if (cache) cache->filled = 1;

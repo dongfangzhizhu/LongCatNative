@@ -324,6 +324,12 @@ target_link_libraries(lcat_f8_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_f8_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- G6b F16 subnormal conversion regression -------------------------------
+add_executable(lcat_g6b_test "${E}/native/tests/lcat_g6b_test.c")
+target_link_libraries(lcat_g6b_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_g6b_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- K1 Wan2.1 VAE contract test -------------------------------------------
 add_executable(lcat_k1_test "${E}/native/tests/lcat_k1_test.c")
 target_link_libraries(lcat_k1_test PRIVATE lcat_engine lcatrt)

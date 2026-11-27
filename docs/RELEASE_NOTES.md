@@ -81,6 +81,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | L5a SD-VAE | decoder cos=1.0；RGB24 mismatch>1=0 |
 | L5b Whisper tiny | hidden/final/prompts cosine 均 1.0 |
 | L5c face blend | blend diff>1=0，resize 最大差 2 |
+| G6c F16 subnormal | 202752 元素 / 41 subnormal / 0 bad；修复后 UMT5 cosine 0.156→0.403 |
 
 ## 5. 平台与集成验证
 
@@ -102,16 +103,20 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 
 ## 6. 已知边界与未收敛项（非验收通过项）
 
-1. **G6b（阻塞）**：UMT5 完整 24 层自由传播与 ComfyUI 的全局 cosine ≈ 0.156。
-   单层、block 0 与强制注入的 block 1 已对齐；用当前 encoder 重导的逐块对比为
-   block0 1.000000 → block1 0.997676 → block23 0.648110，最终 0.156329。
-   复诊断排除了 TF32 设置（on/off 参考分别 0.156336/0.156329）与注意力 softmax
-   精度（double+`expf` 改动对最终输出 cosine=1.000000，已回退），根因是 q/k/v
-   GEMM 的 cuBLAS/PyTorch 累加顺序差异在 24 层残差链中被指数放大；要收敛需
-   bit-level 复刻 PyTorch kernel，独立 C/CUDA 引擎暂做不到。H6 已确认与 DiT
-   计算图无关。**该偏差仍影响最终 conditioning 的逐元素一致性**。
-2. **F9**：数值稳定性收敛依赖 G6；G8 编码性能已优化至 5.17 s（见下节），
-   不再是未收敛项。
+1. **G6b（阻塞，部分收敛）**：UMT5 完整 24 层自由传播与 ComfyUI 的全局 cosine
+   原为 ≈ 0.156。G6c 定位并修复了一个真实 bug：`lcat_tensor.c` 的
+   `half_to_float()` 把 F16 次正规数放大 2^14 倍（偏置指数 127-shift 应为
+   113-shift），污染 UMT5 24 层 layer_norm 权重（全模型 41 个 subnormal）。
+   修复后全局 cosine 提升为 **0.402580**（`lcat_g6b_test` 202752 元素 / 41
+   subnormal / 0 bad ALL PASS）。逐层用 float64 独立重算验证：attention
+   cos=1.0（max 1.2e-06）、FFN cos=1.0（max 3.2e-04）、norm/q/k/v cos≥0.99999999，
+   即单层算子全部正确。残余 ~0.4 gap 来自 ComfyUI int8_convrot 量化 GEMM
+   自身的低精度累加（从 ComfyUI block0 出发用纯 float64 算完整 layer1 也只得
+   cos 0.997672，说明参考侧每层自带 ~0.2% 量化噪声）；要完全收敛需在原生
+   GEMM 复刻 comfy_kitchen 量化核的累加行为。H6 已确认与 DiT 计算图无关。
+   **该偏差仍影响最终 conditioning 的逐元素一致性，未标记为验收通过**。
+2. **F9**：数值稳定性收敛依赖 G6b；G6c 修复 F16 bug 后部分收敛，仍未完全收敛；
+   G8 编码性能已优化至 5.17 s（见下节），不再是未收敛项。
 3. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
    仓库外脚本产出 `LCFACE1` 缓存；模式 3 双人 SAM3 文本掩码由外部检测器产出，
    native 端只消费 mask，不声称实现检测器。
@@ -135,7 +140,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 - [x] WebUI 默认真实出片，dry-run 可显式开启
 - [x] 外部预处理边界在请求/结果 JSON 与错误路径中明确声明
 - [x] `plan.md` 逐任务状态与验证记录先于 git commit 更新
-- [ ] G6b UMT5 完整 24 层数值收敛（`[!]` 阻塞，见第 6 节诊断）
+- [ ] G6b UMT5 完整 24 层数值收敛（`[!]` 阻塞，G6c 修复 F16 subnormal bug 后 cosine 0.156→0.403，仍未完全收敛，见第 6 节）
 - [x] G8 编码性能优化至 < 10 s（实测 5.17 s，输出逐项一致）
 - [ ] F9 数值稳定性收敛（`[!]` 依赖 G6b）
 

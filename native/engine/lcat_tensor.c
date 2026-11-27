@@ -84,10 +84,17 @@ static float half_to_float(uint16_t h) {
     if (exp == 0) {
         if (mant == 0) bits = sign;
         else {
+            /* F16 subnormal: value = mant * 2^-24.  After normalising the
+             * leading 1 into bit 10 (shift left by `shift`), the F32 biased
+             * exponent is 113 - shift, NOT 127 - shift.  Using 127 inflated
+             * every subnormal by 2^14 (e.g. 0x0197 became 0.397 instead of
+             * 2.43e-05), which corrupted layer_norm weights at fixed columns
+             * in all 24 UMT5 blocks and compounded through the residual
+             * stream (G6b). */
             int shift = 0;
             while (!(mant & 0x0400u)) { mant <<= 1; shift++; }
             mant &= 0x03ffu;
-            bits = sign | (((uint32_t)((int)exp - shift + 127)) << 23) | (mant << 13);
+            bits = sign | (((uint32_t)(113 - shift)) << 23) | (mant << 13);
         }
     } else if (exp == 31) {
         bits = sign | 0x7f800000u | (mant << 13);

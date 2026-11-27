@@ -319,6 +319,127 @@ done:
     return ok;
 }
 
+/* M8e: whether the device-resident chains are enabled (LCAT_DIT_DEV=0 pins the
+ * host path, which the numeric tests use as the reference). */
+static int dit_dev_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_DIT_DEV");
+        v = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+    }
+    return v;
+}
+
+/* M8e: text cross-attention chain on the device.
+ *
+ * norm3 -> q/k/v -> rmsnorm q/k -> attention -> o -> residual is five
+ * 511 MB activations crossing PCIe twice each at 31k tokens.  The attention
+ * here already runs the F32 kernel, so no tensor-core variant is needed and
+ * the whole chain can stay resident.  Returns 0 so the caller can fall back. */
+static int cross_attn_dev(lcat_f32_tensor *x_noise,
+                          const lcat_f32_tensor *context,
+                          const lcat_f32_tensor *n3g, const lcat_f32_tensor *n3b,
+                          const lcat_f32_tensor *cqw, const lcat_f32_tensor *cqb,
+                          const lcat_f32_tensor *ckw, const lcat_f32_tensor *ckb,
+                          const lcat_f32_tensor *cvw, const lcat_f32_tensor *cvb,
+                          const lcat_f32_tensor *cow, const lcat_f32_tensor *cob,
+                          const lcat_f32_tensor *cqn, const lcat_f32_tensor *ckn,
+                          char *error, size_t size) {
+    const int64_t rows = x_noise->shape[0], ctx = context->shape[0];
+    const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    if (rows <= 0 || ctx <= 0 || HD > 128) return 0;
+
+    float *d_x = NULL, *d_fn = NULL, *d_cq = NULL, *d_qn = NULL;
+    float *d_att = NULL, *d_o = NULL, *d_ctx = NULL, *d_ck = NULL;
+    float *d_kn = NULL, *d_cv = NULL;
+    float *d_n3g = NULL, *d_n3b = NULL, *d_qnw = NULL, *d_knw = NULL;
+    void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
+    void *scratch = NULL;
+    int ok = 0;
+
+    d_x = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_fn = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_cq = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_qn = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_att = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_o = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_ctx = lcat_cuda_dev_alloc((size_t)ctx * D);
+    d_ck = lcat_cuda_dev_alloc((size_t)ctx * D);
+    d_kn = lcat_cuda_dev_alloc((size_t)ctx * D);
+    d_cv = lcat_cuda_dev_alloc((size_t)ctx * D);
+    d_n3g = lcat_cuda_dev_alloc((size_t)D);
+    d_n3b = lcat_cuda_dev_alloc((size_t)D);
+    d_qnw = lcat_cuda_dev_alloc((size_t)HD);
+    d_knw = lcat_cuda_dev_alloc((size_t)HD);
+    scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)D * 2);
+    if (!d_x || !d_fn || !d_cq || !d_qn || !d_att || !d_o || !d_ctx || !d_ck ||
+        !d_kn || !d_cv || !d_n3g || !d_n3b || !d_qnw || !d_knw || !scratch) {
+        failf(error, size, "cross dev: device OOM");
+        goto done;
+    }
+    wq = lcat_cuda_dev_weight_bf16(cqw->data, cqw->shape[0], cqw->shape[1]);
+    wk = lcat_cuda_dev_weight_bf16(ckw->data, ckw->shape[0], ckw->shape[1]);
+    wv = lcat_cuda_dev_weight_bf16(cvw->data, cvw->shape[0], cvw->shape[1]);
+    wo = lcat_cuda_dev_weight_bf16(cow->data, cow->shape[0], cow->shape[1]);
+    if (!wq || !wk || !wv || !wo) {
+        failf(error, size, "cross dev: weight upload failed");
+        goto done;
+    }
+    if (!lcat_cuda_dev_upload(d_x, x_noise->data, (size_t)rows * D) ||
+        !lcat_cuda_dev_upload(d_ctx, context->data, (size_t)ctx * D) ||
+        !lcat_cuda_dev_upload(d_n3g, n3g->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_n3b, n3b->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_qnw, cqn->data, (size_t)HD) ||
+        !lcat_cuda_dev_upload(d_knw, ckn->data, (size_t)HD)) {
+        failf(error, size, "cross dev upload: %s", lcat_cuda_last_error());
+        goto done;
+    }
+    /* The q/k/v biases live on the host; the gated-residual style kernels take
+     * the modulation pointers directly, but dev_linear needs a device copy. */
+    {
+        float *d_cqb = lcat_cuda_dev_alloc((size_t)D);
+        float *d_ckb = lcat_cuda_dev_alloc((size_t)D);
+        float *d_cvb = lcat_cuda_dev_alloc((size_t)D);
+        float *d_cob = lcat_cuda_dev_alloc((size_t)D);
+        int bias_ok = d_cqb && d_ckb && d_cvb && d_cob &&
+                      lcat_cuda_dev_upload(d_cqb, cqb->data, (size_t)D) &&
+                      lcat_cuda_dev_upload(d_ckb, ckb->data, (size_t)D) &&
+                      lcat_cuda_dev_upload(d_cvb, cvb->data, (size_t)D) &&
+                      lcat_cuda_dev_upload(d_cob, cob->data, (size_t)D);
+        if (!bias_ok) {
+            failf(error, size, "cross dev: bias upload failed");
+            lcat_cuda_dev_free(d_cqb); lcat_cuda_dev_free(d_ckb);
+            lcat_cuda_dev_free(d_cvb); lcat_cuda_dev_free(d_cob);
+            goto done;
+        }
+        ok = lcat_cuda_dev_layernorm(d_x, d_n3g, d_n3b, rows, D, d_fn) &&
+             lcat_cuda_dev_linear_wbf16(d_fn, rows, D, wq, D, d_cqb, d_cq, scratch) &&
+             lcat_cuda_dev_linear_wbf16(d_ctx, ctx, D, wk, D, d_ckb, d_ck, scratch) &&
+             lcat_cuda_dev_linear_wbf16(d_ctx, ctx, D, wv, D, d_cvb, d_cv, scratch) &&
+             lcat_cuda_dev_rmsnorm(d_cq, d_qnw, rows * H, HD, d_qn) &&
+             lcat_cuda_dev_rmsnorm(d_ck, d_knw, ctx * H, HD, d_kn) &&
+             lcat_cuda_dev_attention(d_qn, d_kn, d_cv, (int)H, (int)HD,
+                                     (int)rows, (int)ctx, 0, d_att) &&
+             lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_cob, d_o, scratch) &&
+             lcat_cuda_dev_add(d_x, d_o, rows * D) &&
+             lcat_cuda_dev_sync() &&
+             lcat_cuda_dev_download(x_noise->data, d_x, (size_t)rows * D);
+        if (!ok) failf(error, size, "cross dev compute: %s", lcat_cuda_last_error());
+        lcat_cuda_dev_free(d_cqb); lcat_cuda_dev_free(d_ckb);
+        lcat_cuda_dev_free(d_cvb); lcat_cuda_dev_free(d_cob);
+    }
+done:
+    lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_fn); lcat_cuda_dev_free(d_cq);
+    lcat_cuda_dev_free(d_qn); lcat_cuda_dev_free(d_att); lcat_cuda_dev_free(d_o);
+    lcat_cuda_dev_free(d_ctx); lcat_cuda_dev_free(d_ck); lcat_cuda_dev_free(d_kn);
+    lcat_cuda_dev_free(d_cv); lcat_cuda_dev_free(d_n3g); lcat_cuda_dev_free(d_n3b);
+    lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
+    lcat_cuda_dev_free((float *)scratch);
+    lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
+    lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    return ok;
+}
+
 /* One transformer block on the two streams. All weights for `layer` are
  * loaded here and freed on return, so peak weight memory is one block. */
 static int block_two_stream(const lcat_st_header *h, int layer,
@@ -649,13 +770,21 @@ static int block_two_stream(const lcat_st_header *h, int layer,
 
         /* text cross-attention */
         LOAD("norm3.weight", n3g, 0);  LOAD("norm3.bias", n3b, 0);
-        CALL(lcat_cuda_layernorm_f32(x_noise, n3g.data, n3b.data, LCAT_DIT_EPS, &fn), "norm3");
         LOAD("cross_attn.q.weight", cqw, 1);  LOAD("cross_attn.q.bias", cqb, 0);
         LOAD("cross_attn.k.weight", ckw, 1);  LOAD("cross_attn.k.bias", ckb, 0);
         LOAD("cross_attn.v.weight", cvw, 1);  LOAD("cross_attn.v.bias", cvb, 0);
         LOAD("cross_attn.o.weight", cow, 1);  LOAD("cross_attn.o.bias", cob, 0);
         LOAD("cross_attn.norm_q.weight", cqn, 0);
         LOAD("cross_attn.norm_k.weight", ckn, 0);
+        /* M8e: the whole chain fits on the device, so try it first and fall
+         * through to the host path only if it reports failure. */
+        if (dit_dev_enabled() && (!lora || lora->active < 0) &&
+            cross_attn_dev(x_noise, context, &n3g, &n3b, &cqw, &cqb, &ckw, &ckb,
+                           &cvw, &cvb, &cow, &cob, &cqn, &ckn, error, size)) {
+            dump_dit("noise_after_cross", x_noise);
+            goto cross_done;
+        }
+        CALL(lcat_cuda_layernorm_f32(x_noise, n3g.data, n3b.data, LCAT_DIT_EPS, &fn), "norm3");
         if (!linear_lora_fwd(&fn, &cqw, &cqb, lora, layer,
                              LCAT_LORA_CROSS_ATTN_Q, &cq,
                              error, size, "cross.q") ||
@@ -685,6 +814,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
 
         /* H4: per-frame audio cross-attention + audio_modulation, applied
          * after the text cross-attention residual and before the FFN. */
+cross_done:
         if (audio && audio->data && frames > 0 && noise_len == frames * frame_tokens) {
             if (!lcat_dit_audio_block(h, layer, x_noise, audio, audio_null,
                                       audio_strength,

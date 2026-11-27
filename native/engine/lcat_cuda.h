@@ -70,6 +70,8 @@ int lcat_cuda_dev_silu_mul(const float *a, const float *b, int64_t n,
                            float *out);
 int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *gate,
                                  int64_t n, int64_t dim);
+/* dst += src, elementwise. */
+int lcat_cuda_dev_add(float *dst, const float *src, int64_t n);
 int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
                             int heads, int dim, int seq, int kv_seq, int causal,
                             float *out);

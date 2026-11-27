@@ -2892,6 +2892,22 @@ int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *gate,
     return 1;
 }
 
+/* dst += src, elementwise (device). */
+__global__ void lcat_dev_add_kernel(float *__restrict__ dst,
+                                    const float *__restrict__ src, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x)
+        dst[i] += src[i];
+}
+
+int lcat_cuda_dev_add(float *dst, const float *src, int64_t n) {
+    if (!dst || !src || n <= 0) return set_error_msg("dev_add: bad arguments");
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_dev_add_kernel<<<blocks, 256>>>(dst, src, n);
+    return 1;
+}
+
 /* Self/cross attention over device-resident [seq, heads, dim] tensors. */
 int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
                             int heads, int dim, int seq, int kv_seq, int causal,

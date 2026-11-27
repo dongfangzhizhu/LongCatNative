@@ -135,3 +135,47 @@ int lcat_cuda_vae_rms_norm_f32(const float *x, const float *gamma,
     (void)x; (void)gamma; (void)channels; (void)frames; (void)height;
     (void)width; (void)eps; (void)out; return 0;
 }
+int lcat_cuda_vae_attention_f32(const float *qkv, int channels, int frames,
+                                int tokens, float *out) {
+    (void)qkv; (void)channels; (void)frames; (void)tokens; (void)out;
+    return 0;
+}
+void *lcat_cuda_vae_dev_alloc(size_t bytes) { (void)bytes; return 0; }
+void lcat_cuda_vae_dev_free(void *p) { (void)p; }
+int lcat_cuda_vae_upload(const void *host, size_t bytes, void *dev) {
+    (void)host; (void)bytes; (void)dev; return 0;
+}
+int lcat_cuda_vae_download(const void *dev, void *host, size_t bytes) {
+    (void)dev; (void)host; (void)bytes; return 0;
+}
+int lcat_cuda_vae_conv3d_dev(const lcat_conv3d_desc *desc,
+                             int in_t, int in_h, int in_w,
+                             const float *d_x, const float *d_w,
+                             const float *d_b, float *d_out) {
+    (void)desc; (void)in_t; (void)in_h; (void)in_w;
+    (void)d_x; (void)d_w; (void)d_b; (void)d_out; return 0;
+}
+int lcat_cuda_vae_rms_norm_dev(const float *d_x, const float *d_gamma,
+                               int channels, int frames, int height, int width,
+                               float eps, float *d_out) {
+    (void)d_x; (void)d_gamma; (void)channels; (void)frames; (void)height;
+    (void)width; (void)eps; (void)d_out; return 0;
+}
+int lcat_cuda_vae_attention_dev(const float *d_qkv, int channels, int frames,
+                                int tokens, float *d_out) {
+    (void)d_qkv; (void)channels; (void)frames; (void)tokens; (void)d_out;
+    return 0;
+}
+int lcat_cuda_vae_nearest2x_dev(const float *d_src, size_t src_stride,
+                                float *d_out, int c, int h, int w) {
+    (void)d_src; (void)src_stride; (void)d_out; (void)c; (void)h; (void)w;
+    return 0;
+}
+int lcat_cuda_vae_silu_dev(float *d_x, size_t n) { (void)d_x; (void)n; return 0; }
+int lcat_cuda_vae_add_dev(float *d_x, const float *d_y, size_t n) {
+    (void)d_x; (void)d_y; (void)n; return 0;
+}
+int lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n) {
+    (void)d_dst; (void)d_src; (void)n; return 0;
+}
+int lcat_cuda_vae_zero_dev(float *d_x, size_t n) { (void)d_x; (void)n; return 0; }

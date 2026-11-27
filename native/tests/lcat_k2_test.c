@@ -144,6 +144,67 @@ int main(void) {
     }
     free(x); free(gamma); free(ref); free(cpu); free(device);
 
+    /* M8c: VAE spatial self-attention, host reference vs device. */
+    {
+        const int ac = 8, at = 3, ah = 2, aw = 2;
+        const int atok = ah * aw;
+        const size_t qn = (size_t)3 * ac * at * atok;
+        const size_t on = (size_t)ac * at * atok;
+        float *qkv = (float *)malloc(qn * sizeof(float));
+        float *href = (float *)malloc(on * sizeof(float));
+        float *hgot = (float *)malloc(on * sizeof(float));
+        float *dgot = gpu ? (float *)malloc(on * sizeof(float)) : NULL;
+        if (!qkv || !href || !hgot || (gpu && !dgot)) return 1;
+        for (size_t i = 0; i < qn; ++i)
+            qkv[i] = (float)((int)(i * 37 % 29) - 14) * 0.05f;
+
+        const float sc = 1.0f / sqrtf((float)ac);
+        for (int f = 0; f < at; ++f) {
+            for (int i = 0; i < atok; ++i) {
+                double probs[16], mx = -1e30, sum = 0.0;
+                for (int j = 0; j < atok; ++j) {
+                    double dot = 0.0;
+                    for (int ch = 0; ch < ac; ++ch)
+                        dot += (double)qkv[(size_t)ch * at * atok +
+                                           (size_t)f * atok + i] *
+                               (double)qkv[(size_t)(ac + ch) * at * atok +
+                                           (size_t)f * atok + j];
+                    probs[j] = dot * sc;
+                    if (probs[j] > mx) mx = probs[j];
+                }
+                for (int j = 0; j < atok; ++j) {
+                    probs[j] = exp(probs[j] - mx);
+                    sum += probs[j];
+                }
+                for (int ch = 0; ch < ac; ++ch) {
+                    double acc = 0.0;
+                    for (int j = 0; j < atok; ++j)
+                        acc += probs[j] / sum *
+                               (double)qkv[(size_t)(2 * ac + ch) * at * atok +
+                                           (size_t)f * atok + j];
+                    href[(size_t)ch * at * atok + (size_t)f * atok + i] =
+                        (float)acc;
+                }
+            }
+        }
+        if (gpu) {
+            if (!lcat_cuda_vae_attention_f32(qkv, ac, at, atok, dgot)) {
+                printf("attn GPU failed: %s\n", lcat_cuda_last_error());
+                pass = 0;
+            } else {
+                pass &= compare("attn gpu", dgot, href, on, 1e-5);
+                /* the host path must reproduce its own reference too, so a
+                 * mismatch is attributable to one side only */
+                if (!lcat_cuda_vae_attention_f32(qkv, ac, at, atok, hgot)) {
+                    pass = 0;
+                } else {
+                    pass &= compare("attn rerun", hgot, dgot, on, 0.0);
+                }
+            }
+        }
+        free(qkv); free(href); free(hgot); free(dgot);
+    }
+
     printf("%s\n", pass ? "ALL PASS" : "SOME FAIL");
     return pass ? 0 : 1;
 }

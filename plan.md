@@ -890,20 +890,49 @@
   在 480×832、数秒片段下不具备可用性。
   后续需要：确认 DiT 逐层换入换出是否可复用（当前每步每层重新反量化+上传），
   或改为常驻/分块常驻；给出完整配置的可接受运行时并纳入回归。
-- [ ] M8c **Wan2.1 VAE 解码是纯 CPU 实现，是模式 1/2/3 的真实瓶颈**
-  `native/engine/lcat_vae_decoder.c`（651 行）与 `lcat_vae_ops.c` 中
-  `cuda`/`gpu`/`device` 出现次数为 **0**，即 K2/K3 交付的是主机端 F32 实现，
-  正确性已对齐但从未做过 GPU 化。
-  实测（WebUI 全链路，有界配置 2 层/9 帧段/160 token，64×64、10 帧、0.4 s）：
-  总耗时 1046 s，其中 `vae_decode_enter → vae_decode_done` 单段 **7 min 03 s**，
-  两段合计约 14 min，占整体 80%；同样配置在 32×32 下 SDK 全链路 405 s。
-  解码耗时随像素数线性增长，480×832 相比 64×64 是 97.5 倍像素，
-  据此估算单段解码 >10 小时 —— 这与 K5/M3 只跑 64×64 以下的片段一致，
-  也说明「真实分辨率可出片」从未被验证过。
-  对照：模式 4 的 SD-VAE（`lcat_sd_vae.c`）在 512×512 × 10 帧下仅需数分钟，
-  说明同项目内已有可参考的 GPU 化路径。
-  后续需要：把 Wan2.1 VAE 的 conv3d / RMSNorm / attention 搬到 CUDA（对齐
-  `lcat_sd_vae.c` 的做法），或至少做到按层常驻 + 批量流式，再重测真实分辨率。
+- [x] M8c **Wan2.1 VAE 解码 GPU 化**（原为纯 CPU，占 WebUI 全链路 80%）
+  原状态：`lcat_vae_decoder.c`（651 行）与 `lcat_vae_ops.c` 中
+  `cuda`/`gpu`/`device` 出现次数为 **0**，K2/K3 交付的是主机端 F32 实现；
+  实测有界配置下单段解码 7 min 03 s、占整体 80%，按像素线性外推 480×832
+  单段 >10 小时。
+  本次交付（`native/engine/lcat_cuda.cu` + `lcat_vae_decoder.c`）：
+  - K2 早已写好但从未被调用的 `lcat_vae_conv3d_kernel` /
+    `lcat_vae_rms_norm_kernel` 接入解码路径，并按 MACs ≥ 1e7 走
+    im2col + SGEMM（`lcat_vae_im2col_kernel` / `lcat_vae_conv_scatter_kernel`，
+    列矩阵按 256 MB 分块，96×27×480×832 一层不需要多 GB 暂存）；
+  - 新增单头逐帧空间注意力 device 实现（gather → softmax → scatter，
+    `1/sqrt(C)` 缩放、共享内存 max/sum 归约）。分数 GEMM 必须写成
+    `dk(OP_T) × dq(OP_N)` 且 `lda=ldb=channels`：这样在 tokens > channels 时
+    仍然合法，且 cuBLAS 写出的列主序 C 正好是行主序 S。前两版分别得到
+    cos=0.999402 / 0.999789，就是因为 S 被转置、softmax 归错了轴；
+  - 预留 `lcat_cuda_vae_*_dev` 全设备常驻 API（alloc/upload/download/conv3d/
+    rms_norm/attention/nearest2x/silu/add/copy/zero），供后续流式解码使用；
+  - `LCAT_VAE_CPU=1` 固定走主机参考路径，`LCAT_VAE_CHUNK=n` 按帧分块
+    （内存兜底），`LCAT_VAE_PROF=1` 输出分段计时。
+  正确性：`lcat_k2_test` 三个 device kernel max ≤ 5.96e-08；`lcat_k3_test`
+  在 GPU / `LCAT_VAE_CHUNK=2` / CPU 三条路径上都是 cosine **1.000000000**
+  （max 2.03e-06 / 2.74e-06 / 2.74e-06，与参考的 FP32 噪声同量级）。
+  速度：64×64（latent 8×8、T=3）GPU 0.5 s vs CPU 422.5 s = **845×**，
+  输出完全一致（rms 0.3921 / max 0.7979）；真实 480×832（latent 60×104、
+  T=13 → 49 帧）整段解码 **344 s**；.NET 端到端有界冒烟 386 s → **212 s**。
+  真实分辨率下的绝对耗时仍未解决，见 M8d。
+- [ ] M8d **真实分辨率 VAE 解码仍是主机内存受限（480×832/49 帧 344 s）**
+  分段计时（`LCAT_VAE_PROF=1`，480×832、T=13）：
+  up3 **242 s（70%）**、up2 68 s、up1 17 s、head 13 s、middle+attn 1.3 s。
+  up3 与 up2 的 FLOPs 完全相同（各 2.9e13 MACs），却慢 4 倍：up3 在
+  480×832 下单层激活就是 7.5 GB，整段 resblock 同时存活
+  act/dst/shortcut/hidden/main ≈ 33.7 GB，超过本机 32 GB 物理内存，
+  时间花在换页而不是计算（同一份 kernel 在 64×64 上 845×，在 480×832 上
+  只有个位数倍）。
+  已试过并否决：按帧分块（`LCAT_VAE_CHUNK`）。3 个 resblock × 2 个 causal
+  卷积串联需要 **12 帧**左侧上下文，chunk=8 时要重算 2.5 倍 —— 实测
+  chunk=8 → 446 s、自动分块 → 481 s，都慢于整段 344 s。分块仅作为长片段
+  的内存兜底保留（93 帧段整段需 ~64 GB，必然 OOM，此时必须设
+  `LCAT_VAE_CHUNK`）。
+  正确做法（未做）：照参考实现的 streaming decode，每个卷积缓存最近 2 帧
+  输入（feat_cache）、按 2 帧推进。既无重复计算，工作集也只有
+  2 帧 × 每层通道，可让 480×832 回到与 FLOPs 相称的量级
+  （理想 ~3 s，含每层 PCIe 往返估计 30~60 s）。
 ---
 
 ## 里程碑依赖
@@ -970,6 +999,14 @@ M8a 已补齐：rank128 DMD/OPSD LoRA 现按 `LoraLoaderBypassModelOnly` 语义
 **0.999999988**（DMD max 5.9e-03 / OPSD max 6.0e-03）；忽略 LoRA 时对同一
 参考只有 0.999803、max 9.95e-01，故 `H6_LORA` 模式阈值收紧到 0.9999。
 
+M8c 已补齐：Wan2.1 VAE 解码从纯 CPU 改为 GPU。conv3d（小层走朴素 kernel、
+大层走 im2col + SGEMM）、RMSNorm、逐帧空间注意力都有 device 实现，
+`LCAT_VAE_CPU=1` 仍可固定走参考路径。三条路径（GPU / 分块 / CPU）对
+ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
+422.5 s，输出逐位一致），真实 480×832/49 帧整段 344 s，.NET 端到端有界
+冒烟 386 s → 212 s。
+
 **仍未完成**：M8b（完整 48 层/93 帧段/512 token 端到端未验证，实测 54 min
 未出片；cond K/V 缓存已实现但生产路径未启用，每步重算 cond 流）与
-M8c（Wan2.1 VAE 解码纯 CPU，占 WebUI 全链路约 80%，真实分辨率不可用）。
+M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，up3 占 70%；
+按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）。

@@ -84,6 +84,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | G6c F16 subnormal | 202752 元素 / 41 subnormal / 0 bad；修复后 UMT5 cosine 0.156→0.403 |
 | G6d 逐层 rel bias | 24 层逐层 cosine 1.000000000；最终 embedding cosine 0.999999989（max 1.575e-04） |
 | M8a DiT + LoRA | 单层单步 noise pred cosine 0.999999988（DMD max 5.9e-03 / OPSD max 6.0e-03）；忽略 LoRA 只得 0.999803、max 9.95e-01 |
+| M8c VAE GPU | k2 device kernel max ≤ 5.96e-08；k3 在 GPU / 分块 / CPU 三条路径均 cos=1.000000000（max 2.03e-06 / 2.74e-06 / 2.74e-06）；64×64 解码 0.5 s vs CPU 422.5 s |
 
 ## 5. 平台与集成验证
 
@@ -142,20 +143,30 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
    DiT 15.9 GB int8 在 24 GB 卡上按层换入换出，当前每步每层都重新反量化 +
    上传权重；cond 流 K/V 缓存已实现但**生产路径尚未启用**（`k5_predict`
    未设 `opts.cond_cache`），每步都重算 cond 流。
-5. **M8c Wan2.1 VAE 解码是纯 CPU 实现**：`lcat_vae_decoder.c` /
-   `lcat_vae_ops.c` 零 CUDA 调用。64×64 单段解码 7 min 03 s，占 WebUI
-   全链路 1046 s 的约 80%；耗时随像素线性增长，480×832 相比 64×64 是
-   97.5 倍像素，据此单段解码 >10 h。对照模式 4 的 `lcat_sd_vae.c`
-   在 512×512×10 帧只需数分钟。**真实分辨率因此从未被验证过。**
-6. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
+5. **M8c Wan2.1 VAE 解码已 GPU 化**（原为纯 CPU）：conv3d（小层朴素 kernel、
+   大层 im2col + SGEMM）、RMSNorm、逐帧空间注意力都接入了 device 实现，
+   `LCAT_VAE_CPU=1` 仍固定走主机参考路径。`lcat_k2_test` 三个 device kernel
+   max ≤ 5.96e-08；`lcat_k3_test` 在 GPU / `LCAT_VAE_CHUNK=2` / CPU 三条路径上
+   对 ComfyUI 参考都是 cosine **1.000000000**。64×64（latent 8×8、T=3）
+   0.5 s vs CPU 422.5 s = **845×**，输出逐位一致；.NET 端到端有界冒烟
+   386 s → **212 s**。
+6. **M8d 真实分辨率 VAE 解码仍受主机内存限制**：480×832（latent 60×104、
+   T=13 → 49 帧）整段 344 s，其中 up3 占 242 s（70%）。up3 与 up2 的 FLOPs
+   相同却慢 4 倍，原因是 up3 单层激活即 7.5 GB，整段 resblock 同时存活约
+   33.7 GB，超过本机 32 GB 物理内存而进入换页。按帧分块（`LCAT_VAE_CHUNK`）
+   因 3×2 个 causal 卷积串联需要 12 帧左侧上下文，chunk=8 要重算 2.5 倍，
+   实测 446 s（自动分块 481 s），均慢于整段 344 s，故仅作为长片段的
+   内存兜底保留。正确解法是参考实现的 feat_cache 流式解码（每层缓存最近
+   2 帧、按 2 帧推进），尚未实现。
+7. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
    仓库外脚本产出 `LCFACE1` 缓存；模式 3 双人 SAM3 文本掩码由外部检测器产出，
    native 端只消费 mask，不声称实现检测器。
-7. **近似实现**：模式 1/2/3 结果 JSON 如实标注 VAE encoder 近似与
+8. **近似实现**：模式 1/2/3 结果 JSON 如实标注 VAE encoder 近似与
    sol_attn 编译核的 F32 近似；MuseTalk/SD-VAE/RealESRGAN 当前为 F32，未启用
    FP16 tensor-core 与批量流式管道。
-8. **显存规划**：K6 的 `vram_plan` 按权重文件大小与文档化运行时张力估算，
+9. **显存规划**：K6 的 `vram_plan` 按权重文件大小与文档化运行时张力估算，
    非实时 allocator 计数；实测 4090 上换入换出后峰值驻留估算 17282 MB < 24564 MB。
-9. **回归规模**：端到端测试为 0.4 s / 10 帧小样本，用于验证链路与封装正确性，
+10. **回归规模**：端到端测试为 0.4 s / 10 帧小样本，用于验证链路与封装正确性，
    不等价于长视频质量或吞吐验收。
 
 ## 7. 最终验收清单

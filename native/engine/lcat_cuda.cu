@@ -1257,6 +1257,160 @@ __global__ void lcat_vae_conv3d_kernel(
     out[((size_t)o * out_t + ot) * out_plane + (size_t)oy * out_w + ow] = acc;
 }
 
+/* M8c: im2col + SGEMM Conv3d.
+ *
+ * The naive kernel above costs C_in*kt*kh*kw global loads per output element,
+ * which dominates the decoder (measured 7 min for one 64x64 segment).  Turning
+ * the convolution into one GEMM per output-position chunk removes the
+ * redundant weight reads: the column matrix is materialised once per chunk and
+ * multiplied with the [O, K] weight matrix.  Small convolutions keep the naive
+ * kernel because the im2col materialisation would cost more than it saves.
+ *
+ * col layout: [K, n_count] row-major with K = C_in*kt*kh*kw, n a flattened
+ * (out_t, out_y, out_x) index.  cuBLAS is column-major, so the GEMM is issued
+ * as out^T[n, O] = col^T[n, K] * w^T[K, O]. */
+__global__ void lcat_vae_im2col_kernel(
+    const float *__restrict__ x, float *__restrict__ col,
+    int c_in, int in_t, int in_h, int in_w,
+    int kt, int kh, int kw, int st, int sh, int sw, int pad_t, int pad_s,
+    int out_t, int out_h, int out_w, long k_total,
+    int n_begin, int n_count) {
+    long total = k_total * (long)n_count;
+    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long)gridDim.x * blockDim.x) {
+        long k = idx / n_count;
+        int n = (int)(idx % n_count);
+        int n_global = n_begin + n;
+        int rem = (int)k;
+        int dx = rem % kw; rem /= kw;
+        int dy = rem % kh; rem /= kh;
+        int dt = rem % kt; rem /= kt;
+        int ic = rem;
+        int ox = n_global % out_w; n_global /= out_w;
+        int oy = n_global % out_h;
+        int ot = n_global / out_h;
+        int it = ot * st + dt - pad_t;
+        int iy = oy * sh + dy - pad_s;
+        int ix = ox * sw + dx - pad_s;
+        float v = 0.0f;
+        if (it >= 0 && it < in_t && iy >= 0 && iy < in_h && ix >= 0 && ix < in_w)
+            v = x[((long)ic * in_t + it) * in_h * in_w + (long)iy * in_w + ix];
+        col[idx] = v;
+    }
+}
+
+/* Fold the bias and scatter the [O, n_count] GEMM result back into the
+ * [O, n_total] output, which is not contiguous along n once chunked. */
+__global__ void lcat_vae_conv_scatter_kernel(
+    const float *__restrict__ src, const float *__restrict__ bias,
+    float *__restrict__ out, int out_c, long n_total,
+    int n_begin, int n_count) {
+    long total = (long)out_c * n_count;
+    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long)gridDim.x * blockDim.x) {
+        int c = (int)(idx / n_count);
+        int n = (int)(idx % n_count);
+        out[(long)c * n_total + n_begin + n] =
+            src[idx] + (bias ? bias[c] : 0.0f);
+    }
+}
+
+/* 256 MB of column matrix per chunk: large enough for the GEMM to reach peak
+ * throughput, small enough that a 96x27x480x832 layer does not need a
+ * multi-gigabyte scratch allocation. */
+#define LCAT_VAE_COL_BYTES (256u * 1024u * 1024u)
+
+/* Device-resident form: d_x / d_weight / d_bias / d_out all live on the GPU.
+ * The host wrapper below uploads and downloads; the streaming decoder uses this
+ * one directly so a block's activations never cross PCIe. */
+static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
+                                int in_t, int in_h, int in_w,
+                                const float *d_x, const float *d_weight,
+                                const float *d_bias, float *d_out,
+                                int out_t, int out_h, int out_w) {
+    const long k_total = (long)desc->in_channels * desc->kernel_t *
+                         desc->kernel_h * desc->kernel_w;
+    const long n_total = (long)out_t * out_h * out_w;
+    const long out_c = desc->out_channels;
+    long n_chunk = (long)(LCAT_VAE_COL_BYTES / (sizeof(float) * (size_t)k_total));
+    if (n_chunk < 1) n_chunk = 1;
+    if (n_chunk > n_total) n_chunk = n_total;
+
+    float *dcol = NULL, *dtmp = NULL;
+    int ok = 0;
+    if (!set_cuda_error("cudaMalloc(conv3d col)",
+                        cudaMalloc((void **)&dcol,
+                                   (size_t)k_total * (size_t)n_chunk *
+                                   sizeof(float)))) goto cleanup;
+    if (!set_cuda_error("cudaMalloc(conv3d tmp)",
+                        cudaMalloc((void **)&dtmp,
+                                   (size_t)out_c * (size_t)n_chunk *
+                                   sizeof(float)))) goto cleanup;
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        goto cleanup;
+
+    const float alpha = 1.0f, beta = 0.0f;
+    for (long begin = 0; begin < n_total; begin += n_chunk) {
+        long count = n_total - begin < n_chunk ? n_total - begin : n_chunk;
+        int n_count = (int)count;
+        long col_elems = k_total * count;
+        int blocks = (int)((col_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_vae_im2col_kernel<<<blocks, 256>>>(
+            d_x, dcol, desc->in_channels, in_t, in_h, in_w,
+            desc->kernel_t, desc->kernel_h, desc->kernel_w,
+            desc->stride_t, desc->stride_h, desc->stride_w,
+            desc->pad_front, desc->pad_spatial,
+            out_t, out_h, out_w, k_total, (int)begin, n_count);
+        if (!finish_kernel()) goto cleanup;
+
+        if (!set_cublas_error("cublasSgemm(vae conv3d)",
+                cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            n_count, (int)out_c, (int)k_total,
+                            &alpha, dcol, n_count, d_weight, (int)k_total,
+                            &beta, dtmp, n_count))) goto cleanup;
+
+        long out_elems = out_c * count;
+        blocks = (int)((out_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_vae_conv_scatter_kernel<<<blocks, 256>>>(
+            dtmp, d_bias, d_out, (int)out_c, n_total, (int)begin, n_count);
+        if (!finish_kernel()) goto cleanup;
+    }
+    ok = 1;
+cleanup:
+    cudaFree(dcol); cudaFree(dtmp);
+    return ok;
+}
+
+/* Host wrapper: upload the activation, run the device kernel, copy back. */
+static int vae_conv3d_sgemm(const lcat_conv3d_desc *desc,
+                            int in_t, int in_h, int in_w,
+                            const float *x, const float *d_weight,
+                            const float *d_bias, float *out,
+                            int out_t, int out_h, int out_w) {
+    const long out_c = desc->out_channels;
+    const long n_total = (long)out_t * out_h * out_w;
+    float *dx = NULL, *dout = NULL;
+    int ok = 0;
+    if (!upload_array(x, (size_t)desc->in_channels * in_t * in_h * in_w, &dx))
+        return 0;
+    if (!set_cuda_error("cudaMalloc(conv3d out)",
+                        cudaMalloc((void **)&dout,
+                                   (size_t)out_c * (size_t)n_total *
+                                   sizeof(float)))) goto cleanup;
+    if (!vae_conv3d_sgemm_dev(desc, in_t, in_h, in_w, dx, d_weight, d_bias,
+                              dout, out_t, out_h, out_w)) goto cleanup;
+    if (!set_cuda_error("cudaMemcpy(vae conv3d)",
+            cudaMemcpy(out, dout, (size_t)out_c * (size_t)n_total *
+                                   sizeof(float), cudaMemcpyDeviceToHost)))
+        goto cleanup;
+    ok = 1;
+cleanup:
+    cudaFree(dx); cudaFree(dout);
+    return ok;
+}
+
 int lcat_cuda_vae_conv3d_f32(const lcat_conv3d_desc *desc,
                              int in_t, int in_h, int in_w,
                              const float *x, const float *weight,
@@ -1279,6 +1433,28 @@ int lcat_cuda_vae_conv3d_f32(const lcat_conv3d_desc *desc,
                 desc->kernel_t * desc->kernel_h * desc->kernel_w;
     size_t on = (size_t)desc->out_channels * out_t * out_h * out_w;
     float *dx = NULL, *dw = NULL, *db = NULL, *dout = NULL;
+
+    /* The im2col path materialises K*n floats of scratch per chunk, so it only
+     * pays off once the convolution has real work to do.  1e7 MACs is roughly
+     * where a 64x64 layer with 3x3x3 kernels crosses over. */
+    {
+        double macs = (double)desc->in_channels * desc->kernel_t *
+                      desc->kernel_h * desc->kernel_w *
+                      (double)desc->out_channels * out_t * out_h * out_w;
+        if (macs >= 1e7) {
+            int ok;
+            if (!upload_array(weight, wn, &dw)) return 0;
+            if (bias && !upload_array(bias, (size_t)desc->out_channels, &db)) {
+                cudaFree(dw);
+                return 0;
+            }
+            ok = vae_conv3d_sgemm(desc, in_t, in_h, in_w, x, dw, db, out,
+                                  out_t, out_h, out_w);
+            cudaFree(dw); cudaFree(db);
+            return ok;
+        }
+    }
+
     int total = (int)on;
     int blocks = (total + 255) / 256;
     if (!upload_array(x, xn, &dx)) goto fail;
@@ -1352,6 +1528,319 @@ int lcat_cuda_vae_rms_norm_f32(const float *x, const float *gamma,
 fail:
     cudaFree(dx); cudaFree(dg); cudaFree(dout);
     return 0;
+}
+
+/* M8c: Wan VAE spatial self-attention, one frame at a time.
+ *
+ * The host implementation is a triple loop in double precision: at the
+ * 480x832 latent resolution (60x104 = 6240 tokens, 384 channels) a single
+ * frame costs 2*6240^2*384 = 30 GFLOP, which is ~6 s per frame on one core and
+ * dominates the decoder once the convolutions are on the GPU.  Here the same
+ * math runs as two SGEMMs plus a softmax over a materialised [N, N] score
+ * matrix (156 MB at that resolution, comfortably inside 24 GB).
+ *
+ * qkv is channel-major [3C, T, N]; out is [C, T, N] like the host version. */
+__global__ void lcat_vae_attn_gather_kernel(
+    const float *__restrict__ qkv, float *__restrict__ q,
+    float *__restrict__ k, float *__restrict__ v,
+    int channels, int frames, int tokens, int f) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)tokens * channels;
+    if (idx >= total) return;
+    int i = (int)(idx / channels);
+    int ch = (int)(idx % channels);
+    long base = (long)f * tokens + i;
+    long stride = (long)frames * tokens;
+    q[idx] = qkv[(long)ch * stride + base];
+    k[idx] = qkv[(long)(channels + ch) * stride + base];
+    v[idx] = qkv[(long)(2 * channels + ch) * stride + base];
+}
+
+__global__ void lcat_vae_attn_softmax_kernel(float *__restrict__ s,
+                                             int tokens, float scale) {
+    int row = blockIdx.x;
+    if (row >= tokens) return;
+    float *r = s + (long)row * tokens;
+    __shared__ float red[256];
+    int tid = threadIdx.x;
+    float m = -INFINITY;
+    for (int j = tid; j < tokens; j += blockDim.x) {
+        float val = r[j] * scale;
+        r[j] = val;
+        if (val > m) m = val;
+    }
+    red[tid] = m;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (tid < step && red[tid + step] > red[tid]) red[tid] = red[tid + step];
+        __syncthreads();
+    }
+    m = red[0];
+    float sum = 0.0f;
+    for (int j = tid; j < tokens; j += blockDim.x) {
+        float e = __expf(r[j] - m);
+        r[j] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (tid < step) red[tid] += red[tid + step];
+        __syncthreads();
+    }
+    float inv = 1.0f / red[0];
+    for (int j = tid; j < tokens; j += blockDim.x) r[j] *= inv;
+}
+
+__global__ void lcat_vae_attn_scatter_kernel(
+    const float *__restrict__ o, float *__restrict__ out,
+    int channels, int frames, int tokens, int f) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)tokens * channels;
+    if (idx >= total) return;
+    int i = (int)(idx / channels);
+    int ch = (int)(idx % channels);
+    out[(long)ch * (long)frames * tokens + (long)f * tokens + i] = o[idx];
+}
+
+/* Device-resident form: d_qkv and d_out are already on the GPU. */
+int lcat_cuda_vae_attention_dev(const float *d_qkv, int channels, int frames,
+                                int tokens, float *d_out) {
+    if (!d_qkv || !d_out || channels < 1 || frames < 1 || tokens < 1)
+        return set_error_msg("vae_attention_dev: bad arguments");
+    const long nc = (long)tokens * channels;
+    const long nn = (long)tokens * tokens;
+    float *dq = NULL, *dk = NULL, *dv = NULL;
+    float *ds = NULL, *dprod = NULL;
+    int ok = 0;
+    if (!set_cuda_error("cudaMalloc(vae attn q)",
+                        cudaMalloc((void **)&dq, (size_t)nc * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(vae attn k)",
+                        cudaMalloc((void **)&dk, (size_t)nc * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(vae attn v)",
+                        cudaMalloc((void **)&dv, (size_t)nc * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(vae attn s)",
+                        cudaMalloc((void **)&ds, (size_t)nn * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(vae attn prod)",
+                        cudaMalloc((void **)&dprod, (size_t)nc * sizeof(float))))
+        goto cleanup;
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        goto cleanup;
+
+    const float one = 1.0f, zero = 0.0f;
+    const float scale = 1.0f / sqrtf((float)channels);
+    int gblocks = (int)((nc + 255) / 256);
+    if (gblocks > 65535) gblocks = 65535;
+    int sblocks = gblocks;
+
+    for (int f = 0; f < frames; ++f) {
+        lcat_vae_attn_gather_kernel<<<gblocks, 256>>>(
+            d_qkv, dq, dk, dv, channels, frames, tokens, f);
+        if (!finish_kernel()) goto cleanup;
+
+        /* cuBLAS writes C column-major, so asking for C[n][m] = S^T[n][m]
+         * makes the buffer row-major S -- which is the layout the row-wise
+         * softmax below needs.  With A=k (OP_T) and B=q (OP_N) both declared
+         * as [channels, tokens] column-major views of the row-major [tokens,
+         * channels] buffers, lda = ldb = channels stays >= the operand rows
+         * even when tokens > channels. */
+        if (!set_cublas_error("cublasSgemm(vae attn scores)",
+                cublasSgemm(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            tokens, tokens, channels, &one,
+                            dk, channels, dq, channels, &zero, ds, tokens)))
+            goto cleanup;
+
+        lcat_vae_attn_softmax_kernel<<<tokens, 256>>>(ds, tokens, scale);
+        if (!finish_kernel()) goto cleanup;
+
+        /* O^T = V^T * S^T, i.e. O = S * V. */
+        if (!set_cublas_error("cublasSgemm(vae attn values)",
+                cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            channels, tokens, tokens, &one,
+                            dv, channels, ds, tokens, &zero, dprod, channels)))
+            goto cleanup;
+
+        lcat_vae_attn_scatter_kernel<<<sblocks, 256>>>(
+            dprod, d_out, channels, frames, tokens, f);
+        if (!finish_kernel()) goto cleanup;
+    }
+    ok = 1;
+cleanup:
+    cudaFree(dq); cudaFree(dk); cudaFree(dv);
+    cudaFree(ds); cudaFree(dprod);
+    return ok;
+}
+
+int lcat_cuda_vae_attention_f32(const float *qkv, int channels, int frames,
+                                int tokens, float *out) {
+    if (!qkv || !out || channels < 1 || frames < 1 || tokens < 1)
+        return set_error_msg("vae_attention: bad arguments");
+    float *dqkv = NULL, *dout = NULL;
+    int ok = 0;
+    if (!upload_array(qkv, (size_t)3 * channels * frames * tokens, &dqkv))
+        return 0;
+    if (!set_cuda_error("cudaMalloc(vae attn out)",
+                        cudaMalloc((void **)&dout,
+                                   (size_t)channels * frames * tokens *
+                                   sizeof(float)))) goto cleanup;
+    if (!lcat_cuda_vae_attention_dev(dqkv, channels, frames, tokens, dout))
+        goto cleanup;
+    if (!set_cuda_error("cudaMemcpy(vae attention)",
+            cudaMemcpy(out, dout,
+                       (size_t)channels * frames * tokens * sizeof(float),
+                       cudaMemcpyDeviceToHost))) goto cleanup;
+    ok = 1;
+cleanup:
+    cudaFree(dqkv); cudaFree(dout);
+    return ok;
+}
+
+/* --- M8c: device-resident VAE helpers ------------------------------------ */
+void *lcat_cuda_vae_dev_alloc(size_t bytes) {
+    void *p = NULL;
+    if (!bytes) return NULL;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        set_error_msg("cudaMalloc(vae): %s", cudaGetErrorString(cudaGetLastError()));
+        return NULL;
+    }
+    return p;
+}
+
+void lcat_cuda_vae_dev_free(void *p) {
+    if (p) cudaFree(p);
+}
+
+int lcat_cuda_vae_upload(const void *host, size_t bytes, void *dev) {
+    if (!host || !dev || !bytes) return set_error_msg("vae_upload: bad args");
+    return set_cuda_error("cudaMemcpy(vae upload)",
+                          cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice));
+}
+
+int lcat_cuda_vae_download(const void *dev, void *host, size_t bytes) {
+    if (!dev || !host || !bytes) return set_error_msg("vae_download: bad args");
+    return set_cuda_error("cudaMemcpy(vae download)",
+                          cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost));
+}
+
+int lcat_cuda_vae_rms_norm_dev(const float *d_x, const float *d_gamma,
+                               int channels, int frames, int height, int width,
+                               float eps, float *d_out) {
+    if (!d_x || !d_gamma || !d_out || channels < 1 || frames < 1 ||
+        height < 1 || width < 1 || eps <= 0.0f)
+        return set_error_msg("vae_rms_norm_dev: bad arguments");
+    size_t pixels = (size_t)frames * height * width;
+    int blocks = (int)((pixels + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_vae_rms_norm_kernel<<<blocks, 256>>>(
+        d_x, d_gamma, channels, pixels, eps, d_out);
+    return finish_kernel();
+}
+
+__global__ void lcat_vae_nearest2x_kernel(const float *__restrict__ src,
+                                          float *__restrict__ out,
+                                          int c, int h, int w,
+                                          long src_stride) {
+    int h2 = h * 2, w2 = w * 2;
+    long total = (long)c * h2 * w2;
+    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long)gridDim.x * blockDim.x) {
+        int ch = (int)(idx / ((long)h2 * w2));
+        long rem = idx % ((long)h2 * w2);
+        int y = (int)(rem / w2);
+        int x = (int)(rem % w2);
+        out[idx] = src[(long)ch * src_stride + (long)(y >> 1) * w + (x >> 1)];
+    }
+}
+
+int lcat_cuda_vae_nearest2x_dev(const float *d_src, size_t src_stride,
+                                float *d_out, int c, int h, int w) {
+    if (!d_src || !d_out || c < 1 || h < 1 || w < 1)
+        return set_error_msg("vae_nearest2x: bad arguments");
+    long total = (long)c * (h * 2) * (w * 2);
+    int blocks = (int)((total + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_vae_nearest2x_kernel<<<blocks, 256>>>(
+        d_src, d_out, c, h, w, (long)src_stride);
+    return finish_kernel();
+}
+
+__global__ void lcat_vae_silu_kernel(float *__restrict__ x, long n) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long)gridDim.x * blockDim.x) {
+        float v = x[i];
+        x[i] = v / (1.0f + __expf(-v));
+    }
+}
+
+int lcat_cuda_vae_silu_dev(float *d_x, size_t n) {
+    if (!d_x || !n) return set_error_msg("vae_silu: bad arguments");
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_vae_silu_kernel<<<blocks, 256>>>(d_x, (long)n);
+    return finish_kernel();
+}
+
+__global__ void lcat_vae_add_kernel(float *__restrict__ x,
+                                    const float *__restrict__ y, long n) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long)gridDim.x * blockDim.x)
+        x[i] += y[i];
+}
+
+int lcat_cuda_vae_add_dev(float *d_x, const float *d_y, size_t n) {
+    if (!d_x || !d_y || !n) return set_error_msg("vae_add: bad arguments");
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_vae_add_kernel<<<blocks, 256>>>(d_x, d_y, (long)n);
+    return finish_kernel();
+}
+
+int lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n) {
+    if (!d_dst || !d_src || !n) return set_error_msg("vae_copy: bad arguments");
+    return set_cuda_error("cudaMemcpy(vae copy)",
+                          cudaMemcpy(d_dst, d_src, n * sizeof(float),
+                                     cudaMemcpyDeviceToDevice));
+}
+
+int lcat_cuda_vae_zero_dev(float *d_x, size_t n) {
+    if (!d_x || !n) return set_error_msg("vae_zero: bad arguments");
+    return set_cuda_error("cudaMemset(vae zero)",
+                          cudaMemset(d_x, 0, n * sizeof(float)));
+}
+
+int lcat_cuda_vae_conv3d_dev(const lcat_conv3d_desc *desc,
+                             int in_t, int in_h, int in_w,
+                             const float *d_x, const float *d_w,
+                             const float *d_b, float *d_out) {
+    if (!desc || !d_x || !d_w || !d_out || in_t < 1 || in_h < 1 || in_w < 1)
+        return set_error_msg("vae_conv3d_dev: bad arguments");
+    int out_t, out_h, out_w;
+    lcat_vae_conv3d_shape(desc, in_t, in_h, in_w, &out_t, &out_h, &out_w);
+    if (out_t < 1 || out_h < 1 || out_w < 1)
+        return set_error_msg("vae_conv3d_dev: output shape invalid");
+    {
+        double macs = (double)desc->in_channels * desc->kernel_t *
+                      desc->kernel_h * desc->kernel_w *
+                      (double)desc->out_channels * out_t * out_h * out_w;
+        if (macs >= 1e7)
+            return vae_conv3d_sgemm_dev(desc, in_t, in_h, in_w, d_x, d_w, d_b,
+                                        d_out, out_t, out_h, out_w);
+    }
+    size_t on = (size_t)desc->out_channels * out_t * out_h * out_w;
+    int blocks = (int)((on + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_vae_conv3d_kernel<<<blocks, 256>>>(
+        desc->in_channels, desc->out_channels,
+        desc->kernel_t, desc->kernel_h, desc->kernel_w,
+        desc->stride_t, desc->stride_h, desc->stride_w,
+        desc->pad_front, desc->pad_spatial,
+        in_t, in_h, in_w, out_t, out_h, out_w,
+        d_x, d_w, d_b, d_out);
+    return finish_kernel();
 }
 
 /* ------------------------------------------------------------------------ */

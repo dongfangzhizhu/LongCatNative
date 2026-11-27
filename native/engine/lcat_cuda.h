@@ -127,6 +127,35 @@ int lcat_cuda_vae_conv3d_f32(const lcat_conv3d_desc *desc,
 int lcat_cuda_vae_rms_norm_f32(const float *x, const float *gamma,
                                int channels, int frames, int height, int width,
                                float eps, float *out);
+/* M8c: single-head spatial self-attention per frame. qkv is channel-major
+ * [3C, T, N] (query, key, value stacked on the channel axis); out is
+ * [C, T, N]. Scaling is 1/sqrt(C), matching the host reference. */
+int lcat_cuda_vae_attention_f32(const float *qkv, int channels, int frames,
+                                int tokens, float *out);
+
+/* --- M8c: device-resident Wan VAE path ------------------------------------ */
+/* These take pointers that already live on the device, so a decode can keep
+ * every intermediate activation in VRAM instead of paying a PCIe round trip
+ * per layer.  Allocation is explicit; the caller owns everything. */
+void *lcat_cuda_vae_dev_alloc(size_t bytes);
+void  lcat_cuda_vae_dev_free(void *p);
+int   lcat_cuda_vae_upload(const void *host, size_t bytes, void *dev);
+int   lcat_cuda_vae_download(const void *dev, void *host, size_t bytes);
+int   lcat_cuda_vae_conv3d_dev(const lcat_conv3d_desc *desc,
+                               int in_t, int in_h, int in_w,
+                               const float *d_x, const float *d_w,
+                               const float *d_b, float *d_out);
+int   lcat_cuda_vae_rms_norm_dev(const float *d_x, const float *d_gamma,
+                                 int channels, int frames, int height, int width,
+                                 float eps, float *d_out);
+int   lcat_cuda_vae_attention_dev(const float *d_qkv, int channels, int frames,
+                                  int tokens, float *d_out);
+int   lcat_cuda_vae_nearest2x_dev(const float *d_src, size_t src_stride,
+                                  float *d_out, int c, int h, int w);
+int   lcat_cuda_vae_silu_dev(float *d_x, size_t n);
+int   lcat_cuda_vae_add_dev(float *d_x, const float *d_y, size_t n);
+int   lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n);
+int   lcat_cuda_vae_zero_dev(float *d_x, size_t n);
 
 #ifdef __cplusplus
 }

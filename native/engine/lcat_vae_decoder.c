@@ -7,6 +7,7 @@
  * behaviour without Python or a cache graph. */
 #include "lcat_vae_decoder.h"
 
+#include "lcat_cuda.h"
 #include "lcat_tensor.h"
 #include "lcat_vae_ops.h"
 
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define VAE_RES_BLOCKS 3
 #define VAE_UP_BLOCKS 4
@@ -24,6 +26,42 @@ typedef struct {
     float *weight;
     float *bias;
 } vae_conv;
+
+/* M8c: the K2 kernels have had device implementations since K2, but the
+ * decoder only ever called the host ones.  Set at load time; LCAT_VAE_CPU=1
+ * pins the reference path so the K2/K3 alignment tests can still compare
+ * against it. */
+static int g_vae_gpu = 0;
+
+/* LCAT_VAE_PROF=1 prints per-stage wall time.  The 480x832 decode is a
+ * multi-minute job, so guessing which stage dominates wastes more time than
+ * the instrumentation costs. */
+static int g_vae_prof = 0;
+
+/* Frames per temporal chunk in the tail stages.  0 (default) runs the whole
+ * clip, which measured fastest on this machine.  LCAT_VAE_CHUNK=n forces a
+ * chunk, which bounds host memory for long segments.
+ *
+ * Chunking is a memory knob, not a speed knob: a stage chains 3 resblocks x 2
+ * causal convs, so each chunk must recompute 12 frames of context.  Measured
+ * at 480x832/49 frames: whole-clip 344 s, chunk=8 446 s, auto-chunk 481 s.
+ * It only pays off where the whole-clip form no longer fits (a 93-frame
+ * segment needs ~64 GB of host RAM, well past this machine's 32 GB). */
+static int g_vae_chunk = 0;
+
+static double vae_now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static void vae_prof_mark(const char *label, double *since) {
+    if (!g_vae_prof) return;
+    double now = vae_now_ms();
+    fprintf(stderr, "vae-prof %-14s %9.1f ms\n", label, now - *since);
+    fflush(stderr);
+    *since = now;
+}
 
 typedef struct {
     int in, out;
@@ -202,6 +240,15 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
 
     if (error && error_size) error[0] = 0;
     if (!path || !lcat_st_open(path, &h, error, error_size)) return NULL;
+    {
+        const char *force_cpu = getenv("LCAT_VAE_CPU");
+        int pin_cpu = force_cpu && *force_cpu && *force_cpu != '0';
+        const char *prof = getenv("LCAT_VAE_PROF");
+        const char *chunk = getenv("LCAT_VAE_CHUNK");
+        g_vae_gpu = !pin_cpu && lcat_cuda_runtime_available();
+        g_vae_prof = prof && *prof && *prof != '0';
+        if (chunk && *chunk) g_vae_chunk = atoi(chunk);
+    }
     d = (lcat_wan21_vae_decoder *)calloc(1, sizeof(*d));
     if (!d) {
         lcat_st_close(&h);
@@ -271,8 +318,27 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
 
 static int conv_run(const vae_conv *c, const float *x, int t, int h, int w,
                     float *out, char *error, size_t error_size) {
+    if (g_vae_gpu) {
+        if (lcat_cuda_vae_conv3d_f32(&c->desc, t, h, w, x, c->weight, c->bias,
+                                     out)) return 1;
+        return vae_fail(error, error_size, "vae conv3d (cuda): %s",
+                        lcat_cuda_last_error());
+    }
     return lcat_vae_conv3d_f32(&c->desc, t, h, w, x, c->weight, c->bias,
                                out, error, error_size);
+}
+
+static int norm_run(const float *x, const float *gamma, int channels,
+                    int t, int h, int w, float *out,
+                    char *error, size_t error_size) {
+    if (g_vae_gpu) {
+        if (lcat_cuda_vae_rms_norm_f32(x, gamma, channels, t, h, w, 1e-12f,
+                                       out)) return 1;
+        return vae_fail(error, error_size, "vae rms_norm (cuda): %s",
+                        lcat_cuda_last_error());
+    }
+    return lcat_vae_rms_norm_f32(x, gamma, channels, t, h, w, 1e-12f,
+                                 out, error, error_size);
 }
 
 static void dump_stage(const char *dir, const char *name,
@@ -307,7 +373,8 @@ static int resblock_run(const vae_resblock *rb, const float *x,
     float *main = (float *)malloc(out_count * sizeof(float));
     if (!shortcut || !hidden || !main) {
         free(shortcut); free(hidden); free(main);
-        return vae_fail(error, error_size, "VAE resblock OOM");
+        return vae_fail(error, error_size,
+                        "VAE resblock OOM (set LCAT_VAE_CHUNK=16 to bound host memory)");
     }
     int ok = 1;
     if (rb->has_sc) {
@@ -315,14 +382,14 @@ static int resblock_run(const vae_resblock *rb, const float *x,
     } else {
         memcpy(shortcut, x, out_count * sizeof(float));
     }
-    if (ok) ok = lcat_vae_rms_norm_f32(x, rb->g0, rb->in, t, h, w,
-                                       1e-12f, hidden, error, error_size);
+    if (ok) ok = norm_run(x, rb->g0, rb->in, t, h, w, hidden,
+                          error, error_size);
     if (ok) {
         silu_inplace(hidden, in_count);
         ok = conv_run(&rb->a, hidden, t, h, w, main, error, error_size);
     }
-    if (ok) ok = lcat_vae_rms_norm_f32(main, rb->g1, rb->out, t, h, w,
-                                       1e-12f, main, error, error_size);
+    if (ok) ok = norm_run(main, rb->g1, rb->out, t, h, w, main,
+                          error, error_size);
     if (ok) {
         silu_inplace(main, out_count);
         ok = conv_run(&rb->b, main, t, h, w, out, error, error_size);
@@ -345,8 +412,8 @@ static int attn_run(const vae_attn *attn, float *x, int t, int h, int w,
         return vae_fail(error, error_size, "VAE attention OOM");
     }
     int ok = 1;
-    if (ok) ok = lcat_vae_rms_norm_f32(x, attn->gamma, c, t, h, w,
-                                       1e-12f, normed, error, error_size);
+    if (ok) ok = norm_run(x, attn->gamma, c, t, h, w, normed,
+                          error, error_size);
     if (ok) ok = conv_run(&attn->qkv, normed, t, h, w, qkv, error, error_size);
     if (!ok) {
         free(normed); free(qkv); free(proj_in); free(proj_out);
@@ -354,7 +421,14 @@ static int attn_run(const vae_attn *attn, float *x, int t, int h, int w,
     }
 
     const float scale = 1.0f / sqrtf((float)c);
-    for (int f = 0; f < t; ++f) {
+    if (g_vae_gpu) {
+        if (!lcat_cuda_vae_attention_f32(qkv, c, t, (int)tokens, proj_in)) {
+            free(normed); free(qkv); free(proj_in); free(proj_out);
+            return vae_fail(error, error_size, "vae attention (cuda): %s",
+                            lcat_cuda_last_error());
+        }
+    }
+    for (int f = 0; !g_vae_gpu && f < t; ++f) {
         float *q = (float *)malloc(tokens * c * sizeof(float));
         float *k = (float *)malloc(tokens * c * sizeof(float));
         float *v = (float *)malloc(tokens * c * sizeof(float));
@@ -436,8 +510,13 @@ static void scatter_frame(float *tensor, int c, int t_full,
 
 static float *upblock_run(const vae_up *up, const float *x, int t, int h, int w,
                           char *error, size_t error_size) {
+    double prof = vae_now_ms();
     float *act = (float *)malloc((size_t)up->in * t * h * w * sizeof(float));
-    if (!act) { vae_fail(error, error_size, "VAE upblock OOM"); return NULL; }
+    if (!act) {
+        vae_fail(error, error_size,
+                 "VAE upblock OOM (set LCAT_VAE_CHUNK=16 to bound host memory)");
+        return NULL;
+    }
     memcpy(act, x, (size_t)up->in * t * h * w * sizeof(float));
 
     for (int j = 0; j < VAE_RES_BLOCKS; ++j) {
@@ -449,6 +528,11 @@ static float *upblock_run(const vae_up *up, const float *x, int t, int h, int w,
         }
         free(act);
         act = next;
+        {
+            char label[32];
+            snprintf(label, sizeof(label), "res[%d]", j);
+            vae_prof_mark(label, &prof);
+        }
     }
     if (!up->up_flag) return act;
 
@@ -487,6 +571,7 @@ static float *upblock_run(const vae_up *up, const float *x, int t, int h, int w,
                 free(y); free(act); free(main); free(patch); free(patch2);
                 return NULL;
             }
+            vae_prof_mark("tconv", &prof);
         }
         nearest2x(act, (size_t)t * h * w, patch, up->res_out, h, w);
         ok = conv_run(&up->spatial, patch, 1, h2, w2, patch2,
@@ -502,6 +587,7 @@ static float *upblock_run(const vae_up *up, const float *x, int t, int h, int w,
             if (ok) scatter_frame(main, up->out, t_main, patch2, j + 1, out_plane);
         }
         free(y);
+        vae_prof_mark("spatial", &prof);
     } else {
         for (int f = 0; ok && f < t; ++f) {
             nearest2x(act + (size_t)f * h * w, (size_t)t * h * w,
@@ -518,6 +604,121 @@ static float *upblock_run(const vae_up *up, const float *x, int t, int h, int w,
     return main;
 }
 
+/* Frame-chunked execution of a temporal stage.
+ *
+ * Every convolution here is causal with pad_front = 2, so one conv needs two
+ * frames of left context.  A stage chains 3 resblocks x 2 convs, so the slice
+ * must reach 12 frames back for the output to match the whole-clip run --
+ * with only 2 frames the tail of every chunk is visibly wrong (measured
+ * cosine 0.99979 at 2 frames of context).  Running the stage on the slice
+ * [a-12, b) and keeping the last (b-a) output frames is then exactly
+ * equivalent, while the working set drops from the full clip to chunk+12
+ * frames.  At 480x832 / 49 frames one activation is 7.5 GB, so the
+ * whole-clip form needed ~37 GB of host RAM inside a single resblock and
+ * spent most of its time paging (up3 measured 242 s for the same FLOPs that
+ * up2 does in 68 s). */
+#define VAE_STAGE_LEFT 12   /* 3 resblocks x 2 causal 3x3x3 convs */
+
+static float *upblock_run_chunked(const vae_up *up, const float *act,
+                                  int t, int h, int w, int chunk,
+                                  char *error, size_t error_size) {
+    /* A temporal upsample rewrites the frame grid, so those stages stay
+     * whole-clip (up0/up1 are only ~5% of the decode). */
+    if (up->t_up || chunk <= 0 || chunk >= t)
+        return upblock_run(up, act, t, h, w, error, error_size);
+
+    const int left = VAE_STAGE_LEFT;
+    const int h2 = up->up_flag ? 2 * h : h;
+    const int w2 = up->up_flag ? 2 * w : w;
+    const size_t in_plane = (size_t)h * w;
+    const size_t out_plane = (size_t)h2 * w2;
+    float *dst = (float *)malloc((size_t)up->out * t * out_plane * sizeof(float));
+    float *slice = (float *)malloc((size_t)up->in * (chunk + left) * in_plane *
+                                   sizeof(float));
+    if (!dst || !slice) {
+        free(dst); free(slice);
+        vae_fail(error, error_size, "VAE chunked upblock OOM");
+        return NULL;
+    }
+    for (int a = 0; a < t; a += chunk) {
+        int b = a + chunk < t ? a + chunk : t;
+        int s = a - left > 0 ? a - left : 0;
+        int ts = b - s;
+        for (int c = 0; c < up->in; ++c)
+            memcpy(slice + (size_t)c * ts * in_plane,
+                   act + ((size_t)c * t + s) * in_plane,
+                   (size_t)ts * in_plane * sizeof(float));
+        float *tmp = upblock_run(up, slice, ts, h, w, error, error_size);
+        if (!tmp) { free(dst); free(slice); return NULL; }
+        int keep = b - a, off = a - s;
+        for (int c = 0; c < up->out; ++c)
+            memcpy(dst + ((size_t)c * t + a) * out_plane,
+                   tmp + ((size_t)c * ts + off) * out_plane,
+                   (size_t)keep * out_plane * sizeof(float));
+        free(tmp);
+    }
+    free(slice);
+    return dst;
+}
+
+/* Same trick for the 96 -> 3 head conv, which is another causal 3x3x3 layer
+ * over the largest activation in the graph. */
+static int head_run_chunked(const lcat_wan21_vae_decoder *d, const float *act,
+                            int t, int h, int w, int chunk, float *out,
+                            char *error, size_t error_size) {
+    const size_t plane = (size_t)h * w;
+    if (chunk <= 0 || chunk >= t) {
+        float *head_in = (float *)malloc((size_t)96 * t * plane * sizeof(float));
+        float *head_out = (float *)malloc((size_t)3 * t * plane * sizeof(float));
+        int ok = head_in && head_out;
+        if (!ok) {
+            free(head_in); free(head_out);
+            return vae_fail(error, error_size, "vae_decode head OOM");
+        }
+        ok = norm_run(act, d->head_gamma, 96, t, h, w, head_in, error, error_size);
+        if (ok) {
+            silu_inplace(head_in, (size_t)96 * t * plane);
+            ok = conv_run(&d->head, head_in, t, h, w, head_out, error, error_size);
+        }
+        if (ok) memcpy(out, head_out, (size_t)3 * t * plane * sizeof(float));
+        free(head_in); free(head_out);
+        return ok;
+    }
+
+    float *slice = (float *)malloc((size_t)96 * (chunk + 2) * plane * sizeof(float));
+    float *normed = (float *)malloc((size_t)96 * (chunk + 2) * plane * sizeof(float));
+    float *rgb = (float *)malloc((size_t)3 * (chunk + 2) * plane * sizeof(float));
+    if (!slice || !normed || !rgb) {
+        free(slice); free(normed); free(rgb);
+        return vae_fail(error, error_size, "vae_decode head OOM");
+    }
+    int ok = 1;
+    for (int a = 0; ok && a < t; a += chunk) {
+        int b = a + chunk < t ? a + chunk : t;
+        /* One causal 3x3x3 conv: two frames of left context. */
+        int s = a - 2 > 0 ? a - 2 : 0;
+        int ts = b - s;
+        for (int c = 0; c < 96; ++c)
+            memcpy(slice + (size_t)c * ts * plane,
+                   act + ((size_t)c * t + s) * plane,
+                   (size_t)ts * plane * sizeof(float));
+        ok = norm_run(slice, d->head_gamma, 96, ts, h, w, normed, error, error_size);
+        if (ok) {
+            silu_inplace(normed, (size_t)96 * ts * plane);
+            ok = conv_run(&d->head, normed, ts, h, w, rgb, error, error_size);
+        }
+        if (ok) {
+            int keep = b - a, off = a - s;
+            for (int c = 0; c < 3; ++c)
+                memcpy(out + ((size_t)c * t + a) * plane,
+                       rgb + ((size_t)c * ts + off) * plane,
+                       (size_t)keep * plane * sizeof(float));
+        }
+    }
+    free(slice); free(normed); free(rgb);
+    return ok;
+}
+
 int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
                           const float *z, int frames, int height, int width,
                           float *out, char *error, size_t error_size) {
@@ -526,6 +727,7 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
         return vae_fail(error, error_size, "vae_decode: bad arguments");
     }
     const char *dump = getenv("LCAT_VAE_DUMP");
+    double prof = vae_now_ms();
     const size_t plane = (size_t)frames * height * width;
     float *act = (float *)malloc(LCAT_VAE_Z_DIM * plane * sizeof(float));
     if (!act) return vae_fail(error, error_size, "vae_decode: OOM");
@@ -537,6 +739,7 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
     }
 
     dump_stage(dump, "00_scaled", act, LCAT_VAE_Z_DIM * plane);
+    vae_prof_mark("scale", &prof);
     float *next = (float *)malloc(LCAT_VAE_Z_DIM * plane * sizeof(float));
     int ok = next != NULL;
     if (ok) {
@@ -544,6 +747,7 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
                       error, error_size);
         free(act); act = next;
         dump_stage(dump, "01_conv2", act, LCAT_VAE_Z_DIM * plane);
+        vae_prof_mark("conv2", &prof);
     }
     if (ok) {
         next = (float *)malloc((size_t)384 * plane * sizeof(float));
@@ -553,6 +757,7 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
                           error, error_size);
             free(act); act = next;
             dump_stage(dump, "02_conv1", act, (size_t)384 * plane);
+            vae_prof_mark("conv1", &prof);
         }
     }
     for (int i = 0; ok && i < 2; ++i) {
@@ -563,16 +768,19 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
         free(act); act = next;
         dump_stage(dump, i == 0 ? "03_mid0" : "05_mid2", act,
                    (size_t)384 * plane);
+        vae_prof_mark(i == 0 ? "mid0" : "mid2", &prof);
         if (ok && i == 0) {
             ok = attn_run(&d->attn, act, frames, height, width,
                           error, error_size);
             dump_stage(dump, "04_attn", act, (size_t)384 * plane);
+            vae_prof_mark("attn", &prof);
         }
     }
 
     int t = frames, h = height, w = width;
     for (int i = 0; ok && i < VAE_UP_BLOCKS; ++i) {
-        next = upblock_run(&d->ups[i], act, t, h, w, error, error_size);
+        next = upblock_run_chunked(&d->ups[i], act, t, h, w, g_vae_chunk,
+                                   error, error_size);
         free(act);
         if (!next) { ok = 0; break; }
         act = next;
@@ -587,27 +795,26 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
         }
         if (d->ups[i].t_up) t = 2 * t - 1;
         if (d->ups[i].up_flag) { h *= 2; w *= 2; }
+        {
+            char label[32];
+            snprintf(label, sizeof(label), "up%d", i);
+            vae_prof_mark(label, &prof);
+        }
     }
     if (ok) {
-        const size_t head_count = (size_t)96 * t * h * w;
-        float *head_in = (float *)malloc(head_count * sizeof(float));
         float *head_out = (float *)malloc((size_t)3 * t * h * w * sizeof(float));
-        if (!head_in || !head_out) {
+        if (!head_out) {
             ok = vae_fail(error, error_size, "vae_decode head OOM");
         } else {
-            ok = lcat_vae_rms_norm_f32(act, d->head_gamma, 96, t, h, w,
-                                       1e-12f, head_in, error, error_size);
-            if (ok) {
-                silu_inplace(head_in, head_count);
-                ok = conv_run(&d->head, head_in, t, h, w, head_out,
-                              error, error_size);
-            }
+            ok = head_run_chunked(d, act, t, h, w, g_vae_chunk, head_out,
+                                  error, error_size);
             if (ok) {
                 dump_stage(dump, "07_head", head_out, (size_t)3 * t * h * w);
                 memcpy(out, head_out, (size_t)3 * t * h * w * sizeof(float));
+                vae_prof_mark("head", &prof);
             }
         }
-        free(head_in); free(head_out);
+        free(head_out);
     }
     free(act);
     return ok;

@@ -49,6 +49,15 @@ static int g_vae_prof = 0;
  * segment needs ~64 GB of host RAM, well past this machine's 32 GB). */
 static int g_vae_chunk = 0;
 
+/* M8d: reference-style 2-frame streaming with per-convolution feat_cache.
+ * Only the non-temporal-upsample stages (up2/up3) and the head use it; up0/up1
+ * rewrite the frame grid and are a few percent of the decode.  LCAT_VAE_STREAM=0
+ * pins the original whole-clip/chunked path for A/B. */
+static int g_vae_stream_up = 1;
+static int g_vae_stream_head = 1;
+static int g_vae_stream_up_stage = -1;  /* -1 = all non-t_up stages */
+static int g_vae_stream_step = 8;       /* cache makes the chunk size free */
+
 static double vae_now_ms(void) {
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
@@ -245,8 +254,21 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
         int pin_cpu = force_cpu && *force_cpu && *force_cpu != '0';
         const char *prof = getenv("LCAT_VAE_PROF");
         const char *chunk = getenv("LCAT_VAE_CHUNK");
+        const char *stream = getenv("LCAT_VAE_STREAM");
         g_vae_gpu = !pin_cpu && lcat_cuda_runtime_available();
         g_vae_prof = prof && *prof && *prof != '0';
+        int stream_off = stream && (!strcmp(stream, "0") || !strcmp(stream, "off"));
+        g_vae_stream_up = !stream_off && !(stream && !strcmp(stream, "head"));
+        g_vae_stream_head = !stream_off && !(stream && !strcmp(stream, "up"));
+        {
+            const char *upstage = getenv("LCAT_VAE_STREAM_UP_STAGE");
+            const char *step = getenv("LCAT_VAE_STREAM_STEP");
+            if (upstage && *upstage) g_vae_stream_up_stage = atoi(upstage);
+            if (step && *step) {
+                g_vae_stream_step = atoi(step);
+                if (g_vae_stream_step < 1) g_vae_stream_step = 1;
+            }
+        }
         if (chunk && *chunk) g_vae_chunk = atoi(chunk);
     }
     d = (lcat_wan21_vae_decoder *)calloc(1, sizeof(*d));
@@ -508,6 +530,74 @@ static void scatter_frame(float *tensor, int c, int t_full,
                frame + (size_t)ch * plane, plane * sizeof(float));
 }
 
+/* M8d feat_cache: last two frames of a causal convolution's input, laid out
+ * [C,2,H,W].  The first chunk sees zeros, exactly like pad_front=2. */
+typedef struct {
+    float *data;
+    int channels, h, w;
+} vae_cache2;
+
+static int cache2_alloc(vae_cache2 *c, int channels, int h, int w) {
+    c->channels = channels; c->h = h; c->w = w;
+    c->data = (float *)calloc((size_t)channels * 2 * h * w, sizeof(float));
+    return c->data != NULL;
+}
+
+static void cache2_free(vae_cache2 *c) {
+    free(c->data);
+    memset(c, 0, sizeof(*c));
+}
+
+/* ext = [cache(2) | frames(n)] in channel-major [C,2+n,H,W]. */
+static void cache2_build(const vae_cache2 *c, const float *frames, int n,
+                         float *ext) {
+    const size_t plane = (size_t)c->h * c->w;
+    const size_t fstride = (size_t)n * plane;
+    for (int ch = 0; ch < c->channels; ++ch) {
+        float *dst = ext + (size_t)ch * ((size_t)2 + n) * plane;
+        memcpy(dst, c->data + (size_t)ch * 2 * plane, 2 * plane * sizeof(float));
+        memcpy(dst + 2 * plane, frames + (size_t)ch * fstride,
+               fstride * sizeof(float));
+    }
+}
+
+static void cache2_update(vae_cache2 *c, const float *frames, int n) {
+    const size_t plane = (size_t)c->h * c->w;
+    const size_t fstride = (size_t)n * plane;
+    int keep = n < 2 ? n : 2;
+    int start = n - keep;
+    for (int ch = 0; ch < c->channels; ++ch) {
+        float *dst = c->data + (size_t)ch * 2 * plane;
+        memcpy(dst, frames + (size_t)ch * fstride + (size_t)start * plane,
+               (size_t)keep * plane * sizeof(float));
+        if (keep < 2)
+            memset(dst + (size_t)keep * plane, 0,
+                   (size_t)(2 - keep) * plane * sizeof(float));
+    }
+}
+
+static float *frame_slice(const float *tensor, int channels, int t_full,
+                          int first, int n, size_t plane) {
+    float *slice = (float *)malloc((size_t)channels * n * plane * sizeof(float));
+    if (!slice) return NULL;
+    for (int ch = 0; ch < channels; ++ch)
+        memcpy(slice + (size_t)ch * n * plane,
+               tensor + ((size_t)ch * t_full + first) * plane,
+               n * plane * sizeof(float));
+    return slice;
+}
+
+static float *frame_tail(const float *frames, int ext_t,
+                         int c_out, int n, size_t plane) {
+    float *tail = (float *)malloc((size_t)c_out * n * plane * sizeof(float));
+    if (!tail) return NULL;
+    for (int ch = 0; ch < c_out; ++ch)
+        memcpy(tail + (size_t)ch * n * plane,
+               frames + ((size_t)ch * ext_t + (ext_t - n)) * plane,
+               n * plane * sizeof(float));
+    return tail;
+}
+
 static float *upblock_run(const vae_up *up, const float *x, int t, int h, int w,
                           char *error, size_t error_size) {
     double prof = vae_now_ms();
@@ -602,6 +692,183 @@ static float *upblock_run(const vae_up *up, const float *x, int t, int h, int w,
     free(act); free(patch); free(patch2);
     if (!ok) { free(main); return NULL; }
     return main;
+}
+
+static float *upblock_run_chunked(const vae_up *up, const float *act,
+                                  int t, int h, int w, int chunk,
+                                  char *error, size_t error_size);
+
+/* M8d: streaming equivalent of upblock_run for stages without a temporal
+ * upsample (up2/up3).  Every causal conv in the 3 resblocks keeps its own
+ * last-two-frame cache, so a 2-frame chunk needs no 12-frame recomputation. */
+static float *upblock_run_stream(const vae_up *up, const float *act,
+                                 int t, int h, int w, int step,
+                                 char *error, size_t error_size) {
+    if (up->t_up || step <= 0 || !g_vae_stream_up)
+        return upblock_run_chunked(up, act, t, h, w, 0, error, error_size);
+
+    const int h2 = up->up_flag ? 2 * h : h;
+    const int w2 = up->up_flag ? 2 * w : w;
+    const size_t in_plane = (size_t)h * w;
+    const size_t out_plane = (size_t)h2 * w2;
+    float *dst = (float *)calloc((size_t)up->out * t * out_plane, sizeof(float));
+    if (!dst) {
+        vae_fail(error, error_size, "VAE streaming upblock OOM");
+        return NULL;
+    }
+
+    vae_cache2 cache[VAE_RES_BLOCKS][2];
+    int cache_ok = 1;
+    memset(cache, 0, sizeof(cache));
+    for (int j = 0; j < VAE_RES_BLOCKS; ++j) {
+        cache_ok = cache_ok &&
+                   cache2_alloc(&cache[j][0], up->res[j].in, h, w) &&
+                   cache2_alloc(&cache[j][1], up->res[j].out, h, w);
+    }
+    if (!cache_ok) {
+        for (int j = 0; j < VAE_RES_BLOCKS; ++j) {
+            cache2_free(&cache[j][0]); cache2_free(&cache[j][1]);
+        }
+        free(dst);
+        vae_fail(error, error_size, "VAE feat_cache OOM");
+        return NULL;
+    }
+
+    int ok = 1;
+    for (int a = 0; a < t && ok; a += step) {
+        int n = a + step < t ? step : t - a;
+        float *cur = frame_slice(act, up->in, t, a, n, in_plane);
+        if (!cur) { ok = vae_fail(error, error_size, "VAE stream frame OOM"); break; }
+
+        for (int j = 0; j < VAE_RES_BLOCKS && ok; ++j) {
+            const vae_resblock *rb = &up->res[j];
+            float *hidden = NULL, *hidden_ext = NULL, *main_ext = NULL;
+            float *main = NULL, *main2 = NULL, *main2_ext = NULL;
+            float *out_ext = NULL, *step_out = NULL, *sc = NULL;
+
+            hidden = (float *)malloc((size_t)rb->in * n * in_plane * sizeof(float));
+            hidden_ext = (float *)malloc((size_t)rb->in * (2 + n) * in_plane * sizeof(float));
+            main_ext = (float *)malloc((size_t)rb->out * (2 + n) * in_plane * sizeof(float));
+            ok = hidden && hidden_ext && main_ext;
+            if (!ok) { ok = vae_fail(error, error_size, "VAE stream resblock OOM"); goto next; }
+            ok = norm_run(cur, rb->g0, rb->in, n, h, w, hidden, error, error_size);
+            if (!ok) goto next;
+            silu_inplace(hidden, (size_t)rb->in * n * in_plane);
+            cache2_build(&cache[j][0], hidden, n, hidden_ext);
+            ok = conv_run(&rb->a, hidden_ext, 2 + n, h, w, main_ext, error, error_size);
+            if (!ok) goto next;
+            main = frame_tail(main_ext, 2 + n, rb->out, n, in_plane);
+            cache2_update(&cache[j][0], hidden, n);
+            if (!main) { ok = vae_fail(error, error_size, "VAE stream frame OOM"); goto next; }
+
+            main2 = (float *)malloc((size_t)rb->out * n * in_plane * sizeof(float));
+            main2_ext = (float *)malloc((size_t)rb->out * (2 + n) * in_plane * sizeof(float));
+            out_ext = (float *)malloc((size_t)rb->out * (2 + n) * in_plane * sizeof(float));
+            ok = main2 && main2_ext && out_ext;
+            if (!ok) { ok = vae_fail(error, error_size, "VAE stream resblock OOM"); goto next; }
+            ok = norm_run(main, rb->g1, rb->out, n, h, w, main2, error, error_size);
+            if (!ok) goto next;
+            silu_inplace(main2, (size_t)rb->out * n * in_plane);
+            cache2_build(&cache[j][1], main2, n, main2_ext);
+            ok = conv_run(&rb->b, main2_ext, 2 + n, h, w, out_ext, error, error_size);
+            if (!ok) goto next;
+            step_out = frame_tail(out_ext, 2 + n, rb->out, n, in_plane);
+            cache2_update(&cache[j][1], main2, n);
+            if (!step_out) { ok = vae_fail(error, error_size, "VAE stream frame OOM"); goto next; }
+
+            if (rb->has_sc) {
+                sc = (float *)malloc((size_t)rb->out * n * in_plane * sizeof(float));
+                if (!sc) { ok = vae_fail(error, error_size, "VAE stream shortcut OOM"); goto next; }
+                ok = conv_run(&rb->sc, cur, n, h, w, sc, error, error_size);
+                if (ok) add_inplace(step_out, sc, (size_t)rb->out * n * in_plane);
+            } else {
+                /* has_sc == 0 iff in == out in read_resblock(). */
+                add_inplace(step_out, cur, (size_t)rb->out * n * in_plane);
+            }
+next:
+            free(hidden); free(hidden_ext); free(main_ext);
+            free(main); free(main2); free(main2_ext);
+            free(out_ext); free(sc);
+            if (ok) {
+                float *old = cur;
+                cur = step_out;          /* keep the new chunk alive */
+                step_out = NULL;
+                free(old);
+            } else {
+                free(step_out);
+            }
+        }
+        if (!ok) { free(cur); break; }
+
+        if (up->up_flag) {
+            float *patch = (float *)malloc((size_t)up->res_out * out_plane * sizeof(float));
+            float *patch2 = (float *)malloc((size_t)up->out * out_plane * sizeof(float));
+            if (!patch || !patch2) {
+                free(patch); free(patch2); free(cur);
+                ok = vae_fail(error, error_size, "VAE stream spatial OOM");
+                break;
+            }
+            for (int k = 0; k < n; ++k) {
+                nearest2x(cur + (size_t)k * in_plane, (size_t)n * in_plane,
+                          patch, up->res_out, h, w);
+                ok = conv_run(&up->spatial, patch, 1, h2, w2, patch2, error, error_size);
+                if (!ok) break;
+                scatter_frame(dst, up->out, t, patch2, a + k, out_plane);
+            }
+            free(patch); free(patch2);
+        } else {
+            for (int c = 0; c < up->out; ++c)
+                memcpy(dst + ((size_t)c * t + a) * out_plane,
+                       cur + (size_t)c * n * out_plane,
+                       n * out_plane * sizeof(float));
+        }
+        free(cur);
+    }
+
+    for (int j = 0; j < VAE_RES_BLOCKS; ++j) {
+        cache2_free(&cache[j][0]); cache2_free(&cache[j][1]);
+    }
+    if (!ok) { free(dst); return NULL; }
+    return dst;
+}
+
+/* M8d: one cached causal conv for the 96 -> 3 head. */
+static int head_run_stream(const lcat_wan21_vae_decoder *d, const float *act,
+                           int t, int h, int w, float *out,
+                           char *error, size_t error_size) {
+    const size_t plane = (size_t)h * w;
+    const int step = g_vae_stream_step;
+    vae_cache2 cache;
+    if (!cache2_alloc(&cache, 96, h, w))
+        return vae_fail(error, error_size, "vae_decode head cache OOM");
+    int ok = 1;
+    for (int a = 0; a < t && ok; a += step) {
+        int n = a + step < t ? step : t - a;
+        float *slice = frame_slice(act, 96, t, a, n, plane);
+        float *normed = (float *)malloc((size_t)96 * n * plane * sizeof(float));
+        float *ext = (float *)malloc((size_t)96 * (2 + n) * plane * sizeof(float));
+        float *rgb_ext = (float *)malloc((size_t)3 * (2 + n) * plane * sizeof(float));
+        if (!slice || !normed || !ext || !rgb_ext) {
+            ok = vae_fail(error, error_size, "vae_decode head stream OOM");
+        } else {
+            ok = norm_run(slice, d->head_gamma, 96, n, h, w, normed, error, error_size);
+            if (ok) {
+                silu_inplace(normed, (size_t)96 * n * plane);
+                cache2_build(&cache, normed, n, ext);
+                ok = conv_run(&d->head, ext, 2 + n, h, w, rgb_ext, error, error_size);
+            }
+            if (ok) {
+                for (int c = 0; c < 3; ++c)
+                    memcpy(out + ((size_t)c * t + a) * plane,
+                           rgb_ext + ((size_t)c * (2 + n) + 2) * plane,
+                           n * plane * sizeof(float));
+                cache2_update(&cache, normed, n);
+            }
+        }
+        free(slice); free(normed); free(ext); free(rgb_ext);
+    }
+    cache2_free(&cache);
+    return ok;
 }
 
 /* Frame-chunked execution of a temporal stage.
@@ -779,7 +1046,11 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
 
     int t = frames, h = height, w = width;
     for (int i = 0; ok && i < VAE_UP_BLOCKS; ++i) {
-        next = upblock_run_chunked(&d->ups[i], act, t, h, w, g_vae_chunk,
+        next = (g_vae_stream_up && !d->ups[i].t_up &&
+                (g_vae_stream_up_stage < 0 || g_vae_stream_up_stage == i))
+             ? upblock_run_stream(&d->ups[i], act, t, h, w, g_vae_stream_step,
+                                  error, error_size)
+             : upblock_run_chunked(&d->ups[i], act, t, h, w, g_vae_chunk,
                                    error, error_size);
         free(act);
         if (!next) { ok = 0; break; }
@@ -806,7 +1077,9 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
         if (!head_out) {
             ok = vae_fail(error, error_size, "vae_decode head OOM");
         } else {
-            ok = head_run_chunked(d, act, t, h, w, g_vae_chunk, head_out,
+            ok = g_vae_stream_head
+               ? head_run_stream(d, act, t, h, w, head_out, error, error_size)
+               : head_run_chunked(d, act, t, h, w, g_vae_chunk, head_out,
                                   error, error_size);
             if (ok) {
                 dump_stage(dump, "07_head", head_out, (size_t)3 * t * h * w);

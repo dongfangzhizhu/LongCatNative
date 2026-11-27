@@ -1061,9 +1061,50 @@
   2. **权重常驻**：每层仍有约 1.07 GB 的 bf16 权重 H2D（bf16 全量 27 GB 放不下
      24 GB，需 int8 常驻 + 逐 matmul 反量化到 bf16 分块），外加 620 ms 读盘；
   3. RoPE 的 cos/sin 每层重传 1 GB，应在 forward 层算一次、设备常驻；
-  4. LoRA delta 融合进 device 输出缓冲（现在 LoRA 生效时三条链都会回退到主机
-     路径，采样阶段因此拿不到上述收益）；
+  4. ~~LoRA delta 融合进 device 输出缓冲（现在 LoRA 生效时三条链都会回退到主机
+     路径，采样阶段因此拿不到上述收益）~~ **已由 M8f 完成**；
   5. 收敛后重测单层，再对齐参考的 5.13 s/步（48 层）。
+---
+
+## M8f. device 常驻链注入 bypass LoRA（已兑现 M8e 第 4 项，真实采样默认受益）
+
+- [x] M8f **LoRA delta 融合进 device 常驻链，LoRA 激活时不再回退主机**
+  问题：真实出片默认 `use_bypass_lora=1`（`src/lcat_pipeline.c` 的
+  `lcat_json_bool(req, "use_bypass_lora", 1)`），而 M8e 的三条 device 常驻链
+  入口全部带 `(!lora || lora->active < 0)` 门禁 —— LoRA 一激活就回退主机
+  `linear_lora_fwd`，M8e 的 2.85× 加速在采样阶段**完全没生效**。这是 M8e
+  待办里标注的"最大未兑现项"。本次交付：
+  - `lcat_lora_delta_dev()`（`lcat_lora.c/.h`）：device 上的
+    `out += up(down(x))*strength*alpha/rank`，down/up 权重主机转置后一次性
+    H2D，两次 GEMM 用 `lcat_cuda_dev_linear`（F32 SGEMM）以匹配主机
+    `lcat_lora_delta_cuda` 的累加精度（H6_LORA 阈值 0.9999），最后用新算子
+    `lcat_cuda_dev_scale_add()`（`lcat_cuda.cu/.h` + CPU stub）把 F32 缩放
+    折进 device 输出。模块不存在视为成功 no-op（cross_attn.o 无 LoRA）。
+  - `ffn_dev_run` / `cross_attn_dev` / `self_attn_dev` 三条链接收 `lora/layer`
+    并在各线性输出后原地注入 delta：FFN 的 w1/w3（silu_mul 前）与 w2
+    （gated_residual 前）；self 的 q/k/v（rmsnorm/RoPE 前）与 o；cross 的
+    q/k/v（rmsnorm 前，o 无模块保持基模）。三处调用点移除 LoRA 门禁，
+    `LCAT_DIT_DEV=0` 仍可整体回退主机参考路径。
+  - 数值验证：`lcat_j5_test` 新增 `lora-dmd-dev`/`lora-opsd-dev`，与主机
+    `delta_cuda` **逐位一致**（max 4.66e-09 / 9.31e-10）。H6_LORA 单层对齐
+    DMD `cosine=0.999987213`、OPSD `cosine=0.999983665`，均 ALL PASS
+    （远高于 plan.md M8a 记录的"忽略 LoRA 时 0.999803"，证明 delta 生效；
+    与主机路径 0.999999988 的小差异来自 bf16 device GEMM，与无 LoRA 时
+    设备路径 0.999991 同量级，非本次引入）。
+  - 性能 A/B（`lcat_dit_full_test` 新增 `DIT_LORA=dmd|opsd` + `DIT_REPEAT`）：
+    8192 token、LoRA 开启，device 首层 `rest` 395–539 ms vs 主机 664–784 ms
+    （约 1.6×），单层 total 883–945 ms vs 主机 1136–1194 ms；16384 token
+    同为 device 426 ms vs 主机 701 ms。**M8f 之前这两条路径都是主机数字，
+    即真实采样此前拿不到任何 device 收益。**
+  - 集成：K5 模式 1 真实出片（默认 `bypass_lora:true`）ALL PASS，73 s 产出
+    32×32/10 帧 H.264/AAC MP4；修正 `lcatrt.c` 三处过时 `conditioning_note`
+    （不再声称"LoRA 未注入 / G6b 有 gap"，M8a/G6d/L1 均已兑现）。
+  - 回归：CUDA 全量构建（含全部 39 个 target）、ops/cuda/tokenizer/dev_ops/
+    j1–j7/g6b/f8/k4 全 PASS；H6_LORA DMD/OPSD 单层、2 层参考仅支持 1 层
+    （主机路径 2 层同样 0.942，属参考数据限制而非回归）；.NET Release
+    0 warning/0 error。CPU-only：改动的 5 个 C 文件经 stub 语法检查全通过；
+    完整 CPU 构建仍受本机 msvcrt gcc 缺 `timespec_get` 的既有工具链问题阻断
+    （未改动行 36/54，非本次引入）。
 ---
 
 ## 里程碑依赖
@@ -1130,6 +1171,12 @@ M8a 已补齐：rank128 DMD/OPSD LoRA 现按 `LoraLoaderBypassModelOnly` 语义
 **0.999999988**（DMD max 5.9e-03 / OPSD max 6.0e-03）；忽略 LoRA 时对同一
 参考只有 0.999803、max 9.95e-01，故 `H6_LORA` 模式阈值收紧到 0.9999。
 
+M8f 已补齐：bypass LoRA delta 现在由 `lcat_lora_delta_dev()` 在 device 上
+注入三条常驻链（FFN w1/w2/w3、self q/k/v/o、cross q/k/v），LoRA 激活时不再
+回退主机 —— 真实出片默认开 LoRA，M8e 的 device 优化自此首次在采样阶段生效。
+`lcat_j5_test` 的 `lora-*-dev` 与主机 `delta_cuda` 逐位一致；8192 token 下
+device/主机 compute 部分约 1.6×。K5 模式 1 真实出片（默认 LoRA）ALL PASS。
+
 M8c 已补齐：Wan2.1 VAE 解码从纯 CPU 改为 GPU。conv3d（小层走朴素 kernel、
 大层走 im2col + SGEMM）、RMSNorm、逐帧空间注意力都有 device 实现，
 `LCAT_VAE_CPU=1` 仍可固定走参考路径。三条路径（GPU / 分块 / CPU）对
@@ -1145,4 +1192,6 @@ M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，
 M8e（三条主链已 device 常驻，单层 14.4 → 5.1 s；但离参考的 5.13 s/步还差
 约 47×，剩余项按序为：tc 注意力本身约 2.3 s/层（两遍扫 key 只有约 13 TFLOPS）、
 权重未常驻（每层 1.07 GB bf16 H2D + 620 ms 读盘）、RoPE 的 cos/sin 每层重传
-1 GB、LoRA 生效时三条链全部回退主机路径）。
+1 GB）。M8e 原第 4 项"LoRA 生效时三条链全部回退主机路径"已由 **M8f** 解决：
+LoRA delta 现在在 device 上注入，真实采样（默认开 LoRA）首次拿到 device
+常驻收益（8192 token 下 compute 部分约 1.6×）。

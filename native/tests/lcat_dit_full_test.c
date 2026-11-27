@@ -10,11 +10,13 @@
  */
 #include "lcat_cuda.h"
 #include "lcat_dit.h"
+#include "lcat_lora.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Latent size defaults to T=2 frames of 2x2 (patch_size 1,2,2 -> 1 token per
  * frame), which isolates weight-loading cost.  DIT_T/DIT_H/DIT_W override it
@@ -31,6 +33,12 @@ static double tensor_rms(const lcat_f32_tensor *t) {
                            (t->ndim > 3 ? t->shape[3] : 1); ++i)
         ss += (double)t->data[i] * t->data[i];
     return sqrt(ss);
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
 int main(int argc, char **argv) {
@@ -75,6 +83,34 @@ int main(int argc, char **argv) {
     opts.num_layers = layers;
     opts.ffn_chunk = 8192;
 
+    /* M8f: optional bypass LoRA so the device-resident chains can be timed
+     * with an active adapter (the real sampling default).  DIT_LORA=dmd|opsd. */
+    lcat_lora_ctx lora_ctx;
+    memset(&lora_ctx, 0, sizeof(lora_ctx));
+    const char *lora_kind = getenv("DIT_LORA");
+    if (lora_kind && *lora_kind) {
+        const char *dmd = getenv("DIT_LORA_DMD");
+        if (!dmd || !*dmd)
+            dmd = "C:/AI_Models/LongCat/loras/"
+                  "longcat-avatar-1.6_dmd_lora_rank128_bf16.safetensors";
+        const char *opsd = getenv("DIT_LORA_OPSD");
+        if (!opsd || !*opsd)
+            opsd = "C:/AI_Models/LongCat/loras/"
+                   "longcat-avatar-1.6_opsd_lora_rank128_bf16.safetensors";
+        char lerr[512] = {0};
+        if (!lcat_lora_init(&lora_ctx, dmd, opsd, lerr, sizeof(lerr))) {
+            printf("FAIL lora init: %s\n", lerr); return 1;
+        }
+        lcat_lora_adapter_id id = !strcmp(lora_kind, "opsd")
+                                      ? LCAT_LORA_OPSD : LCAT_LORA_DMD;
+        if (!lcat_lora_set_active(&lora_ctx, id, 1.0f, lerr, sizeof(lerr))) {
+            printf("FAIL lora set active: %s\n", lerr);
+            lcat_lora_free(&lora_ctx); return 1;
+        }
+        opts.lora = &lora_ctx;
+        printf("  lora: %s strength 1.0\n", lora_kind);
+    }
+
     /* condition K/V cache: first call populates, second reuses */
     lcat_dit_cond_cache cache;
     memset(&cache, 0, sizeof(cache));
@@ -89,8 +125,22 @@ int main(int argc, char **argv) {
         snprintf(pth,sizeof(pth),"%s/test_cond.bin",dd); f=fopen(pth,"wb"); if(f){fwrite(cond.data,sizeof(float),16*lat_h*lat_w,f);fclose(f);} } }
 
     char error[1024];
-    int ok = lcat_dit_forward(model, &x, 1.0f, &context, &cond, NULL,
+    /* M8f: DIT_REPEAT=N times the first forward and reports mean wall time so
+     * device-vs-host (LCAT_DIT_DEV=0) can be A/B'd at realistic token counts. */
+    int repeat = 1;
+    { const char *r = getenv("DIT_REPEAT"); if (r && *r) repeat = atoi(r);
+      if (repeat < 1) repeat = 1; }
+    double t_start = now_ms();
+    int ok = 1;
+    for (int rep = 0; rep < repeat; ++rep) {
+        ok = lcat_dit_forward(model, &x, 1.0f, &context, &cond, NULL,
                               &opts, &out, error, sizeof(error));
+        if (!ok) break;
+    }
+    double elapsed = now_ms() - t_start;
+    if (repeat > 1)
+        printf("  timing reps=%d total=%.1f ms mean=%.1f ms\n",
+               repeat, elapsed, elapsed / repeat);
     if (!ok) { printf("FAIL forward: %s\n", error); lcat_dit_cache_free(&cache); return 1; }
 
     int shape_ok = out.ndim == 4 && out.shape[0] == 16 &&
@@ -135,6 +185,8 @@ int main(int argc, char **argv) {
 
     lcat_f32_free(&x); lcat_f32_free(&cond); lcat_f32_free(&context);
     lcat_f32_free(&out); lcat_f32_free(&out2);
+    if (lora_ctx.adapters[0].loaded || lora_ctx.adapters[1].loaded)
+        lcat_lora_free(&lora_ctx);
     int pass = shape_ok && finite && nonzero > 0 && cache_ok;
     printf("\n%s\n", pass ? "ALL PASS" : "FAILED");
     return pass ? 0 : 1;

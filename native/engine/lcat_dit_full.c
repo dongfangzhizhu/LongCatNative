@@ -259,7 +259,9 @@ static int ffn_dev_run(lcat_f32_tensor *x, const lcat_f32_tensor *ada,
                        const float *gate, int chunk,
                        const lcat_f32_tensor *w1, const lcat_f32_tensor *w2,
                        const lcat_f32_tensor *w3, void *w1b, void *w2b,
-                       void *w3b, int64_t ffn, char *error, size_t size) {
+                       void *w3b, int64_t ffn,
+                       const lcat_lora_ctx *lora, int layer,
+                       char *error, size_t size) {
     const int64_t rows = x->shape[0];
     if (rows <= 0 || ada->shape[0] != rows || ada->shape[1] != LCAT_DIT_DIM)
         return 0;
@@ -295,9 +297,18 @@ static int ffn_dev_run(lcat_f32_tensor *x, const lcat_f32_tensor *ada,
                                         d_h1, d_scratch) ||
             !lcat_cuda_dev_linear_wbf16(xs, count, LCAT_DIT_DIM, w3b, ffn, NULL,
                                         d_h3, d_scratch) ||
+            /* M8f: LoRA deltas are added to the linear outputs in place, on
+             * the device, before silu_mul / gated_residual consume them.  Any
+             * absent module is a no-op. */
+            !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W1,
+                                 xs, count, d_h1, error, size) ||
+            !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W3,
+                                 xs, count, d_h3, error, size) ||
             !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g) ||
             !lcat_cuda_dev_linear_wbf16(d_g, count, ffn, w2b, LCAT_DIT_DIM, NULL,
                                         d_f, d_scratch) ||
+            !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W2,
+                                 d_g, count, d_f, error, size) ||
             !lcat_cuda_dev_gated_residual(ys, d_f, d_gate,
                                           count * LCAT_DIT_DIM, LCAT_DIT_DIM)) {
             failf(error, size, "ffn dev compute: %s", lcat_cuda_last_error());
@@ -344,6 +355,7 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
                           const lcat_f32_tensor *cvw, const lcat_f32_tensor *cvb,
                           const lcat_f32_tensor *cow, const lcat_f32_tensor *cob,
                           const lcat_f32_tensor *cqn, const lcat_f32_tensor *ckn,
+                          const lcat_lora_ctx *lora, int layer,
                           char *error, size_t size) {
     const int64_t rows = x_noise->shape[0], ctx = context->shape[0];
     const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
@@ -415,15 +427,26 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
         ok = lcat_cuda_dev_layernorm(d_x, d_n3g, d_n3b, rows, D, d_fn) &&
              lcat_cuda_dev_linear_wbf16(d_fn, rows, D, wq, D, d_cqb, d_cq, scratch) &&
              lcat_cuda_dev_linear_wbf16(d_ctx, ctx, D, wk, D, d_ckb, d_ck, scratch) &&
-             lcat_cuda_dev_linear_wbf16(d_ctx, ctx, D, wv, D, d_cvb, d_cv, scratch) &&
-             lcat_cuda_dev_rmsnorm(d_cq, d_qnw, rows * H, HD, d_qn) &&
-             lcat_cuda_dev_rmsnorm(d_ck, d_knw, ctx * H, HD, d_kn) &&
-             lcat_cuda_dev_attention(d_qn, d_kn, d_cv, (int)H, (int)HD,
-                                     (int)rows, (int)ctx, 0, d_att) &&
-             lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_cob, d_o, scratch) &&
-             lcat_cuda_dev_add(d_x, d_o, rows * D) &&
-             lcat_cuda_dev_sync() &&
-             lcat_cuda_dev_download(x_noise->data, d_x, (size_t)rows * D);
+             lcat_cuda_dev_linear_wbf16(d_ctx, ctx, D, wv, D, d_cvb, d_cv, scratch);
+        /* M8f: q/k/v LoRA deltas on device before rmsnorm.  cross_attn.o has
+         * no LoRA module in the checkpoint, so it stays on the base weight. */
+        if (ok && lora && lora->active >= 0) {
+            ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_CROSS_ATTN_Q,
+                                     d_fn, rows, d_cq, error, size) &&
+                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_CROSS_ATTN_K,
+                                     d_ctx, ctx, d_ck, error, size) &&
+                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_CROSS_ATTN_V,
+                                     d_ctx, ctx, d_cv, error, size);
+        }
+        if (ok)
+            ok = lcat_cuda_dev_rmsnorm(d_cq, d_qnw, rows * H, HD, d_qn) &&
+                 lcat_cuda_dev_rmsnorm(d_ck, d_knw, ctx * H, HD, d_kn) &&
+                 lcat_cuda_dev_attention(d_qn, d_kn, d_cv, (int)H, (int)HD,
+                                         (int)rows, (int)ctx, 0, d_att) &&
+                 lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_cob, d_o, scratch) &&
+                 lcat_cuda_dev_add(d_x, d_o, rows * D) &&
+                 lcat_cuda_dev_sync() &&
+                 lcat_cuda_dev_download(x_noise->data, d_x, (size_t)rows * D);
         if (!ok) failf(error, size, "cross dev compute: %s", lcat_cuda_last_error());
         lcat_cuda_dev_free(d_cqb); lcat_cuda_dev_free(d_ckb);
         lcat_cuda_dev_free(d_cvb); lcat_cuda_dev_free(d_cob);
@@ -456,6 +479,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                          const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
                          const float *pe_noise,
                          const lcat_f32_tensor *kc, const lcat_f32_tensor *vc,
+                         const lcat_lora_ctx *lora, int layer,
                          char *error, size_t size) {
     const int64_t rows = noise_len, D = LCAT_DIT_DIM;
     const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
@@ -526,10 +550,21 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
          lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
          lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wq, D, d_qb, d_q, scratch) &&
          lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wk, D, d_kb, d_k, scratch) &&
-         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wv, D, d_vb, d_v, scratch) &&
-         lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
-         lcat_cuda_dev_rmsnorm(d_k, d_knw, rows * H, HD, d_k) &&
-         lcat_cuda_dev_apply_rope(d_q, d_k, d_cos, d_sin, rows, D, 1);
+         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wv, D, d_vb, d_v, scratch);
+    /* M8f: add the bypass LoRA deltas to q/k/v on the device before rmsnorm
+     * and RoPE, matching the host path's linear_lora_fwd ordering. */
+    if (ok && lora && lora->active >= 0) {
+        ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                                 d_nm, rows, d_q, error, size) &&
+             lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_K,
+                                 d_nm, rows, d_k, error, size) &&
+             lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_V,
+                                 d_nm, rows, d_v, error, size);
+    }
+    if (ok)
+        ok = lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
+             lcat_cuda_dev_rmsnorm(d_k, d_knw, rows * H, HD, d_k) &&
+             lcat_cuda_dev_apply_rope(d_q, d_k, d_cos, d_sin, rows, D, 1);
     if (!ok) { failf(error, size, "self dev qkv: %s", lcat_cuda_last_error()); goto done; }
     /* K/V for the attention are [cond | noise]; the cond half is the cached
      * post-RoPE K/V, uploaded as-is, the noise half is copied on device. */
@@ -545,10 +580,15 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     if (!ok) { failf(error, size, "self dev kv: %s", lcat_cuda_last_error()); goto done; }
     ok = lcat_cuda_attention_tc_dev(d_q, d_kall, d_vall, rows, total_kv, H, HD,
                                     0, d_att) &&
-         lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_ob, d_o, scratch) &&
-         lcat_cuda_dev_gated_residual(d_x, d_o, d_gate, rows * D, D) &&
-         lcat_cuda_dev_sync() &&
-         lcat_cuda_dev_download(x_noise->data, d_x, (size_t)rows * D);
+         lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_ob, d_o, scratch);
+    /* M8f: the o-projection delta is applied to the attention output. */
+    if (ok && lora && lora->active >= 0)
+        ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_O,
+                                 d_att, rows, d_o, error, size);
+    if (ok)
+        ok = lcat_cuda_dev_gated_residual(d_x, d_o, d_gate, rows * D, D) &&
+             lcat_cuda_dev_sync() &&
+             lcat_cuda_dev_download(x_noise->data, d_x, (size_t)rows * D);
     if (!ok) failf(error, size, "self dev attn: %s", lcat_cuda_last_error());
 done:
     lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_nm); lcat_cuda_dev_free(d_q);
@@ -747,10 +787,10 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                               : (kc_local.data ? &kc_local : NULL);
         lcat_f32_tensor *vc_d = cache && cache->v[layer].data ? &cache->v[layer]
                               : (vc_local.data ? &vc_local : NULL);
-        if (dit_dev_enabled() && (!lora || lora->active < 0) &&
+        if (dit_dev_enabled() &&
             self_attn_dev(x_noise, noise_len, m_noise, &qw, &qb, &kw, &kb,
                           &vw, &vb, &ow, &ob, &qn, &kn, pe_noise, kc_d, vc_d,
-                          error, size)) {
+                          lora, layer, error, size)) {
             dump_dit("noise_after_attn", x_noise);
             goto self_done;
         }
@@ -917,9 +957,10 @@ self_done:
         LOAD("cross_attn.norm_k.weight", ckn, 0);
         /* M8e: the whole chain fits on the device, so try it first and fall
          * through to the host path only if it reports failure. */
-        if (dit_dev_enabled() && (!lora || lora->active < 0) &&
+        if (dit_dev_enabled() &&
             cross_attn_dev(x_noise, context, &n3g, &n3b, &cqw, &cqb, &ckw, &ckb,
-                           &cvw, &cvb, &cow, &cob, &cqn, &ckn, error, size)) {
+                           &cvw, &cvb, &cow, &cob, &cqn, &ckn, lora, layer,
+                           error, size)) {
             dump_dit("noise_after_cross", x_noise);
             goto cross_done;
         }
@@ -971,17 +1012,15 @@ cross_done:
     LOAD("ffn.w1.weight", w1, 1);  /* bias-free */
     LOAD("ffn.w2.weight", w2, 1);
     LOAD("ffn.w3.weight", w3, 1);
-    /* M8e: the FFN is the densest op chain in a block, so run it device-resident
-     * when the LoRA adapters are inactive (the adapters are applied on the host
-     * per module today, which the device path does not cover yet).  On success
-     * the two host loops below are skipped entirely. */
+    /* M8f: the FFN is the densest op chain in a block, so run it device-resident
+     * always.  The LoRA deltas are now applied on the device too (see
+     * ffn_dev_run), so an active adapter no longer forces the host path.  This
+     * is the whole point of M8e: real sampling uses bypass LoRA by default, and
+     * previously paid the full PCIe round-trip cost of the host fallback.  On
+     * success the two host loops below are skipped entirely. */
     {
-        static int use_dev = -1;
-        if (use_dev < 0) {
-            const char *de = getenv("LCAT_DIT_DEV");
-            use_dev = !(de && (!strcmp(de, "0") || !strcmp(de, "off")));
-        }
-        if (use_dev && (!lora || lora->active < 0) && w1.ndim == 2 && w2.ndim == 2) {
+        int use_dev = dit_dev_enabled();
+        if (use_dev && w1.ndim == 2 && w2.ndim == 2) {
             const int64_t ffn_dim = w1.shape[1];
             void *w1b = lcat_cuda_dev_weight_bf16(w1.data, w1.shape[0], w1.shape[1]);
             void *w2b = lcat_cuda_dev_weight_bf16(w2.data, w2.shape[0], w2.shape[1]);
@@ -991,7 +1030,7 @@ cross_done:
                 int chunk = ffn_chunk > 0 ? ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
                 dev_ok = ffn_dev_run(x_noise, &ada, m_noise[5], chunk,
                                      &w1, &w2, &w3, w1b, w2b, w3b, ffn_dim,
-                                     error, size);
+                                     lora, layer, error, size);
                 if (dev_ok && cond_len > 0) {
                     lcat_f32_tensor cfn = {0}, cada = {0};
                     dev_ok = lcat_cuda_layernorm_f32(x_cond, NULL, NULL,
@@ -1000,7 +1039,7 @@ cross_done:
                                                   &cada) &&
                              ffn_dev_run(x_cond, &cada, m_cond[5], chunk,
                                          &w1, &w2, &w3, w1b, w2b, w3b, ffn_dim,
-                                         error, size);
+                                         lora, layer, error, size);
                     lcat_f32_free(&cfn); lcat_f32_free(&cada);
                 }
             }

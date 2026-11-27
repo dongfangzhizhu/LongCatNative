@@ -72,6 +72,11 @@ int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *gate,
                                  int64_t n, int64_t dim);
 /* dst += src, elementwise. */
 int lcat_cuda_dev_add(float *dst, const float *src, int64_t n);
+/* M8f: dst += src * scale, elementwise (device). Used to fold the bypass
+ * LoRA strength*alpha/rank factor into the device-resident delta without a
+ * round trip to the host. */
+int lcat_cuda_dev_scale_add(float *dst, const float *src, float scale,
+                            int64_t n);
 /* In-place RoPE on device-resident q/k ([rows, dim]); cos/sin are [rows, dim]. */
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
                              const float *sin, int64_t rows, int64_t dim,

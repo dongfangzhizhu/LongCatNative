@@ -139,6 +139,58 @@ int main(void) {
             pass &= compare("lora-opsd-gpu", gpu_delta.data, ref_opsd, N);
             lcat_f32_free(&gpu_delta);
         }
+
+        /* M8f: the device-resident delta used by the DiT's fused chains must
+         * produce the same numbers as the host-visible delta_cuda path.  x is
+         * uploaded once, out_dev starts at zero, and delta_dev accumulates
+         * into it -- exactly the call shape block_two_stream uses. */
+        float *d_x = lcat_cuda_dev_alloc(N);
+        float *d_out = lcat_cuda_dev_alloc(N);
+        float *dev_result = (float *)malloc(N * sizeof(float));
+        int dev_ok = d_x && d_out && dev_result &&
+                     lcat_cuda_dev_upload(d_x, x, N);
+        if (dev_ok) {
+            /* allocate returns uninitialised memory, so explicitly upload a
+             * zero vector to make out_dev start clean. */
+            for (size_t i = 0; i < N; ++i) dev_result[i] = 0.0f;
+            dev_ok = lcat_cuda_dev_upload(d_out, dev_result, N);
+        }
+        if (dev_ok && !lcat_lora_set_active(&ctx, LCAT_LORA_DMD, 1.0f,
+                                            error, sizeof(error)))
+            dev_ok = 0;
+        if (dev_ok &&
+            !lcat_lora_delta_dev(&ctx, 0, LCAT_LORA_SELF_ATTN_Q,
+                                 d_x, ROWS, d_out, error, sizeof(error))) {
+            printf("dmd delta_dev failed: %s\n", error);
+            dev_ok = 0;
+        }
+        if (dev_ok &&
+            lcat_cuda_dev_download(dev_result, d_out, N))
+            pass &= compare("lora-dmd-dev", dev_result, ref_dmd, N);
+        else
+            pass = 0;
+        if (dev_ok && !lcat_lora_set_active(&ctx, LCAT_LORA_OPSD, 0.5f,
+                                            error, sizeof(error)))
+            dev_ok = 0;
+        /* reset out_dev to zero for the second adapter */
+        if (dev_ok) {
+            for (size_t i = 0; i < N; ++i) dev_result[i] = 0.0f;
+            dev_ok = lcat_cuda_dev_upload(d_out, dev_result, N);
+        }
+        if (dev_ok &&
+            !lcat_lora_delta_dev(&ctx, 0, LCAT_LORA_SELF_ATTN_Q,
+                                 d_x, ROWS, d_out, error, sizeof(error))) {
+            printf("opsd delta_dev failed: %s\n", error);
+            dev_ok = 0;
+        }
+        if (dev_ok &&
+            lcat_cuda_dev_download(dev_result, d_out, N))
+            pass &= compare("lora-opsd-dev", dev_result, ref_opsd, N);
+        else
+            pass = 0;
+        lcat_cuda_dev_free(d_x);
+        lcat_cuda_dev_free(d_out);
+        free(dev_result);
     } else {
         printf("lora-*-gpu   SKIP (no CUDA runtime)\n");
     }

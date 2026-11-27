@@ -1359,9 +1359,9 @@ static void gen_run(gen_job *job) {
                 cJSON_AddItemToObject(result, "sol_attn", sol);
                 cJSON_AddStringToObject(result, "conditioning_note",
                     "mode 2 native path: sol_attn enabled on noise self-attention "
-                    "layers 2..45 within the sigma window; reference image uses a "
-                    "downsampled-latent approximation; LoRA bypass delta and UMT5 "
-                    "G6b full-stack quality gap remain");
+                    "layers 2..45 within the sigma window; bypass LoRA delta "
+                    "injected on the device-resident DiT chains (M8a/M8f); "
+                    "reference image uses a downsampled-latent approximation");
             } else if (strcmp(mode, "schema_a") == 0) {
                 cJSON *mt = cJSON_CreateObject();
                 cJSON_AddStringToObject(mt, "backend",
@@ -1388,15 +1388,15 @@ static void gen_run(gen_job *job) {
                 cJSON_AddNumberToObject(sr, "frames", job->sr_frames);
                 cJSON_AddItemToObject(result, "super_resolution", sr);
                 cJSON_AddStringToObject(result, "conditioning_note",
-                    "mode 3 native path: LongCat fast canvas with sol_attn, then "
+                    "mode 3 native path: LongCat fast canvas with sol_attn and "
+                    "bypass LoRA injected on the device-resident DiT chains, then "
                     "RealESRGAN x2 RRDBNet upscale; RGB24 output matches spandrel "
-                    "byte-for-byte on the L2 reference frame; LoRA bypass delta and "
-                    "UMT5 G6b full-stack quality gap remain");
+                    "byte-for-byte on the L2 reference frame");
             } else {
                 cJSON_AddStringToObject(result, "conditioning_note",
                     "mode 1 native path: reference image uses a downsampled-latent "
-                    "approximation; LoRA bypass delta and sol_attn are not injected "
-                    "yet; UMT5 G6b full-stack quality gap remains");
+                    "approximation; bypass LoRA delta is injected on the "
+                    "device-resident DiT chains (M8a/M8f)");
             }
         }
         if (lcat_json_bool(req, "dual", 0) && strcmp(mode, "schema_a") != 0) {

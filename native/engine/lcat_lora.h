@@ -88,6 +88,17 @@ int  lcat_lora_delta_cuda(const lcat_lora_ctx *ctx, int layer,
                           const lcat_f32_tensor *x, lcat_f32_tensor *delta,
                           char *error, size_t error_size);
 
+/* M8f: device-resident bypass delta.  x_dev is [rows, in_dim] already on the
+ * device, out_dev is [rows, out_dim] already on the device.  Computes
+ * out_dev += up(down(x_dev)) * (strength*alpha/rank) fully on the device with
+ * F32 GEMMs (same accumulation as the host path), so a DiT block whose base
+ * linears stay resident no longer has to download x to add the adapter.
+ * Returns 1 on success; a missing/absent module is a successful no-op. */
+int  lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
+                         lcat_lora_module_id module,
+                         const float *x_dev, int64_t rows,
+                         float *out_dev, char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

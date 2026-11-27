@@ -326,3 +326,89 @@ cleanup:
     lcat_f32_free(&hidden); lcat_f32_free(&prod);
     return ok;
 }
+
+/* M8f: device-resident bypass delta.  See lcat_lora.h.  A DiT block running
+ * its base linears on the device can add the LoRA contribution without ever
+ * bringing the 613 MB activation back to the host: down/up weights are small
+ * ([in,rank] / [rank,out], rank=128) so their one-off H2D upload is cheap, and
+ * both GEMMs plus the scale-add stay on the device.
+ *
+ * The two GEMMs use lcat_cuda_dev_linear (F32 SGEMM) to match the accumulation
+ * of the host lcat_lora_delta_cuda path -- the DiT alignment test pins cosine
+ * at 0.9999 with LoRA on, so the adapter must not introduce bf16 noise. */
+int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
+                        lcat_lora_module_id module,
+                        const float *x_dev, int64_t rows,
+                        float *out_dev, char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
+    /* An absent module is not an error: cross_attn.o and some ffn slots have
+     * no LoRA entry, and the caller adds deltas for every projection. */
+    if (!m) return 1;
+    if (!x_dev || !out_dev || rows <= 0 ||
+        (size_t)m->in_dim != 0 && rows > INT64_MAX / (int64_t)m->in_dim) {
+        failf(error, error_size, "lora_delta_dev: bad arguments");
+        return 0;
+    }
+
+    char dn[256], un[256];
+    snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
+    snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
+    const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    lcat_f32_tensor down = {0}, up = {0}, down_t = {0}, up_t = {0};
+    float *d_down = NULL, *d_up = NULL, *d_hidden = NULL, *d_delta = NULL;
+    int ok = 0;
+    if (!lcat_st_read_f32(&a->header, dn, &down, error, error_size) ||
+        !lcat_st_read_f32(&a->header, un, &up, error, error_size))
+        goto cleanup;
+    /* PyTorch down is [rank,in], up is [out,rank]; the GEMM wants [in,rank]
+     * and [rank,out]. */
+    if (!lcat_f32_transpose(&down, &down_t) ||
+        !lcat_f32_transpose(&up, &up_t)) {
+        failf(error, error_size, "lora_delta_dev: transpose failed");
+        goto cleanup;
+    }
+    d_down = lcat_cuda_dev_alloc((size_t)m->in_dim * (size_t)m->rank);
+    d_up   = lcat_cuda_dev_alloc((size_t)m->rank * (size_t)m->out_dim);
+    d_hidden = lcat_cuda_dev_alloc((size_t)rows * (size_t)m->rank);
+    d_delta  = lcat_cuda_dev_alloc((size_t)rows * (size_t)m->out_dim);
+    if (!d_down || !d_up || !d_hidden || !d_delta) {
+        failf(error, error_size, "lora_delta_dev: device OOM: %s",
+              lcat_cuda_last_error());
+        goto cleanup;
+    }
+    if (!lcat_cuda_dev_upload(d_down, down_t.data,
+                              (size_t)m->in_dim * (size_t)m->rank) ||
+        !lcat_cuda_dev_upload(d_up, up_t.data,
+                              (size_t)m->rank * (size_t)m->out_dim)) {
+        failf(error, error_size, "lora_delta_dev: weight upload: %s",
+              lcat_cuda_last_error());
+        goto cleanup;
+    }
+    /* hidden = x [rows,in] @ down_t [in,rank] -> [rows,rank] */
+    if (!lcat_cuda_dev_linear(x_dev, rows, (int64_t)m->in_dim,
+                              d_down, (int64_t)m->rank, NULL, d_hidden) ||
+        /* delta = hidden [rows,rank] @ up_t [rank,out] -> [rows,out] */
+        !lcat_cuda_dev_linear(d_hidden, rows, (int64_t)m->rank,
+                              d_up, (int64_t)m->out_dim, NULL, d_delta)) {
+        failf(error, error_size, "lora_delta_dev: GEMM: %s",
+              lcat_cuda_last_error());
+        goto cleanup;
+    }
+    {
+        float scale = ctx->strength * (m->alpha / (float)m->rank);
+        if (!lcat_cuda_dev_scale_add(out_dev, d_delta, scale,
+                                     (size_t)rows * (size_t)m->out_dim)) {
+            failf(error, error_size, "lora_delta_dev: scale-add: %s",
+                  lcat_cuda_last_error());
+            goto cleanup;
+        }
+    }
+    ok = 1;
+cleanup:
+    lcat_cuda_dev_free(d_down); lcat_cuda_dev_free(d_up);
+    lcat_cuda_dev_free(d_hidden); lcat_cuda_dev_free(d_delta);
+    lcat_f32_free(&down); lcat_f32_free(&up);
+    lcat_f32_free(&down_t); lcat_f32_free(&up_t);
+    return ok;
+}

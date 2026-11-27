@@ -2967,6 +2967,26 @@ int lcat_cuda_dev_add(float *dst, const float *src, int64_t n) {
     return 1;
 }
 
+/* M8f: dst += src * scale, elementwise (device).  Folds the LoRA
+ * strength*alpha/rank scalar into the delta while it is still resident. */
+__global__ void lcat_dev_scale_add_kernel(float *__restrict__ dst,
+                                          const float *__restrict__ src,
+                                          float scale, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x)
+        dst[i] += src[i] * scale;
+}
+
+int lcat_cuda_dev_scale_add(float *dst, const float *src, float scale,
+                            int64_t n) {
+    if (!dst || !src || n <= 0)
+        return set_error_msg("dev_scale_add: bad arguments");
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_dev_scale_add_kernel<<<blocks, 256>>>(dst, src, scale, n);
+    return 1;
+}
+
 /* In-place 3D RoPE on device-resident q and k ([rows, dim], cos/sin are
  * [rows, dim] each, back to back in the caller's pe buffer). */
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,

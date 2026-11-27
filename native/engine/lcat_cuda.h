@@ -43,6 +43,7 @@ int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
  * of them.  These entry points keep the activation on the device; a block only
  * needs one H2D at its entrance and one D2H at its exit. */
 float *lcat_cuda_dev_alloc(size_t n_floats);
+void *lcat_cuda_dev_alloc_bytes(size_t n_bytes);
 void lcat_cuda_dev_free(float *p);
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n);

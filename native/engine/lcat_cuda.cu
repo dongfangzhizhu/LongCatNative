@@ -2712,6 +2712,17 @@ float *lcat_cuda_dev_alloc(size_t n_floats) {
     return p;
 }
 
+/* Byte-granular allocation for bf16 scratch buffers, which are half the size
+ * of an equivalent F32 buffer and would otherwise need a rounded-up float
+ * count at every call site. */
+void *lcat_cuda_dev_alloc_bytes(size_t n_bytes) {
+    void *p = NULL;
+    if (!n_bytes) return NULL;
+    if (!set_cuda_error("cudaMalloc(dev_alloc_bytes)",
+                        cudaMalloc(&p, n_bytes))) return NULL;
+    return p;
+}
+
 void lcat_cuda_dev_free(float *p) { if (p) cudaFree(p); }
 
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n) {

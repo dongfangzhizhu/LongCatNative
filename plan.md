@@ -1034,13 +1034,27 @@
   - 新增 `lcat_dev_ops_test`（CMake 目标）：同一 31 200×4096×4096 矩阵乘
     分别走主机往返与 device 常驻，结果 **max abs 0.000e+00、cosine
     1.000000000**（逐位一致），耗时 **390.8 ms → 27.2 ms（14.4×）**。
+  - **FFN 链已改为 device 常驻**（`ffn_dev_run`）：w1/w3 → SwiGLU → w2 →
+    gated residual 整条链只在入口/出口各一次传输（原来每个 chunk 要 9 次）。
+    权重一次性转 bf16 常驻（`dev_weight_bf16`），两个流共用同一份权重。
+    `LCAT_DIT_DEV=0` 可钉住主机路径。
+    实测单层（37 440 token）：`rest` **11 193.9 → 7 372.6 ms（1.52×）**，
+    单层总耗时 **14 440.5 → 10 470.3 ms（1.38×）**，输出 rms
+    19 810.447085 → 19 810.447115（相对差 3e-8），
+    `lcat_dit_align_test` 的 noise pred cosine 仍 0.999999988。
+    注意：device 路径目前只覆盖**无 LoRA** 的情形（LoRA delta 仍在主机端
+    逐模块相加），所以采样阶段（OPSD/DMD adapter 常开）暂时走主机路径。
   待办（必须做完才能接近参考）：
-  1. 把 `block_two_stream` 的 45 处调用改成 device 张量，整层只在入口/出口
-     各一次 H2D/D2H（算子层已就绪，这是纯改造工作）；
-  2. 权重按名字缓存在显存（bf16 全量 27 GB 放不下，需 int8 常驻 +
+  1. 自注意力链（norm1/adaLN/qkv/rmsnorm/rope/attention/o/gated）与
+     交叉注意力链改 device 常驻；自注意力需要 tc 注意力的 device 入参变体
+     （现有 `lcat_cuda_attention_tc_f32` 只收主机张量，退回 F32 核会从
+     0.115 s 变成 2.5 s）；
+  2. LoRA delta 融合到 device（`lcat_lora_delta_cuda` 已经是设备端 GEMM，
+     只需让它把结果累加进同一个输出缓冲，避免每层 21 次额外 613 MB 下载）；
+  3. 权重按名字缓存在显存（bf16 全量 27 GB 放不下，需 int8 常驻 +
      逐 matmul 反量化到 bf16 分块，参考的 `comfy_kitchen_int8` 就是这条）；
-  3. 重测单层，目标 < 1 s（GEMM 25×12 ms + 算子），再对齐 5.13 s/步。
-  预期收益：`rest` 10.4 s → 约 0.4 s（25×），是当前投入产出最高的一项。
+  4. 重测单层，目标 < 1 s，再对齐参考的 5.13 s/步。
+  预期收益：剩余 `rest` 7.4 s → 约 0.5 s，是当前投入产出最高的一项。
 ---
 
 ## 里程碑依赖

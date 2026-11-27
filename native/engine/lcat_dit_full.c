@@ -244,6 +244,81 @@ void lcat_dit_cache_free(lcat_dit_cond_cache *cache) {
     memset(cache, 0, sizeof(*cache));
 }
 
+/* M8e: run the SwiGLU FFN chain on the device.
+ *
+ * The host path below touches the activation nine times per chunk -- w1, w3,
+ * swiglu, w2 and the gated residual each upload their input and download their
+ * output, and at 31k tokens an activation is 511 MB.  LCAT_GEMM_PROF measured
+ * 92% of a linear layer's wall time inside those copies while the GEMM itself
+ * ran at 105 TFLOPS, so the fix is to keep the whole chain resident: one H2D
+ * of the modulated input and one D2H of the result per stream.
+ *
+ * `w1`/`w3` are [DIM, ffn] and `w2` is [ffn, DIM] (already transposed by
+ * load_linear).  Returns 0 on any failure so the caller can fall back. */
+static int ffn_dev_run(lcat_f32_tensor *x, const lcat_f32_tensor *ada,
+                       const float *gate, int chunk,
+                       const lcat_f32_tensor *w1, const lcat_f32_tensor *w2,
+                       const lcat_f32_tensor *w3, void *w1b, void *w2b,
+                       void *w3b, int64_t ffn, char *error, size_t size) {
+    const int64_t rows = x->shape[0];
+    if (rows <= 0 || ada->shape[0] != rows || ada->shape[1] != LCAT_DIT_DIM)
+        return 0;
+    const int64_t blk = chunk > 0 && chunk < rows ? chunk : rows;
+    float *d_x = NULL, *d_y = NULL, *d_gate = NULL, *d_h1 = NULL;
+    float *d_h3 = NULL, *d_g = NULL, *d_f = NULL;
+    void *d_scratch = NULL;
+    int ok = 0;
+
+    d_x = lcat_cuda_dev_alloc((size_t)rows * LCAT_DIT_DIM);
+    d_y = lcat_cuda_dev_alloc((size_t)rows * LCAT_DIT_DIM);
+    d_gate = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
+    d_h1 = lcat_cuda_dev_alloc((size_t)blk * ffn);
+    d_h3 = lcat_cuda_dev_alloc((size_t)blk * ffn);
+    d_g = lcat_cuda_dev_alloc((size_t)blk * ffn);
+    d_f = lcat_cuda_dev_alloc((size_t)blk * LCAT_DIT_DIM);
+    d_scratch = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
+    if (!d_x || !d_y || !d_gate || !d_h1 || !d_h3 || !d_g || !d_f || !d_scratch) {
+        failf(error, size, "ffn dev: device OOM");
+        goto done;
+    }
+    if (!lcat_cuda_dev_upload(d_x, ada->data, (size_t)rows * LCAT_DIT_DIM) ||
+        !lcat_cuda_dev_upload(d_y, x->data, (size_t)rows * LCAT_DIT_DIM) ||
+        !lcat_cuda_dev_upload(d_gate, gate, (size_t)LCAT_DIT_DIM)) {
+        failf(error, size, "ffn dev upload: %s", lcat_cuda_last_error());
+        goto done;
+    }
+    for (int64_t start = 0; start < rows; start += blk) {
+        const int64_t count = rows - start < blk ? rows - start : blk;
+        const float *xs = d_x + start * LCAT_DIT_DIM;
+        float *ys = d_y + start * LCAT_DIT_DIM;
+        if (!lcat_cuda_dev_linear_wbf16(xs, count, LCAT_DIT_DIM, w1b, ffn, NULL,
+                                        d_h1, d_scratch) ||
+            !lcat_cuda_dev_linear_wbf16(xs, count, LCAT_DIT_DIM, w3b, ffn, NULL,
+                                        d_h3, d_scratch) ||
+            !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g) ||
+            !lcat_cuda_dev_linear_wbf16(d_g, count, ffn, w2b, LCAT_DIT_DIM, NULL,
+                                        d_f, d_scratch) ||
+            !lcat_cuda_dev_gated_residual(ys, d_f, d_gate,
+                                          count * LCAT_DIT_DIM, LCAT_DIT_DIM)) {
+            failf(error, size, "ffn dev compute: %s", lcat_cuda_last_error());
+            goto done;
+        }
+    }
+    if (!lcat_cuda_dev_sync() ||
+        !lcat_cuda_dev_download(x->data, d_y, (size_t)rows * LCAT_DIT_DIM)) {
+        failf(error, size, "ffn dev download: %s", lcat_cuda_last_error());
+        goto done;
+    }
+    ok = 1;
+done:
+    lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_y);
+    lcat_cuda_dev_free(d_gate); lcat_cuda_dev_free(d_h1);
+    lcat_cuda_dev_free(d_h3); lcat_cuda_dev_free(d_g);
+    lcat_cuda_dev_free(d_f); lcat_cuda_dev_free((float *)d_scratch);
+    (void)w1; (void)w2; (void)w3;
+    return ok;
+}
+
 /* One transformer block on the two streams. All weights for `layer` are
  * loaded here and freed on return, so peak weight memory is one block. */
 static int block_two_stream(const lcat_st_header *h, int layer,
@@ -627,6 +702,48 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     LOAD("ffn.w1.weight", w1, 1);  /* bias-free */
     LOAD("ffn.w2.weight", w2, 1);
     LOAD("ffn.w3.weight", w3, 1);
+    /* M8e: the FFN is the densest op chain in a block, so run it device-resident
+     * when the LoRA adapters are inactive (the adapters are applied on the host
+     * per module today, which the device path does not cover yet).  On success
+     * the two host loops below are skipped entirely. */
+    {
+        static int use_dev = -1;
+        if (use_dev < 0) {
+            const char *de = getenv("LCAT_DIT_DEV");
+            use_dev = !(de && (!strcmp(de, "0") || !strcmp(de, "off")));
+        }
+        if (use_dev && (!lora || lora->active < 0) && w1.ndim == 2 && w2.ndim == 2) {
+            const int64_t ffn_dim = w1.shape[1];
+            void *w1b = lcat_cuda_dev_weight_bf16(w1.data, w1.shape[0], w1.shape[1]);
+            void *w2b = lcat_cuda_dev_weight_bf16(w2.data, w2.shape[0], w2.shape[1]);
+            void *w3b = lcat_cuda_dev_weight_bf16(w3.data, w3.shape[0], w3.shape[1]);
+            int dev_ok = w1b && w2b && w3b;
+            if (dev_ok) {
+                int chunk = ffn_chunk > 0 ? ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
+                dev_ok = ffn_dev_run(x_noise, &ada, m_noise[5], chunk,
+                                     &w1, &w2, &w3, w1b, w2b, w3b, ffn_dim,
+                                     error, size);
+                if (dev_ok && cond_len > 0) {
+                    lcat_f32_tensor cfn = {0}, cada = {0};
+                    dev_ok = lcat_cuda_layernorm_f32(x_cond, NULL, NULL,
+                                                     LCAT_DIT_EPS, &cfn) &&
+                             lcat_cuda_affine_f32(&cfn, m_cond[4], m_cond[3],
+                                                  &cada) &&
+                             ffn_dev_run(x_cond, &cada, m_cond[5], chunk,
+                                         &w1, &w2, &w3, w1b, w2b, w3b, ffn_dim,
+                                         error, size);
+                    lcat_f32_free(&cfn); lcat_f32_free(&cada);
+                }
+            }
+            lcat_cuda_dev_free((float *)w1b);
+            lcat_cuda_dev_free((float *)w2b);
+            lcat_cuda_dev_free((float *)w3b);
+            if (dev_ok) {
+                if (cond_len > 0) dump_dit("cond_final", x_cond);
+                goto ffn_done;
+            }
+        }
+    }
     {
         int chunk = ffn_chunk > 0 ? ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
         for (int start = 0; start < noise_len; start += chunk) {
@@ -678,6 +795,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         dump_dit("cond_final", x_cond);
     }
 
+ffn_done:
     ok = 1;
 #undef LOAD
 #undef CALL

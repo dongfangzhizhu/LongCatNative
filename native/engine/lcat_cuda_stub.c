@@ -29,6 +29,7 @@ int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
 /* M8e device-resident ops: a CPU-only build has no device, so every entry
  * point reports failure and the callers keep using the host path. */
 float *lcat_cuda_dev_alloc(size_t n) { (void)n; return NULL; }
+void *lcat_cuda_dev_alloc_bytes(size_t n) { (void)n; return NULL; }
 void lcat_cuda_dev_free(float *p) { (void)p; }
 int lcat_cuda_dev_upload(float *d, const float *h, size_t n) {
     (void)d; (void)h; (void)n; return 0;

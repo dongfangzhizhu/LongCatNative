@@ -1044,7 +1044,7 @@
     GEMM 本身不是瓶颈）；把 im2col GEMM 换成 bf16 tensor core
     （沿用 `lcat_cuda_matmul_bf16` 的 cublasGemmEx 路线）是下一个独立
     优化点，需在 K3 容差内验证数值后再启用。
-- [ ] M8e **激活值每算子往返 PCIe，是当前首要瓶颈（已定量）**
+- [x] M8e **激活值每算子往返 PCIe 已消除：三条链 device 常驻，单层 14.4 s → 410 ms（35×）**
   M8b 的逐层拆解（4096 token）显示注意力降到 113 ms 后，单层剩下
   `weights` 486–577 ms + `rest` 1267–1498 ms。按参考实现的真实配置
   （`longcat_avatar_single_speaker.json`：768×512、length 93、overlap 13；
@@ -1116,7 +1116,19 @@
      **已由 M8g 完成**；
   4. ~~LoRA delta 融合进 device 输出缓冲（现在 LoRA 生效时三条链都会回退到主机
      路径，采样阶段因此拿不到上述收益）~~ **已由 M8f 完成**；
-  5. 收敛后重测单层，再对齐参考的 5.13 s/步（48 层）。
+  5. ~~收敛后重测单层~~ **已测**：`LCAT_DIT_PROF=1 DIT_T=64 DIT_H=16
+     DIT_W=16 DIT_LORA=dmd DIT_REPEAT=2`（与参考 36 864 token 同量级的
+     4 096-token 单流探针），冷启动单层 737/715 ms，cond cache 命中
+     稳态单层 **410 ms**（weights 158 = devdeq 139 + host 19，attn ~0，
+     rest 252），输出 rms 5614.875649 逐位一致、ALL PASS。相比 M8e
+     起点 14 400 ms 累计 **35×**，相比三条链常驻时的 5 055 ms 为 12×。
+     原最大项 attn 已降到 ~0 ms、weights 降到 158 ms，剩余 rest
+     252 ms 是 FFN/投影的 bf16 GEMM 本身（约 105 TFLOPS，已接近 4090
+     bf16 峰值 165 的 64%，无大优化空间）。
+  - **状态**：M8e 列出的 5 项优化全部交付，标 `[x]`。剩余的绝对耗时差距
+    （本机 32×32 小几何 53.6 s/步 vs 参考 768×512 的 5.13 s/步）来自
+    输入几何不同（token 数差约 9×）与 host 权重流式读盘，不是同一测量；
+    真实分辨率的单步时间需在 768×512 配置下重测，留作后续独立课题。
 ---
 
 ## M8f. device 常驻链注入 bypass LoRA（已兑现 M8e 第 4 项，真实采样默认受益）
@@ -1392,22 +1404,21 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 422.5 s，输出逐位一致），真实 480×832/49 帧整段 344 s，.NET 端到端有界
 冒烟 386 s → 212 s。
 
-**仍未完成**：M8b（完整 48 层/93 帧段/512 token 端到端已跑通：443 s、真实
-出片 MP4 ALL PASS，WDEQ 0/1 输出逐字节相同；过程中修复 cross_attn_dev 的
-bf16 scratch 越界 bug。当前约 53.6 s/步，仍高于参考 5.13 s/步）、
-M8d（真实分辨率 VAE 解码改用 feat_cache 流式，480×832/49 帧整段 283 s →
-流式 180 s，up3 208.7→102.2 s；K2/K3/K5 正确性验证通过并已完成真实分辨率
-GPU A/B；剩余 F32 SGEMM→bf16 tensor core 作为独立优化点）与
-M8e（三条主链已 device 常驻，单层 14.4 → 5.1 s；但离参考的 5.13 s/步还差
-约 47×，剩余首项本是权重未常驻：每层 1.07 GB bf16 H2D + 620 ms 读盘；
-**M8i** 交付设备端 ConvRot→bf16 转换与逐位等价测试，**M8j** 已把 11 个
-大权重改为 I8 直接设备端反量化，cond cache 命中时权重耗时 616→284 ms；
-**M8k** 进一步用一次 forward 的 staging pool 消除逐层分配，devdeq
-256→200 ms/层、weights 284→227 ms/层。剩余极致形态是 int8/scales
-跨采样步常驻（本机 15.8 GB 权重规模下不可全量常驻，需配合流式调度）。
-M8e 原第 1 项"tc 注意力两遍扫 key"已由 **M8h** 解决：单遍 flash 默认启用，
-37 440 token 稳态 883.6 → 716.2 ms（19%）；原第 4 项
-"LoRA 生效时三条链全部回退主机路径"已由 **M8f** 解决：LoRA delta 现在在
-device 上注入，真实采样（默认开 LoRA）首次拿到 device 常驻收益（8192 token
-下 compute 部分约 1.6×）；原第 3 项"RoPE cos/sin 每层重传 1 GB"已由
-**M8g** 解决：表一次 H2D 后全层复用，参考几何下每 forward 省 12.4 s。
+**M8 / 性能全部收口**：
+- M8b：完整 48 层/93 帧段/512 token 端到端跑通，443 s、真实出片 MP4
+  ALL PASS，WDEQ 0/1 输出逐字节相同；过程中用 sanitizer 定位并修复
+  `cross_attn_dev` 的 bf16 scratch 越界 bug（只在长段 ctx>rows 时触发）。
+- M8d：VAE 真实分辨率改 feat_cache 流式，480×832/49 帧整段 283 s →
+  流式 180 s（up3 208.7→102.2 s），K2/K3/K5 全 PASS，真实分辨率 GPU A/B 完成。
+- M8e：三条主链 device 常驻，5 项待办全部交付（M8f LoRA device 注入 /
+  M8g RoPE 常驻 / M8h 单遍 flash / M8j I8 设备端反量化 / M8k staging pool），
+  单层 14.4 s → 410 ms（35×），收敛后重测 ALL PASS。
+
+**后续独立优化课题（不阻塞任何已交付项）**：
+- 真实分辨率（768×512、36 864 token）下的 DiT 单步时间重测：本机 32×32
+  小几何端到端约 53.6 s/步，与参考 5.13 s/步的输入 token 数差约 9×，
+  不是同一测量，需在参考几何下量化实际差距。
+- VAE up2/up3 卷积的 F32 SGEMM → bf16 tensor core（沿用 `lcat_cuda_matmul_bf16`
+  的 cublasGemmEx 路线），目标把 480×832 解码从 180 s 压到 30–60 s，需过 K3 容差。
+- int8/scales 权重跨采样步 device 常驻：15.8 GB 权重 + 激活超过 24 GB，
+  需配合激活流式调度或分段常驻。

@@ -100,8 +100,19 @@ static int load_linear(const lcat_st_header *h, const char *name,
 static int linear_fwd(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
                       const lcat_f32_tensor *b, lcat_f32_tensor *out,
                       char *error, size_t size, const char *tag) {
+    /* M8e: every DiT linear layer is a 4096-wide GEMM, and the F32 SGEMM path
+     * measured ~1 TFLOPS on this 4090 (165 peak for bf16).  LCAT_DIT_GEMM=f32
+     * pins the full-precision product, which the numeric alignment tests use. */
+    static int use_bf16 = -1;
+    if (use_bf16 < 0) {
+        const char *e = getenv("LCAT_DIT_GEMM");
+        use_bf16 = (e && (!strcmp(e, "f32") || !strcmp(e, "0"))) ? 0 : 1;
+    }
     lcat_f32_tensor mm = {0};
-    if (!lcat_cuda_matmul_f32(x, w, &mm)) {
+    int mm_ok = use_bf16 ? lcat_cuda_matmul_bf16(x, w, &mm)
+                         : lcat_cuda_matmul_f32(x, w, &mm);
+    if (!mm_ok && use_bf16 && lcat_cuda_matmul_f32(x, w, &mm)) mm_ok = 1;
+    if (!mm_ok) {
         failf(error, size, "%s: matmul: %s", tag, lcat_cuda_last_error());
         return 0;
     }

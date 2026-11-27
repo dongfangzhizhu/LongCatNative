@@ -356,6 +356,128 @@ fail:
 }
 
 /* ------------------------------------------------------------------------ */
+/* bf16 tensor-core GEMM: C[m,n] = A[m,k] * B[k,n]                           */
+/* ------------------------------------------------------------------------ */
+static double lcat_now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+__global__ void lcat_f32_to_bf16_kernel(const float *__restrict__ src,
+                                        __nv_bfloat16 *__restrict__ dst,
+                                        int64_t total) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x)
+        dst[i] = __float2bfloat16(src[i]);
+}
+
+/* Every DiT linear layer lands here.  The F32 SGEMM path measured ~1 TFLOPS
+ * (37k tokens x 4096 x 4096 took ~1.3 s per matmul), i.e. two orders of
+ * magnitude below the 4090's bf16 tensor-core peak, because it also uploaded
+ * both operands and synchronised the device per call.  bf16 halves the traffic
+ * and moves the product onto tensor cores; the F32 accumulator keeps the
+ * precision loss at bf16-rounding level, which the attention path already
+ * showed to be cosine 0.9999999 against the F32 reference. */
+int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                          lcat_f32_tensor *out) {
+    if (!a || !b || !out || a->ndim != 2 || b->ndim != 2 || !a->data || !b->data)
+        return set_error_msg("matmul_bf16: invalid tensor arguments");
+    int64_t m = a->shape[0], k = a->shape[1], n = b->shape[1];
+    if (k != b->shape[0] || m <= 0 || n <= 0 || k <= 0)
+        return set_error_msg("matmul_bf16: shape mismatch");
+    if (m > INT_MAX || n > INT_MAX || k > INT_MAX)
+        return set_error_msg("matmul_bf16: dimension exceeds INT_MAX");
+    memset(out, 0, sizeof(*out));
+    size_t elements = (size_t)m * (size_t)n;
+    int64_t shape[2] = { m, n };
+    if (!alloc_output(out, 2, shape, elements))
+        return set_error_msg("matmul_bf16: output allocation failed");
+
+    const size_t a_elems = (size_t)m * (size_t)k, b_elems = (size_t)k * (size_t)n;
+    __nv_bfloat16 *d_ab = NULL, *d_bb = NULL;
+    float *d_stage = NULL, *d_c = NULL;
+    int ok = 0;
+    /* Splitting the wall time of one GEMM decides the next optimisation step:
+     * if the transfers dominate, the fix is to keep activations resident on the
+     * device; if the product dominates, it is the kernel. */
+    const int prof = getenv("LCAT_GEMM_PROF") != NULL;
+    double t_malloc = 0, t_upload = 0, t_gemm = 0, t_download = 0, t_prev = 0;
+#define GEMM_MARK(acc) do { if (prof) { double n_ = lcat_now_ms(); acc += n_ - t_prev; t_prev = n_; } } while (0)
+    if (prof) t_prev = lcat_now_ms();
+
+    if (!set_cuda_error("cudaMalloc(matmul_bf16 a)",
+                        cudaMalloc((void **)&d_ab, a_elems * sizeof(*d_ab))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16 b)",
+                        cudaMalloc((void **)&d_bb, b_elems * sizeof(*d_bb))))
+        goto cleanup;
+    /* One F32 staging buffer, sized for the larger operand, reused for both:
+     * the cast kernel needs the source on the device. */
+    if (!set_cuda_error("cudaMalloc(matmul_bf16 stage)",
+                        cudaMalloc((void **)&d_stage,
+                                   (a_elems > b_elems ? a_elems : b_elems) *
+                                       sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16 c)",
+                        cudaMalloc((void **)&d_c, elements * sizeof(float))))
+        goto cleanup;
+    GEMM_MARK(t_malloc);
+    {
+        const float *srcs[2] = { a->data, b->data };
+        const size_t lens[2] = { a_elems, b_elems };
+        __nv_bfloat16 *dsts[2] = { d_ab, d_bb };
+        for (int i = 0; i < 2; ++i) {
+            int blocks = (int)((lens[i] + 255) / 256);
+            if (blocks > 65535) blocks = 65535;
+            if (!set_cuda_error("cudaMemcpy(matmul_bf16 stage)",
+                    cudaMemcpy(d_stage, srcs[i], lens[i] * sizeof(float),
+                               cudaMemcpyHostToDevice)))
+                goto cleanup;
+            lcat_f32_to_bf16_kernel<<<blocks, 256>>>(d_stage, dsts[i],
+                                                     (int64_t)lens[i]);
+        }
+    }
+    if (!finish_kernel()) goto cleanup;
+    GEMM_MARK(t_upload);
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        goto cleanup;
+    {
+        /* Row-major C[m,n] = A[m,k]*B[k,n] is the column-major product
+         * C^T[n,m] = B^T[n,k] * A^T[k,m]: B stored row-major [k,n] is
+         * column-major [n,k] with lda = n, A row-major [m,k] is column-major
+         * [k,m] with ldb = k. */
+        const float alpha = 1.0f, beta = 0.0f;
+        if (!set_cublas_error("cublasGemmEx(matmul bf16)",
+                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                             (int)n, (int)m, (int)k, &alpha,
+                             d_bb, CUDA_R_16BF, (int)n,
+                             d_ab, CUDA_R_16BF, (int)k,
+                             &beta, d_c, CUDA_R_32F, (int)n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+            goto cleanup;
+    }
+    if (!finish_kernel()) goto cleanup;
+    GEMM_MARK(t_gemm);
+    if (!download_output(d_c, out, elements)) goto cleanup;
+    GEMM_MARK(t_download);
+    if (prof) {
+        fprintf(stderr,
+                "gemm-prof m=%lld k=%lld n=%lld  malloc %7.1f  upload %7.1f  "
+                "gemm %7.1f  download %7.1f  (ms)\n",
+                (long long)m, (long long)k, (long long)n,
+                t_malloc, t_upload, t_gemm, t_download);
+        fflush(stderr);
+    }
+#undef GEMM_MARK
+    ok = 1;
+cleanup:
+    if (!ok) lcat_f32_free(out);
+    cudaFree(d_ab); cudaFree(d_bb); cudaFree(d_stage); cudaFree(d_c);
+    return ok;
+}
+
+/* ------------------------------------------------------------------------ */
 /* RMS normalisation over the last dimension                                 */
 /* ------------------------------------------------------------------------ */
 __global__ void lcat_rmsnorm_f32_kernel(const float *x, const float *gain,

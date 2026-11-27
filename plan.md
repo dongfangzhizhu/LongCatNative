@@ -999,25 +999,43 @@
   输入（feat_cache）、按 2 帧推进。既无重复计算，工作集也只有
   2 帧 × 每层通道，可让 480×832 回到与 FLOPs 相称的量级
   （理想 ~3 s，含每层 PCIe 往返估计 30~60 s）。
-- [ ] M8e **权重每层每步重读磁盘 + 线性层走 F32，是当前首要瓶颈**
+- [ ] M8e **激活值每算子往返 PCIe，是当前首要瓶颈（已定量）**
   M8b 的逐层拆解（4096 token）显示注意力降到 113 ms 后，单层剩下
-  `weights` 486–577 ms + `rest` 1267–1498 ms，`rest` 的等效算力只有
-  **约 1 TFLOPS**（4090 bf16 峰值 165 TFLOPS）。两处原因都在架构层面：
-  - `load_f32()` 每次调用都 `lcat_st_read_f32` 重读 safetensors，再在主机端
-    `lcat_f32_transpose`；`lcat_cuda_matmul_f32()` 接收主机权重指针，
-    等于**每次 matmul 都把权重重新 H2D**。48 层 × 8 步 × 约 388 MB ≈ 149 GB/段，
-    仅磁盘 0.8 GB/s 就 186 s，PCIe 再来一遍。
-  - 所有线性层都是 F32 SGEMM，没有 tensor core。
-  参考实现的做法：加载时反量化一次，**int8 权重常驻显存**（约 9.3 GB，
-  24 GB 显存放得下），前向全程零重读，GEMM 走 int8/bf16 tensor core。
-  待办：
-  1. 显存常驻权重池（int8 + 每层 scale，或 bf16 直接驻留），
-     `load_f32` 改为首次读盘、之后命中缓存；
-  2. 线性层改 bf16 tensor core（`cublasGemmEx` + `CUDA_R_16BF`，
-     已有 `attn_tc_scores` 的调用范式可复用），激活保持 F32 进出；
-  3. 复核 24 GB 预算：48 层权重 + 激活 + 注意力暂存；
-  4. 重测单层三段耗时，再外推 93 帧段 / 48 层 / 8 步，对齐参考的
-     2 分钟音频 → 60~70 min。
+  `weights` 486–577 ms + `rest` 1267–1498 ms。按参考实现的真实配置
+  （`longcat_avatar_single_speaker.json`：768×512、length 93、overlap 13；
+  `patch_size=(1,2,2)` 且 latent 为 `[1,16,24,64,96]` → **36 864 token/步**，
+  与本地 37 440 token 的探针同量级）核对：
+  | | 参考（实测日志） | 本地（37 440 token） |
+  |---|---|---|
+  | 单步（48 层） | **5.13 s**（`comfyui_cu130.log` 的 4 步进度条） | **705 s** |
+  | 单层 | 107 ms | 14.7 s |
+  参考自己也是 `Model storage policy: fast_disk=True`，即同样从磁盘流式读权重，
+  所以差距不在权重常驻，而在**计算路径**。
+  `LCAT_GEMM_PROF=1` 把单个 GEMM 拆开（m=31 200、k=n=4096）：
+  | malloc | upload | gemm | download |
+  |---|---|---|---|
+  | 2–5 ms | **82–124 ms** | **7.6–19.2 ms** | **80–155 ms** |
+  GEMM 本身已是 **约 105 TFLOPS**（4090 bf16 峰值 165），没有优化空间；
+  92% 的时间是激活值的 H2D/D2H。单层约 25 个 GEMM + 19 个逐元素算子，
+  每个都 `upload_array` → 算 → `download_output` 一次，即
+  **每个算子 613 MB 上传 + 613 MB 下载**，累计约 30 GB PCIe/层，
+  正好对应实测 `rest` 10.4 s。
+  参考的做法是整块常驻显存（dynamic VRAM loading），算子之间零往返。
+  已做：
+  - `lcat_cuda_matmul_bf16`（bf16 tensor core + F32 累加，`LCAT_DIT_GEMM=f32`
+    可钉住全精度）；单层 `rest` 11.4 → 10.4 s，`lcat_dit_align_test`
+    `noise pred cosine` 仍 0.999999988；
+  - `LCAT_GEMM_PROF=1` 的 malloc/upload/gemm/download 四段计时。
+  待办（必须做完才能接近参考）：
+  1. 给 DiT block 增加 device 常驻算子（参照已有的 `lcat_cuda_vae_*_dev`
+     范式）：matmul（权重已在显存）、rmsnorm、layernorm、affine、silu、
+     silu_mul、gated_residual、rope、attention 全部改成 device→device；
+  2. `block_two_stream` 的 45 处调用改成 device 张量，整层只在入口/出口各
+     一次 H2D/D2H；
+  3. 权重按名字缓存在显存（bf16 全量 27 GB 放不下，需 int8 常驻 +
+     逐 matmul 反量化到 bf16 分块，参考的 `comfy_kitchen_int8` 就是这条）；
+  4. 重测单层，目标 < 1 s（GEMM 25×12 ms + 算子），再对齐 5.13 s/步。
+  预期收益：`rest` 10.4 s → 约 0.4 s（25×），是当前投入产出最高的一项。
 ---
 
 ## 里程碑依赖
@@ -1096,6 +1114,6 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 数下的绝对耗时仍未达标）、
 M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，up3 占 70%；
 按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）与
-M8e（权重每层每步重读磁盘 + 每次 matmul 重新 H2D + 线性层 F32，
-实测单层 `rest` 仅约 1 TFLOPS；参考实现是 int8 常驻显存 + tensor core，
-这是当前首要瓶颈）。
+M8e（激活值每算子往返 PCIe：单 GEMM 里 upload+download 占 92%、gemm 仅 12 ms，
+单层 `rest` 10.4 s 中约 30 GB 是激活往返；参考整块常驻显存，
+这是当前首要瓶颈，目标 25×）。

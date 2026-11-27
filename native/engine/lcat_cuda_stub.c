@@ -22,6 +22,10 @@ int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                          lcat_f32_tensor *out) {
     (void)a; (void)b; (void)out; return 0;
 }
+int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
+                          lcat_f32_tensor *out) {
+    (void)a; (void)b; (void)out; return 0;
+}
 int lcat_cuda_convrot_dequantize_device(const int8_t *q, const float *scales,
                                         uint64_t rows, uint64_t columns,
                                         int transpose, float **device_out) {

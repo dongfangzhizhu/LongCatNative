@@ -104,6 +104,12 @@ int lcat_cuda_convrot_dequantize_bf16_dev(const int8_t *quantized,
                                           const float *scales, uint64_t rows,
                                           uint64_t columns, int transpose,
                                           void **device_out);
+/* M8k: dequantise into a caller-owned device buffer (no cudaMalloc), for the
+ * per-forward staging pool that reuses the same 11 bf16 matrices each layer. */
+int lcat_cuda_convrot_dequantize_bf16_into(const int8_t *quantized,
+                                           const float *scales, uint64_t rows,
+                                           uint64_t columns, int transpose,
+                                           void *device_out);
 int lcat_cuda_convrot_dequantize_bf16(const int8_t *quantized,
                                       const float *scales, uint64_t rows,
                                       uint64_t columns, int transpose,

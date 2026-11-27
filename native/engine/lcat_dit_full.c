@@ -32,6 +32,8 @@ static double g_dit_load_ms = 0.0;   /* cumulative time inside load_f32 */
 static double g_dit_attn_ms = 0.0;   /* cumulative time inside self-attention */
 static double g_dit_wdeq_ms = 0.0;   /* M8j: cumulative device-side dequant+H2D */
 
+static int dit_dev_enabled(void);    /* defined below the weight-pool helpers */
+
 static double dit_now_ms(void) {
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
@@ -153,44 +155,211 @@ done:
 }
 
 /* M8j: the 11 big ConvRot matrices consumed by the three device-resident
- * chains (self q/k/v/o, cross q/k/v/o, ffn w1/w2/w3).  Built once per layer
- * from raw I8+scales, reused by the noise stream and (where applicable) the
- * cond stream, then freed before the next block. */
+ * chains (self q/k/v/o, cross q/k/v/o, ffn w1/w2/w3).  The M8j path built them
+ * once per layer and freed them before the next block; M8k keeps the same
+ * shape but reuses one pool of device buffers for the whole forward. */
 typedef struct {
     void *sq, *sk, *sv, *so;
     void *cq, *ck, *cv, *co;
     void *w1, *w2, *w3;
 } lcat_dev_weights;
 
+enum { LCAT_DIT_DEVW_COUNT = 11 };
+static const char *const lcat_devw_names[LCAT_DIT_DEVW_COUNT] = {
+    "self_attn.q.weight", "self_attn.k.weight",
+    "self_attn.v.weight", "self_attn.o.weight",
+    "cross_attn.q.weight", "cross_attn.k.weight",
+    "cross_attn.v.weight", "cross_attn.o.weight",
+    "ffn.w1.weight", "ffn.w2.weight", "ffn.w3.weight"
+};
+
+static void dev_weights_slots(lcat_dev_weights *dw, void **slots[LCAT_DIT_DEVW_COUNT]) {
+    slots[0] = &dw->sq; slots[1] = &dw->sk; slots[2] = &dw->sv; slots[3] = &dw->so;
+    slots[4] = &dw->cq; slots[5] = &dw->ck; slots[6] = &dw->cv; slots[7] = &dw->co;
+    slots[8] = &dw->w1; slots[9] = &dw->w2; slots[10] = &dw->w3;
+}
+
 static void dev_weights_free(lcat_dev_weights *dw) {
-    void **slots[] = { &dw->sq, &dw->sk, &dw->sv, &dw->so,
-                       &dw->cq, &dw->ck, &dw->cv, &dw->co,
-                       &dw->w1, &dw->w2, &dw->w3 };
-    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+    void **slots[LCAT_DIT_DEVW_COUNT];
+    dev_weights_slots(dw, slots);
+    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
         if (*slots[i]) lcat_cuda_free_device((float *)*slots[i]);
         *slots[i] = NULL;
     }
 }
 
+/* M8k: rewrite one weight into a caller-owned bf16 buffer.  The raw I8 and
+ * scales are staged in device buffers supplied by the pool, so the only work
+ * left per matrix is two H2D copies and the butterfly kernel. */
+static int load_dev_weight_bf16_into(const lcat_st_header *h, const char *name,
+                                     void *d_q, float *d_sc,
+                                     size_t q_cap, size_t sc_cap,
+                                     void *out, char *error, size_t size) {
+    char local[512];
+    double t0 = g_dit_prof ? dit_now_ms() : 0.0;
+    const lcat_st_tensor *t = lcat_st_find(h, name);
+    if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2) {
+        failf(error, size, "%s: device dequant needs a 2-D I8 weight", name);
+        return 0;
+    }
+    uint64_t rows = t->shape[0], cols = t->shape[1];
+    if (!rows || !cols || (cols % 256)) {
+        failf(error, size, "%s: invalid ConvRot shape %llux%llu", name,
+              (unsigned long long)rows, (unsigned long long)cols);
+        return 0;
+    }
+    char sname[512];
+    size_t nl = strlen(name);
+    if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+    snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+
+    uint8_t *q = NULL, *sc = NULL;
+    size_t qn = 0, sn = 0;
+    int ok = lcat_st_read_bytes(h, name, &q, &qn, local, sizeof(local)) &&
+             lcat_st_read_bytes(h, sname, &sc, &sn, local, sizeof(local));
+    if (!ok) {
+        failf(error, size, "%s: %s", name, local);
+        goto done;
+    }
+    if (qn > q_cap || sn > sc_cap) {
+        failf(error, size, "%s: staging too small (I8 %u/%u, scales %u/%u)",
+              name, (unsigned)qn, (unsigned)q_cap, (unsigned)sn, (unsigned)sc_cap);
+        ok = 0;
+        goto done;
+    }
+    ok = lcat_cuda_dev_upload((float *)d_q, (const float *)q, qn / sizeof(float)) &&
+         lcat_cuda_dev_upload(d_sc, (const float *)sc, sn / sizeof(float)) &&
+         lcat_cuda_convrot_dequantize_bf16_into((const int8_t *)d_q, d_sc,
+                                                rows, cols, 1, out);
+    if (!ok) {
+        failf(error, size, "%s: staged device dequant: %s",
+              name, lcat_cuda_last_error());
+    }
+done:
+    free(q); free(sc);
+    if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
+    return ok;
+}
+
+/* M8j: build all 11 big matrices into freshly allocated device buffers. */
 static int dev_weights_load(const lcat_st_header *h, int layer,
                             lcat_dev_weights *dw, char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
     memset(dw, 0, sizeof(*dw));
-    static const char *const names[] = {
-        "self_attn.q.weight", "self_attn.k.weight",
-        "self_attn.v.weight", "self_attn.o.weight",
-        "cross_attn.q.weight", "cross_attn.k.weight",
-        "cross_attn.v.weight", "cross_attn.o.weight",
-        "ffn.w1.weight", "ffn.w2.weight", "ffn.w3.weight"
-    };
-    void **slots[] = { &dw->sq, &dw->sk, &dw->sv, &dw->so,
-                       &dw->cq, &dw->ck, &dw->cv, &dw->co,
-                       &dw->w1, &dw->w2, &dw->w3 };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        snprintf(name, sizeof(name), "%s%s", prefix, names[i]);
+    void **slots[LCAT_DIT_DEVW_COUNT];
+    dev_weights_slots(dw, slots);
+    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+        snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
         if (!load_dev_weight_bf16(h, name, slots[i], error, size)) {
             dev_weights_free(dw);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* M8k: one staging pool per DiT forward.  Sizes are the maximum across all
+ * blocks, so every layer writes into the same 11 bf16 matrices and the same
+ * I8/scales staging buffers; no cudaMalloc/cudaFree happens inside the loop. */
+typedef struct {
+    void *d_q;
+    float *d_sc;
+    size_t q_cap, sc_cap;
+    lcat_dev_weights weights;
+    int ready;
+} lcat_dev_wpool;
+
+static void dev_wpool_free(lcat_dev_wpool *p) {
+    if (!p) return;
+    dev_weights_free(&p->weights);
+    lcat_cuda_dev_free((float *)p->d_q);
+    lcat_cuda_dev_free(p->d_sc);
+    memset(p, 0, sizeof(*p));
+}
+
+static int dev_wpool_init(const lcat_st_header *h, int num_layers,
+                          lcat_dev_wpool *p, char *error, size_t size) {
+    memset(p, 0, sizeof(*p));
+    const char *we = getenv("LCAT_DIT_WDEQ");
+    if (we && (!strcmp(we, "0") || !strcmp(we, "off"))) return 1;
+    const char *pe = getenv("LCAT_DIT_WPOOL");
+    if (pe && (!strcmp(pe, "0") || !strcmp(pe, "off"))) return 1;
+    if (!dit_dev_enabled()) return 1;
+
+    uint64_t max_elems[LCAT_DIT_DEVW_COUNT] = {0};
+    size_t max_q = 0, max_sc = 0;
+    for (int layer = 0; layer < num_layers; ++layer) {
+        char prefix[64], name[256], sname[512];
+        snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
+        for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+            snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
+            const lcat_st_tensor *t = lcat_st_find(h, name);
+            if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2 ||
+                !t->shape[0] || !t->shape[1] || (t->shape[1] % 256)) {
+                failf(error, size, "dit weight pool: %s is not a ConvRot I8 matrix", name);
+                goto fail;
+            }
+            size_t nl = strlen(name);
+            if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+            snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+            const lcat_st_tensor *st = lcat_st_find(h, sname);
+            if (!st || st->dtype != LCAT_T_DTYPE_F32 ||
+                lcat_st_elements(st) != t->shape[0]) {
+                failf(error, size, "dit weight pool: %s has no matching F32 scales", name);
+                goto fail;
+            }
+            uint64_t elems = lcat_st_elements(t);
+            size_t qb = (size_t)elems * lcat_st_dtype_size(t->dtype);
+            size_t sb = (size_t)lcat_st_elements(st) * lcat_st_dtype_size(st->dtype);
+            if (elems > max_elems[i]) max_elems[i] = elems;
+            if (qb > max_q) max_q = qb;
+            if (sb > max_sc) max_sc = sb;
+        }
+    }
+    if (!max_q || !max_sc) {
+        failf(error, size, "dit weight pool: no ConvRot weights found");
+        goto fail;
+    }
+
+    p->d_q = lcat_cuda_dev_alloc_bytes(max_q);
+    p->d_sc = lcat_cuda_dev_alloc((size_t)(max_sc / sizeof(float)));
+    if (!p->d_q || !p->d_sc) goto fail;
+    p->q_cap = max_q;
+    p->sc_cap = max_sc;
+
+    void **slots[LCAT_DIT_DEVW_COUNT];
+    dev_weights_slots(&p->weights, slots);
+    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+        size_t bytes = (size_t)max_elems[i] * 2;  /* bf16 output */
+        if (!bytes) goto fail;
+        *slots[i] = lcat_cuda_dev_alloc_bytes(bytes);
+        if (!*slots[i]) goto fail;
+    }
+    p->ready = 1;
+    return 1;
+fail:
+    dev_wpool_free(p);
+    if (error && size && !error[0])
+        failf(error, size, "dit weight pool: device allocation failed");
+    return 0;
+}
+
+static int dev_weights_load_into(const lcat_st_header *h, int layer,
+                                 const lcat_dev_wpool *pool,
+                                 lcat_dev_weights *dw,
+                                 char *error, size_t size) {
+    char prefix[64], name[256];
+    snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
+    *dw = pool->weights;  /* borrowed pointers; the pool owns every buffer */
+    void **slots[LCAT_DIT_DEVW_COUNT];
+    dev_weights_slots(dw, slots);
+    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+        snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
+        if (!load_dev_weight_bf16_into(h, name, pool->d_q, pool->d_sc,
+                                       pool->q_cap, pool->sc_cap,
+                                       *slots[i], error, size)) {
+            memset(dw, 0, sizeof(*dw));
             return 0;
         }
     }
@@ -746,6 +915,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             int mask_speakers,
                             float sigma, const lcat_sol_attn_options *sol,
                             const lcat_lora_ctx *lora,
+                            const lcat_dev_wpool *wpool,
                             char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
@@ -792,15 +962,25 @@ static int block_two_stream(const lcat_st_header *h, int layer,
      * clear the error and fall back to the original host-weight path. */
     lcat_dev_weights devw = {0};
     int devw_ok = 0;
+    int devw_owned = 0;  /* M8k: pool buffers are borrowed, not freed per layer */
     {
         const char *we = getenv("LCAT_DIT_WDEQ");
         int wdeq_off = we && (!strcmp(we, "0") || !strcmp(we, "off"));
         if (dit_dev_enabled() && !wdeq_off) {
             char werr[512] = {0};
-            if (!dev_weights_load(h, layer, &devw, werr, sizeof(werr))) {
-                (void)werr;  /* optional optimisation; host path remains valid */
+            int loaded = 0;
+            if (wpool && wpool->ready) {
+                loaded = dev_weights_load_into(h, layer, wpool, &devw,
+                                               werr, sizeof(werr));
             } else {
+                loaded = dev_weights_load(h, layer, &devw, werr, sizeof(werr));
+                if (loaded) devw_owned = 1;
+            }
+            if (loaded) {
                 devw_ok = 1;
+            } else {
+                (void)werr;  /* optional optimisation; host path remains valid */
+                memset(&devw, 0, sizeof(devw));
             }
         }
     }
@@ -1298,7 +1478,7 @@ ffn_done:
 #undef LOAD
 #undef CALL
 cleanup:
-    dev_weights_free(&devw);
+    if (devw_owned) dev_weights_free(&devw);
     for (size_t i = 0; i < sizeof(weights) / sizeof(weights[0]); ++i) lcat_f32_free(weights[i]);
     lcat_f32_free(&normed); lcat_f32_free(&ada); lcat_f32_free(&q); lcat_f32_free(&k);
     lcat_f32_free(&v); lcat_f32_free(&qn_out); lcat_f32_free(&kn_out);
@@ -1383,6 +1563,7 @@ int lcat_dit_forward(const char *model_path,
     lcat_f32_tensor projected = {0}, projected_null = {0};
     lcat_f32_tensor audio = {0}, audio_null = {0};
     lcat_st_header h;
+    lcat_dev_wpool wpool = {0};
     memset(&h, 0, sizeof(h));
 
     /* x is [16, T, H, W] flattened. */
@@ -1483,6 +1664,17 @@ int lcat_dit_forward(const char *model_path,
     }
 
     if (!lcat_st_open(model_path, &h, error, error_size)) goto cleanup;
+
+    /* M8k: allocate one staging pool for the whole forward.  A failure is
+     * benign: the per-layer M8j path remains available. */
+    {
+        char wperr[512] = {0};
+        if (!dev_wpool_init(&h, num_layers, &wpool, wperr, sizeof(wperr))) {
+            const char *prof = getenv("LCAT_DIT_PROF");
+            if (prof && *prof && *prof != '0')
+                fprintf(stderr, "dit-prof weight pool disabled: %s\n", wperr);
+        }
+    }
 
     /* ---- patch_embedding Conv3d(16->4096, k=1,2,2, s=1,2,2) -------------- */
     lcat_f32_tensor pw = {0}, pb = {0}, pw2d = {0}, pwt = {0};
@@ -1682,6 +1874,7 @@ int lcat_dit_forward(const char *model_path,
                               speakers, mask_speakers, timestep,
                               opts ? opts->sol_attn : NULL,
                               opts ? opts->lora : NULL,
+                              &wpool,
                               error, error_size)) goto cleanup;
         if (g_dit_prof) {
             double total = dit_now_ms() - lt0;
@@ -1756,6 +1949,7 @@ int lcat_dit_forward(const char *model_path,
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
+    dev_wpool_free(&wpool);
     lcat_st_close(&h);
     return 1;
 
@@ -1772,6 +1966,7 @@ cleanup:
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
+    dev_wpool_free(&wpool);
     lcat_f32_free(out);
     lcat_st_close(&h);
     return 0;

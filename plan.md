@@ -1063,8 +1063,10 @@
   2. ~~**权重常驻**：每层仍有约 1.07 GB 的 bf16 权重 H2D（bf16 全量 27 GB 放不下
      24 GB，需 int8 常驻 + 逐 matmul 反量化到 bf16 分块），外加 620 ms 读盘~~
      **主体已由 M8j 完成**：11 个大权重改为 I8 直读 + 设备端反量化，跳过
-     主机 butterfly / 转置 / F32 H2D，cache 命中时权重 616→284 ms；全量
-     48 层常驻因 15.8 GB 权重 + 激活超出 24 GB 不可行，留作 M8k；
+     主机 butterfly / 转置 / F32 H2D，cache 命中时权重 616→284 ms；
+     **M8k** 又用 staging pool 消除逐层分配，进一步降到约 227 ms；
+     全量 48 层常驻因 15.8 GB 权重 + 激活超出 24 GB 仍不可行，
+     跨采样步常驻需流式调度；
   3. ~~RoPE 的 cos/sin 每层重传 1 GB，应在 forward 层算一次、设备常驻~~
      **已由 M8g 完成**；
   4. ~~LoRA delta 融合进 device 输出缓冲（现在 LoRA 生效时三条链都会回退到主机
@@ -1229,7 +1231,43 @@
   - **仍未完成**：M8e 权重项的极致形态——把 int8/scales 跨采样步
     常驻于 device（不重复 H2D、也不重复 device butterfly）。本机
     15.8 GB I8 权重规模下需配合激活流式调度或分段常驻，单独做全量
-    常驻会 OOM；可作为后续 M8k 的独立课题。
+    常驻会 OOM。M8k 已先兑现其中可落地的部分（逐 forward staging pool，
+    消除每层 `cudaMalloc/cudaFree`），跨采样步常驻仍需流式调度。
+---
+
+## M8k. DiT 权重设备端 staging pool（消除 M8j 的逐层分配）
+
+- [x] M8k **一次 forward 预分配 I8/scales staging 与 11 个 bf16 输出矩阵，
+  逐层复用，消除 M8j 每层 33 次 `cudaMalloc/cudaFree`**。
+  M8j 已把权重从主机 butterfly 搬到 device，但 `load_dev_weight_bf16()`
+  对 11 个矩阵各自执行 `cudaMalloc(I8) + H2D + cudaMalloc(scales) + H2D
+  + cudaMalloc(bf16 out) + kernel + cudaFree`，每次 forward 约 48×11×2
+  次分配/释放。`lcat_wdeq_bench` 先隔离出这项开销：预分配 staging
+  由 116.2 ms/层降到 56.1 ms/层（2.07×），确认方向后再接线主路径。
+  - `native/engine/lcat_cuda.cu` / `.h` / `lcat_cuda_stub.c` 新增
+    `lcat_cuda_convrot_dequantize_bf16_into()`：把 butterfly + 转置 +
+    bf16 写入调用方已有的 device buffer，完全不再分配输出。
+  - `native/engine/lcat_dit_full.c` 新增 `lcat_dev_wpool`：按全部层
+    的最大 shape 一次分配 1 个 I8 staging、1 个 scales staging 和 11 个
+    bf16 输出矩阵；`dev_weights_load_into()` 每层只做两次 H2D 与一次
+    kernel，三条 device 链继续借用同一组指针。`LCAT_DIT_WPOOL=0`
+    回退 M8j 的逐层分配路径，`LCAT_DIT_WDEQ=0` 仍回退 host-weight 路径。
+  - `native/tests/lcat_wdeq_bench.c` 同步改为预分配 11 个 bf16 输出并
+    调用 `_into()`；实测 path A **122.5 ms/层**，path B **50.9 ms/层**，
+    **2.41×**，省 **71.7 ms/层**，与微基准预期一致。
+  - 数值：`LCAT_DIT_WPOOL=0/1` 输出 `out.bin` 逐字节相同，
+    `max abs diff = 0.0`，`rms=5614.875649`，cond cache reuse diff=0；
+    `lcat_cuda_test` / `lcat_convrot_bf16_test` / `lcat_j5_test` /
+    `lcat_dev_ops_test` 全 PASS；K5 模式 1 真实出片 ALL PASS
+    （46.5 s）；CPU 侧 `gcc -fsyntax-only`（对既有 `timespec_get`
+    打 shim）通过，CUDA 增量构建 0 error（仅既有 nvcc #546-D 警告）。
+  - 性能（`LCAT_DIT_PROF=1 DIT_T=64 DIT_H=16 DIT_W=16 DIT_LORA=dmd`，
+    cond cache 命中）：单层 `devdeq` 由 **256–257 ms 降到 199–203 ms**，
+    `weights` 由 **283–287 ms 降到 225–229 ms（约 1.25×）**；小几何
+    端到端 mean 2296.2→2241.8 ms，`rest` 仍占主导，不夸大整体收益。
+  - **仍未完成**：int8/scales 跨采样步常驻仍未实现。15.8 GB 权重 +
+    真实激活超过 24 GB，需要配合激活流式调度或分段常驻；M8b/M8d
+    的端到端瓶颈也仍未解决。
 ---
 
 ## 里程碑依赖
@@ -1317,9 +1355,10 @@ M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，
 M8e（三条主链已 device 常驻，单层 14.4 → 5.1 s；但离参考的 5.13 s/步还差
 约 47×，剩余首项本是权重未常驻：每层 1.07 GB bf16 H2D + 620 ms 读盘；
 **M8i** 交付设备端 ConvRot→bf16 转换与逐位等价测试，**M8j** 已把 11 个
-大权重改为 I8 直接设备端反量化，cond cache 命中时权重耗时 616→284 ms。
-剩余极致形态是 int8/scales 跨采样步常驻（本机 15.8 GB 权重规模下不可
-全量常驻，需配合流式调度，留作 M8k）。
+大权重改为 I8 直接设备端反量化，cond cache 命中时权重耗时 616→284 ms；
+**M8k** 进一步用一次 forward 的 staging pool 消除逐层分配，devdeq
+256→200 ms/层、weights 284→227 ms/层。剩余极致形态是 int8/scales
+跨采样步常驻（本机 15.8 GB 权重规模下不可全量常驻，需配合流式调度）。
 M8e 原第 1 项"tc 注意力两遍扫 key"已由 **M8h** 解决：单遍 flash 默认启用，
 37 440 token 稳态 883.6 → 716.2 ms（19%）；原第 4 项
 "LoRA 生效时三条链全部回退主机路径"已由 **M8f** 解决：LoRA delta 现在在

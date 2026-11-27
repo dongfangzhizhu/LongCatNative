@@ -310,6 +310,25 @@ int lcat_cuda_convrot_dequantize_bf16_dev(const int8_t *q, const float *scales,
     return 1;
 }
 
+/* M8k: same butterfly into a caller-owned device buffer (no cudaMalloc).
+ * The staging pool allocates the 11 bf16 matrices once per forward and
+ * rewrites them in place every layer; launches are stream-ordered so the
+ * following GEMM sees the new weights. */
+int lcat_cuda_convrot_dequantize_bf16_into(const int8_t *q, const float *scales,
+                                           uint64_t rows, uint64_t columns,
+                                           int transpose, void *device_out) {
+    if (!q || !scales || !device_out || !rows || !columns || (columns % 256))
+        return set_error_msg("convrot_bf16_into: bad arguments");
+    uint64_t groups64 = columns / 256;
+    uint64_t blocks64 = rows * groups64;
+    if (groups64 > INT_MAX || blocks64 > INT_MAX)
+        return set_error_msg("convrot_bf16_into: shape too large");
+    lcat_convrot_dequant_bf16_kernel<<<(int)blocks64, 256>>>(
+        q, scales, (int)columns, (int)groups64, (int)rows, transpose,
+        (__nv_bfloat16 *)device_out);
+    return set_cuda_error("convrot_bf16_into kernel", cudaGetLastError());
+}
+
 /* Host-buffer convenience wrapper used by tests and by the first-stage
  * weight cache: upload int8/scales once, then dequantise on the device. */
 int lcat_cuda_convrot_dequantize_bf16(const int8_t *q, const float *scales,

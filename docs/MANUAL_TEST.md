@@ -24,8 +24,14 @@ C/CUDA 引擎实现，经 .NET P/Invoke 暴露，WebUI 只是它的前端：
   `text_max_len=160`（`dit_layers` 默认是 48），因此它验证的是链路完整性，
   不是完整深度下的性能与显存行为。
 - .NET 侧：解决方案 Release 构建 0 警告 0 错误；`LongCatSmoke` 走
-  `LcatRuntime.GenerateAsync` 真实出片并用 `ProbeMedia` 校验码流，且**不传**
-  `dit_layers`，即跑完整 48 层。
+  `LcatRuntime.GenerateAsync` 真实出片并用 `ProbeMedia` 校验 `h264`/`aac`。
+  默认用有界配置（`ditLayers=2`/`segmentFrames=9`/`overlapFrames=1`/`textMaxLen=160`），
+  设 `LCAT_SMOKE_FULL=1` 才跑完整 48 层 / 93 帧段 / 512 token。
+- **WebUI HTTP 全链路已实跑通过**：`POST /api/upload` 上传图/音 →
+  `POST /api/generate`（64×64、`sol`、有界配置）→ 作业 `completed` →
+  `work/outputs/<id>/result.mp4`，ffprobe 校验 `h264`+`aac`、64×64、10 帧、
+  0.400 s；`GET /files/outputs/<id>/result.mp4` 返回 200 `video/mp4`（20141 bytes）；
+  `GET /api/history` 正常记录。
 - UMT5 文本编码器对 ComfyUI 最终 embedding cosine **0.999999989**，24 层逐层
   `1.000000000`（`lcat_umt5_test` 内置 golden 阈值 0.999）。
 - 关键算子逐项对齐记录见 `docs/RELEASE_NOTES.md` 第 4 节。
@@ -135,25 +141,29 @@ scripts\run-webui.cmd      :: 默认 http://127.0.0.1:7868
 
 ## 5. 运行时长预期（实测，请据此安排）
 
-同一台 RTX 4090 / 24 GB，32×32、0.4 s 音频：
+同一台 RTX 4090 / 24 GB，0.4 s 音频、10 帧：
 
 | 配置 | 实测 |
 |---|---|
-| `dit_layers=2, segment_frames=9, overlap_frames=1, text_max_len=160` | 模式 1 ≈ 5 min、模式 2 ≈ 8 min、模式 3 ≈ 16 min（含超分）、模式 4 ≈ 4 min |
-| 默认配置（48 层 / 93 帧段 / 512 token） | 模式 2 跑 54 min 27 s **仍未产出 MP4**，人工中止（进程持续推进，非死锁） |
+| 有界（2 层 / 9 帧段 / 160 token），32×32，走 .NET SDK | 405 s（6.7 min） |
+| 有界（同上），64×64，走 WebUI HTTP API | 1046 s（17.4 min） |
+| 默认配置（48 层 / 93 帧段 / 512 token），32×32 | 54 min 27 s **仍未产出 MP4**，人工中止 |
 
-原因：DiT 是 15.9 GB int8，24 GB 卡上装不下整模，K6 策略按层换入换出，
-而当前每个采样步、每一层都要重新反量化 + 上传权重；32×32 时算力开销可忽略，
-时间几乎全花在换入换出上。**这是本次交接最需要你决策的一点**：完整配置目前
-不具备可用性（见 `plan.md` M8b）。
+**瓶颈不在 DiT，在 Wan2.1 VAE 解码。** 64×64 那次里单段解码就占 7 min 03 s，
+两段合计约 14 min（总时长的 80%）。原因是 `lcat_vae_decoder.c` 是**纯 CPU**
+实现（该文件与 `lcat_vae_ops.c` 里没有任何 CUDA 调用），而解码耗时随像素数
+线性增长：480×832 是 64×64 的 97.5 倍像素，据此估算单段解码超过 10 小时。
+模式 4 用的 SD-VAE 是另一套实现，512×512 × 10 帧只要几分钟 —— 可作为改造参照。
+
+**这是本次交接最需要你决策的一点**（见 `plan.md` M8b / M8c）：默认配置目前
+不具备可用性，且真实分辨率（480×832）从未被端到端验证过。
 
 建议的人工测试顺序：
 
 1. 先用有界配置（界面上把「DiT 层数 / 段长 / 文本长度」填 2 / 9 / 160，
-   或直接调 API 传 `ditLayers`/`segmentFrames`/`textMaxLen`）跑通四种模式，
-   确认界面、上传、进度、取消、播放、下载、历史都对。
-2. 再单独排一次完整配置，只跑模式 1，观察实际耗时与显存曲线，
-   把数字回填到上表。
+   或调 API 传 `ditLayers`/`segmentFrames`/`textMaxLen`）在 64×64 跑通四种模式，
+   确认界面、上传、进度、取消、播放、下载、历史都对（约 15–20 min/模式）。
+2. 再单独排一次默认配置，只跑模式 1，把实际耗时与显存曲线回填到上表。
 
 ## 6. 产物位置
 

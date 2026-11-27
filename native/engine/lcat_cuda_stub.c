@@ -84,6 +84,12 @@ int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
     (void)q; (void)k; (void)v; (void)h; (void)d; (void)s; (void)ks; (void)c;
     (void)o; return 0;
 }
+int lcat_cuda_attention_tc_dev(const float *q, const float *k, const float *v,
+                               int64_t seq, int64_t kseq, int64_t heads,
+                               int64_t dim, int causal, float *out) {
+    (void)q; (void)k; (void)v; (void)seq; (void)kseq; (void)heads; (void)dim;
+    (void)causal; (void)out; return 0;
+}
 int lcat_cuda_convrot_dequantize_device(const int8_t *q, const float *scales,
                                         uint64_t rows, uint64_t columns,
                                         int transpose, float **device_out) {

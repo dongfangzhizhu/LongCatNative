@@ -974,28 +974,37 @@ static void tc_trace(const char *fmt, ...) {
     fflush(stderr);
 }
 
-int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
-                               const lcat_f32_tensor *v, int causal,
-                               lcat_f32_tensor *out) {
-    if (!q || !k || !v || !out || q->ndim != 3 || k->ndim != 3 || v->ndim != 3)
-        return set_error_msg("attn_tc: bad arguments");
-    if (!q->data || !k->data || !v->data) return set_error_msg("attn_tc: null data");
-    int64_t seq = q->shape[0], heads = q->shape[1], dim = q->shape[2];
-    int64_t kseq = k->shape[0];
-    if (k->shape[1] != heads || v->shape[1] != heads ||
-        k->shape[2] != dim || v->shape[2] != dim || v->shape[0] != kseq)
-        return set_error_msg("attn_tc: shape mismatch");
+/* Scatter one query tile of the accumulator into out[seq, heads, dim].
+ * The core accumulates into a compact [rows, dim] buffer, so the result has to
+ * be strided into the per-head layout; a D2H plus host memcpy would cost a
+ * synchronisation per tile instead. */
+__global__ void lcat_attn_scatter_rows_kernel(const float *__restrict__ acc,
+                                              float *__restrict__ out,
+                                              int rows, int dim, int h,
+                                              int heads, int q0) {
+    int r = blockIdx.x;
+    if (r >= rows || threadIdx.x >= dim) return;
+    out[((int64_t)(q0 + r) * heads + h) * dim + threadIdx.x] =
+        acc[(int64_t)r * dim + threadIdx.x];
+}
+
+/* Core of the bf16 tensor-core attention.  q/k/v are F32 on the device in the
+ * [seq, heads, dim] layout and the result is written to `dout` in the same
+ * layout.  Split out of lcat_cuda_attention_tc_f32 so the DiT self-attention
+ * chain can run it without leaving the GPU: uploading and downloading the
+ * three 511 MB operands per layer was the reason the chain was slow, not the
+ * attention itself. */
+static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
+                            int64_t dim, int causal, const float *dq,
+                            const float *dk, const float *dv, float *dout) {
     if (seq <= 0 || kseq <= 0 || heads <= 0 || dim <= 0 ||
         seq > INT_MAX || kseq > INT_MAX || heads > INT_MAX || dim > INT_MAX)
         return set_error_msg("attn_tc: unsupported shape");
-    if (causal && kseq != seq) return set_error_msg("attn_tc: causal needs k == q");
+    if (causal && kseq != seq)
+        return set_error_msg("attn_tc: causal needs k == q");
     tc_trace("attn_tc enter seq=%lld kseq=%lld heads=%lld dim=%lld causal=%d\n",
-             (long long)seq, (long long)kseq, (long long)heads, (long long)dim, causal);
-
-    memset(out, 0, sizeof(*out));
-    int64_t shape[3] = { seq, heads, dim };
-    if (!alloc_output(out, 3, shape, (size_t)seq * heads * dim))
-        return set_error_msg("attn_tc: output allocation failed");
+             (long long)seq, (long long)kseq, (long long)heads, (long long)dim,
+             causal);
 
     const int qm = LCAT_ATTN_TC_TILE;
     const int kn = LCAT_ATTN_TC_TILE;
@@ -1004,7 +1013,6 @@ int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *
     const size_t kv_elems = (size_t)kseq * heads * dim;
     __nv_bfloat16 *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_p = NULL;
     float *d_s = NULL, *d_acc = NULL, *d_m = NULL, *d_l = NULL, *d_inv = NULL;
-    float *d_stage = NULL, *host_acc = NULL;
     int ok = 0;
 
     if (!set_cuda_error("cudaMalloc(attn_tc q)",
@@ -1034,32 +1042,20 @@ int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *
     if (!set_cuda_error("cudaMalloc(attn_tc inv)",
                         cudaMalloc((void **)&d_inv, (size_t)qm * sizeof(float))))
         goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc stage)",
-                        cudaMalloc((void **)&d_stage, kv_elems * sizeof(float))))
-        goto cleanup;
-    host_acc = (float *)malloc((size_t)qm * dim * sizeof(float));
-    if (!host_acc) { set_error_msg("attn_tc: host OOM"); goto cleanup; }
     if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
         goto cleanup;
 
     {
-        /* One F32 staging buffer reused for q/k/v: the pack kernel needs the
-         * source on the device, and reusing the buffer keeps peak VRAM at one
-         * F32 tensor plus the three bf16 copies. */
-        const float *srcs[3] = { q->data, k->data, v->data };
-        const int64_t lens[3] = { seq, kseq, kseq };
-        __nv_bfloat16 *dsts[3] = { d_q, d_k, d_v };
-        for (int i = 0; i < 3; ++i) {
-            size_t elems = (size_t)lens[i] * heads * dim;
-            int blocks = (int)((elems + 255) / 256);
-            if (blocks > 65535) blocks = 65535;
-            if (!set_cuda_error("cudaMemcpy(attn_tc stage)",
-                    cudaMemcpy(d_stage, srcs[i], elems * sizeof(float),
-                               cudaMemcpyHostToDevice)))
-                goto cleanup;
-            lcat_attn_pack_bf16_kernel<<<blocks, 256>>>(d_stage, dsts[i],
-                                                        (int)lens[i], (int)heads, (int)dim);
-        }
+        int qb = (int)((q_elems + 255) / 256);
+        int kb = (int)((kv_elems + 255) / 256);
+        if (qb > 65535) qb = 65535;
+        if (kb > 65535) kb = 65535;
+        lcat_attn_pack_bf16_kernel<<<qb, 256>>>(dq, d_q, (int)seq, (int)heads,
+                                                (int)dim);
+        lcat_attn_pack_bf16_kernel<<<kb, 256>>>(dk, d_k, (int)kseq, (int)heads,
+                                                (int)dim);
+        lcat_attn_pack_bf16_kernel<<<kb, 256>>>(dv, d_v, (int)kseq, (int)heads,
+                                                (int)dim);
         if (!finish_kernel()) goto cleanup;
         tc_trace("attn_tc packed\n");
     }
@@ -1073,8 +1069,9 @@ int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *
             /* Sweep 1: running max / exponent sum over the key tiles. */
             for (int k0 = 0; k0 < klimit; k0 += kn) {
                 int cols = klimit - k0 < kn ? klimit - k0 : kn;
-                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows, k0, cols,
-                                    scale, d_q, d_k, d_s)) goto cleanup;
+                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows,
+                                    k0, cols, scale, d_q, d_k, d_s))
+                    goto cleanup;
                 lcat_attn_ml_kernel<<<rows, 128>>>(d_s, rows, cols, q0, k0,
                                                    causal, (int)kseq, d_m, d_l);
             }
@@ -1086,8 +1083,9 @@ int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *
                 goto cleanup;
             for (int k0 = 0; k0 < klimit; k0 += kn) {
                 int cols = klimit - k0 < kn ? klimit - k0 : kn;
-                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows, k0, cols,
-                                    scale, d_q, d_k, d_s)) goto cleanup;
+                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows,
+                                    k0, cols, scale, d_q, d_k, d_s))
+                    goto cleanup;
                 {
                     int64_t total = (int64_t)rows * cols;
                     int blocks = (int)((total + 255) / 256);
@@ -1112,24 +1110,85 @@ int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *
             /* One synchronisation per query tile is enough: every launch above
              * is stream-ordered, and syncing per kernel dominated the runtime. */
             if (!finish_kernel()) goto cleanup;
-            if (!set_cuda_error("cudaMemcpy(attn_tc acc)",
-                    cudaMemcpy(host_acc, d_acc, (size_t)rows * dim * sizeof(float),
-                               cudaMemcpyDeviceToHost)))
-                goto cleanup;
-            for (int r = 0; r < rows; ++r)
-                memcpy(out->data + ((size_t)(q0 + r) * heads + h) * dim,
-                       host_acc + (size_t)r * dim, (size_t)dim * sizeof(float));
+            lcat_attn_scatter_rows_kernel<<<rows, 128>>>(d_acc, dout, rows,
+                                                         (int)dim, h, (int)heads,
+                                                         q0);
+            if (!finish_kernel()) goto cleanup;
             tc_trace("attn_tc head=%d q0=%d rows=%d written\n", h, q0, rows);
         }
     }
     ok = 1;
 cleanup:
-    if (!ok) lcat_f32_free(out);
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
     cudaFree(d_s); cudaFree(d_p); cudaFree(d_acc);
-    cudaFree(d_m); cudaFree(d_l); cudaFree(d_inv); cudaFree(d_stage);
-    free(host_acc);
+    cudaFree(d_m); cudaFree(d_l); cudaFree(d_inv);
     return ok;
+}
+
+/* Host-facing entry point: uploads the three operands, runs the core and
+ * downloads the result.  LCAT_DIT_ATTN=f32 pins the full-precision kernel. */
+int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                               const lcat_f32_tensor *v, int causal,
+                               lcat_f32_tensor *out) {
+    if (!q || !k || !v || !out || q->ndim != 3 || k->ndim != 3 || v->ndim != 3)
+        return set_error_msg("attn_tc: bad arguments");
+    if (!q->data || !k->data || !v->data) return set_error_msg("attn_tc: null data");
+    int64_t seq = q->shape[0], heads = q->shape[1], dim = q->shape[2];
+    int64_t kseq = k->shape[0];
+    if (k->shape[1] != heads || v->shape[1] != heads ||
+        k->shape[2] != dim || v->shape[2] != dim || v->shape[0] != kseq)
+        return set_error_msg("attn_tc: shape mismatch");
+
+    memset(out, 0, sizeof(*out));
+    int64_t shape[3] = { seq, heads, dim };
+    size_t elems = (size_t)seq * heads * dim;
+    if (!alloc_output(out, 3, shape, elems))
+        return set_error_msg("attn_tc: output allocation failed");
+
+    float *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_o = NULL;
+    int ok = 0;
+    if (!set_cuda_error("cudaMalloc(attn_tc host q)",
+                        cudaMalloc((void **)&d_q, elems * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc host k)",
+                        cudaMalloc((void **)&d_k,
+                                   (size_t)kseq * heads * dim * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc host v)",
+                        cudaMalloc((void **)&d_v,
+                                   (size_t)kseq * heads * dim * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc host o)",
+                        cudaMalloc((void **)&d_o, elems * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMemcpy(attn_tc host q)",
+            cudaMemcpy(d_q, q->data, elems * sizeof(float),
+                       cudaMemcpyHostToDevice)))
+        goto cleanup;
+    if (!set_cuda_error("cudaMemcpy(attn_tc host k)",
+            cudaMemcpy(d_k, k->data, (size_t)kseq * heads * dim * sizeof(float),
+                       cudaMemcpyHostToDevice)))
+        goto cleanup;
+    if (!set_cuda_error("cudaMemcpy(attn_tc host v)",
+            cudaMemcpy(d_v, v->data, (size_t)kseq * heads * dim * sizeof(float),
+                       cudaMemcpyHostToDevice)))
+        goto cleanup;
+    if (!attn_tc_dev_core(seq, kseq, heads, dim, causal, d_q, d_k, d_v, d_o))
+        goto cleanup;
+    if (!lcat_cuda_dev_download(out->data, d_o, elems)) goto cleanup;
+    ok = 1;
+cleanup:
+    if (!ok) lcat_f32_free(out);
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
+    return ok;
+}
+
+/* Device-resident entry point: no transfer at all. */
+int lcat_cuda_attention_tc_dev(const float *q, const float *k, const float *v,
+                               int64_t seq, int64_t kseq, int64_t heads,
+                               int64_t dim, int causal, float *out) {
+    if (!q || !k || !v || !out) return set_error_msg("attn_tc_dev: null data");
+    return attn_tc_dev_core(seq, kseq, heads, dim, causal, q, k, v, out);
 }
 
 /* ------------------------------------------------------------------------ */

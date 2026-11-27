@@ -75,6 +75,10 @@ int lcat_cuda_dev_add(float *dst, const float *src, int64_t n);
 int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
                             int heads, int dim, int seq, int kv_seq, int causal,
                             float *out);
+/* bf16 tensor-core attention over device-resident F32 [seq, heads, dim]. */
+int lcat_cuda_attention_tc_dev(const float *q, const float *k, const float *v,
+                               int64_t seq, int64_t kseq, int64_t heads,
+                               int64_t dim, int causal, float *out);
 /* G8 streamed-weight path for UMT5: dequantise int8 ConvRot directly on the
  * device (optionally transposed to row-major [in,out]) and use the result as
  * the B operand of a GEMM, avoiding a 21 GB host round-trip per encode.

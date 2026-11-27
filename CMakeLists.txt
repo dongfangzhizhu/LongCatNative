@@ -366,6 +366,12 @@ target_link_libraries(lcat_rope_bench PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_rope_bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M8h tensor-core attention sweep microbenchmark ------------------------
+add_executable(lcat_attn_bench "${E}/native/tests/lcat_attn_bench.c")
+target_link_libraries(lcat_attn_bench PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_attn_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- K4 FFmpeg H.264 MP4 writer test ---------------------------------------
 add_executable(lcat_k4_test "${E}/native/tests/lcat_k4_test.c")
 target_link_libraries(lcat_k4_test PRIVATE lcatrt)

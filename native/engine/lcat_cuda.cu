@@ -834,9 +834,12 @@ fail:
  * throughput where our F32 CUDA-core kernel manages ~0.2 TFLOPS.  This path
  * reproduces the shape of that design at bf16: QK^T and PV go through
  * cublasGemmEx on tensor cores with fp32 accumulation, the softmax stays
- * fp32, and the score matrix is tiled so memory stays bounded.  Two sweeps
- * over the key tiles (max/sum, then exp*V) keep it simple; the second QK^T
- * is cheaper than storing 37k x 37k scores would be.
+ * fp32, and the score matrix is tiled so memory stays bounded.  The default
+ * path is a single flash-style sweep: each key tile's QK^T is computed once,
+ * the F32 accumulator is rescaled by the running-max correction, and the
+ * final output is divided by the running exponent sum.  The original two-sweep
+ * path (max/sum, then exp*V) remains available via LCAT_ATTN_TC_ONEPASS=0
+ * for A/B and fallback.
  *
  * Layout: q/k/v arrive as [seq, heads, dim]; the pack kernel converts them to
  * bf16 [heads, seq, dim] so each head is a contiguous batched-GEMM operand. */
@@ -873,6 +876,66 @@ __global__ void lcat_attn_unpack_f32_kernel(const float *__restrict__ src,
 __global__ void lcat_attn_init_ml_kernel(float *m, float *l, int rows) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows) { m[i] = -INFINITY; l[i] = 0.0f; }
+}
+
+/* Flash-style variant: fold (m, l) and rescale this row's F32 PV accumulator
+ * in the same launch.  Every thread obtains the identical block-reduced
+ * correction c, so the accumulator can be rescaled without publishing c to
+ * global memory or launching a separate elementwise kernel.  Only tid 0 writes
+ * the shared row state (same race fix as the two-sweep kernel). */
+__global__ void lcat_attn_ml_onepass_kernel(const float *__restrict__ s,
+                                            int rows, int cols, int q0, int k0,
+                                            int causal, int seq,
+                                            float *__restrict__ m,
+                                            float *__restrict__ l,
+                                            float *__restrict__ acc, int dim) {
+    __shared__ float scratch[128];
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int tid = threadIdx.x;
+    int q = q0 + row;
+    const float *srow = s + (int64_t)row * cols;
+
+    float lm = -INFINITY;
+    for (int c = tid; c < cols; c += blockDim.x) {
+        if (causal && k0 + c > q) continue;
+        lm = fmaxf(lm, srow[c]);
+    }
+    float tmax = block_reduce_max(lm, scratch);
+    float prev = m[row];
+    float newm = fmaxf(prev, tmax);
+    float c = (prev == -INFINITY) ? 0.0f : __expf(prev - newm);
+    float ls = 0.0f;
+    for (int col = tid; col < cols; col += blockDim.x) {
+        if (causal && k0 + col > q) continue;
+        ls += __expf(srow[col] - newm);
+    }
+    float tsum = block_reduce_sum(ls, scratch);
+    if (tid == 0) {
+        l[row] = l[row] * c + tsum;
+        m[row] = newm;
+    }
+    for (int d = tid; d < dim; d += blockDim.x)
+        acc[(int64_t)row * dim + d] *= c;
+}
+
+/* P for the one-pass path is exp(S - new_m), not normalised by the final l;
+ * normalisation happens once when the accumulator is scattered to out. */
+__global__ void lcat_attn_exp_onepass_kernel(const float *__restrict__ s,
+                                             __nv_bfloat16 *__restrict__ p,
+                                             int rows, int cols, int q0, int k0,
+                                             int causal, int seq,
+                                             const float *__restrict__ m) {
+    int64_t total = (int64_t)rows * cols;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        int row = (int)(i / cols);
+        int c = (int)(i % cols);
+        float val = 0.0f;
+        if (!(causal && k0 + c > q0 + row))
+            val = __expf(s[i] - m[row]);
+        p[i] = __float2bfloat16(val);
+    }
 }
 
 /* Fold one score tile [rows, cols] into the running max / exponent sum of each
@@ -988,6 +1051,26 @@ __global__ void lcat_attn_scatter_rows_kernel(const float *__restrict__ acc,
         acc[(int64_t)r * dim + threadIdx.x];
 }
 
+/* One-pass counterpart: divide the unnormalised accumulator by the final
+ * exponent sum while scattering into [seq, heads, dim]. */
+__global__ void lcat_attn_scatter_onepass_kernel(const float *__restrict__ acc,
+                                                 float *__restrict__ out,
+                                                 const float *__restrict__ inv_l,
+                                                 int rows, int dim, int h,
+                                                 int heads, int q0) {
+    int r = blockIdx.x;
+    if (r >= rows || threadIdx.x >= dim) return;
+    out[((int64_t)(q0 + r) * heads + h) * dim + threadIdx.x] =
+        acc[(int64_t)r * dim + threadIdx.x] * inv_l[r];
+}
+
+/* Default to the single-sweep flash path; LCAT_ATTN_TC_ONEPASS=0 restores the
+ * original two-sweep implementation for A/B comparison and fallback. */
+static int attn_tc_onepass_enabled(void) {
+    const char *e = getenv("LCAT_ATTN_TC_ONEPASS");
+    return !e || strcmp(e, "0") != 0;
+}
+
 /* Core of the bf16 tensor-core attention.  q/k/v are F32 on the device in the
  * [seq, heads, dim] layout and the result is written to `dout` in the same
  * layout.  Split out of lcat_cuda_attention_tc_f32 so the DiT self-attention
@@ -1006,6 +1089,8 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
              (long long)seq, (long long)kseq, (long long)heads, (long long)dim,
              causal);
 
+    const int onepass = attn_tc_onepass_enabled();
+    tc_trace("attn_tc mode=%s\n", onepass ? "onepass" : "twopass");
     const int qm = LCAT_ATTN_TC_TILE;
     const int kn = LCAT_ATTN_TC_TILE;
     const float scale = 1.0f / sqrtf((float)dim);
@@ -1066,53 +1151,101 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
             int klimit = causal ? q0 + rows : (int)kseq;
             lcat_attn_init_ml_kernel<<<(rows + 127) / 128, 128>>>(d_m, d_l, rows);
 
-            /* Sweep 1: running max / exponent sum over the key tiles. */
-            for (int k0 = 0; k0 < klimit; k0 += kn) {
-                int cols = klimit - k0 < kn ? klimit - k0 : kn;
-                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows,
-                                    k0, cols, scale, d_q, d_k, d_s))
+            if (onepass) {
+                /* One QK^T per key tile.  acc stays unnormalised: after each
+                 * tile's new running max is known, fold the previous tiles
+                 * into that frame with corr, then add exp(S - new_m)*V. */
+                if (!set_cuda_error("cudaMemset(attn_tc acc)",
+                        cudaMemset(d_acc, 0, (size_t)qm * dim * sizeof(float))))
                     goto cleanup;
-                lcat_attn_ml_kernel<<<rows, 128>>>(d_s, rows, cols, q0, k0,
-                                                   causal, (int)kseq, d_m, d_l);
-            }
-            lcat_attn_inv_kernel<<<(rows + 127) / 128, 128>>>(d_l, d_inv, rows);
-
-            /* Sweep 2: P = exp(S - m) / l in bf16, accumulated against V. */
-            if (!set_cuda_error("cudaMemset(attn_tc acc)",
-                    cudaMemset(d_acc, 0, (size_t)qm * dim * sizeof(float))))
-                goto cleanup;
-            for (int k0 = 0; k0 < klimit; k0 += kn) {
-                int cols = klimit - k0 < kn ? klimit - k0 : kn;
-                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows,
-                                    k0, cols, scale, d_q, d_k, d_s))
-                    goto cleanup;
-                {
-                    int64_t total = (int64_t)rows * cols;
-                    int blocks = (int)((total + 255) / 256);
-                    if (blocks > 65535) blocks = 65535;
-                    lcat_attn_exp_kernel<<<blocks, 256>>>(d_s, d_p, rows, cols,
-                                                          q0, k0, causal,
-                                                          (int)kseq, d_m, d_inv);
-                }
-                {
-                    const float one = 1.0f;
-                    const __nv_bfloat16 *vb = d_v + ((int64_t)h * kseq + k0) * dim;
-                    if (!set_cublas_error("cublasGemmEx(attn pv)",
-                            cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                                         (int)dim, rows, cols, &one,
-                                         vb, CUDA_R_16BF, (int)dim,
-                                         d_p, CUDA_R_16BF, cols,
-                                         &one, d_acc, CUDA_R_32F, (int)dim,
-                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+                for (int k0 = 0; k0 < klimit; k0 += kn) {
+                    int cols = klimit - k0 < kn ? klimit - k0 : kn;
+                    if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0,
+                                        rows, k0, cols, scale, d_q, d_k, d_s))
                         goto cleanup;
+                    lcat_attn_ml_onepass_kernel<<<rows, 128>>>(
+                        d_s, rows, cols, q0, k0, causal, (int)kseq,
+                        d_m, d_l, d_acc, (int)dim);
+                    {
+                        int64_t total = (int64_t)rows * cols;
+                        int blocks = (int)((total + 255) / 256);
+                        if (blocks > 65535) blocks = 65535;
+                        lcat_attn_exp_onepass_kernel<<<blocks, 256>>>(
+                            d_s, d_p, rows, cols, q0, k0, causal,
+                            (int)kseq, d_m);
+                    }
+                    {
+                        const float one = 1.0f;
+                        const __nv_bfloat16 *vb =
+                            d_v + ((int64_t)h * kseq + k0) * dim;
+                        if (!set_cublas_error("cublasGemmEx(attn pv)",
+                                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                             (int)dim, rows, cols, &one,
+                                             vb, CUDA_R_16BF, (int)dim,
+                                             d_p, CUDA_R_16BF, cols,
+                                             &one, d_acc, CUDA_R_32F, (int)dim,
+                                             CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT)))
+                            goto cleanup;
+                    }
                 }
+                /* One synchronisation per query tile is enough: every launch
+                 * above is stream-ordered, and syncing per kernel dominated
+                 * the runtime before the device-resident rewrite. */
+                if (!finish_kernel()) goto cleanup;
+                lcat_attn_inv_kernel<<<(rows + 127) / 128, 128>>>(d_l, d_inv,
+                                                                 rows);
+                lcat_attn_scatter_onepass_kernel<<<rows, 128>>>(
+                    d_acc, dout, d_inv, rows, (int)dim, h, (int)heads, q0);
+            } else {
+                /* Legacy two-sweep path kept for A/B and fallback. */
+                for (int k0 = 0; k0 < klimit; k0 += kn) {
+                    int cols = klimit - k0 < kn ? klimit - k0 : kn;
+                    if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0,
+                                        rows, k0, cols, scale, d_q, d_k, d_s))
+                        goto cleanup;
+                    lcat_attn_ml_kernel<<<rows, 128>>>(d_s, rows, cols, q0, k0,
+                                                       causal, (int)kseq,
+                                                       d_m, d_l);
+                }
+                lcat_attn_inv_kernel<<<(rows + 127) / 128, 128>>>(d_l, d_inv,
+                                                                 rows);
+                if (!set_cuda_error("cudaMemset(attn_tc acc)",
+                        cudaMemset(d_acc, 0,
+                                   (size_t)qm * dim * sizeof(float))))
+                    goto cleanup;
+                for (int k0 = 0; k0 < klimit; k0 += kn) {
+                    int cols = klimit - k0 < kn ? klimit - k0 : kn;
+                    if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0,
+                                        rows, k0, cols, scale, d_q, d_k, d_s))
+                        goto cleanup;
+                    {
+                        int64_t total = (int64_t)rows * cols;
+                        int blocks = (int)((total + 255) / 256);
+                        if (blocks > 65535) blocks = 65535;
+                        lcat_attn_exp_kernel<<<blocks, 256>>>(
+                            d_s, d_p, rows, cols, q0, k0, causal,
+                            (int)kseq, d_m, d_inv);
+                    }
+                    {
+                        const float one = 1.0f;
+                        const __nv_bfloat16 *vb =
+                            d_v + ((int64_t)h * kseq + k0) * dim;
+                        if (!set_cublas_error("cublasGemmEx(attn pv)",
+                                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                             (int)dim, rows, cols, &one,
+                                             vb, CUDA_R_16BF, (int)dim,
+                                             d_p, CUDA_R_16BF, cols,
+                                             &one, d_acc, CUDA_R_32F, (int)dim,
+                                             CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT)))
+                            goto cleanup;
+                    }
+                }
+                if (!finish_kernel()) goto cleanup;
+                lcat_attn_scatter_rows_kernel<<<rows, 128>>>(
+                    d_acc, dout, rows, (int)dim, h, (int)heads, q0);
             }
-            /* One synchronisation per query tile is enough: every launch above
-             * is stream-ordered, and syncing per kernel dominated the runtime. */
-            if (!finish_kernel()) goto cleanup;
-            lcat_attn_scatter_rows_kernel<<<rows, 128>>>(d_acc, dout, rows,
-                                                         (int)dim, h, (int)heads,
-                                                         q0);
             if (!finish_kernel()) goto cleanup;
             tc_trace("attn_tc head=%d q0=%d rows=%d written\n", h, q0, rows);
         }

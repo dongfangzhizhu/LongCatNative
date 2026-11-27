@@ -1055,9 +1055,11 @@
   当前 5 055 ms 的构成：weights（读盘+转置）约 620 ms、
   tc 注意力约 2 300 ms、其余约 2 100 ms。
   待办（按投入产出排序）：
-  1. **注意力本身成了最大项**（约 2.3 s/层）。两遍扫 key 的设计让 QK^T 算了
+  1. ~~**注意力本身成了最大项**（约 2.3 s/层）。两遍扫 key 的设计让 QK^T 算了
      两遍，等效只有约 13 TFLOPS；改成单遍 flash（累加器按 corr 重标定）
-     或加大 tile / 减少每 tile 同步，预期降到 ~1.5 s；
+     或加大 tile / 减少每 tile 同步，预期降到 ~1.5 s~~
+     **已由 M8h 完成**：单遍 flash 路径默认启用，参考 token 规模下稳态
+     883.6 → 716.2 ms（19%），完整路径的权重/主机段仍是更大项；
   2. **权重常驻**：每层仍有约 1.07 GB 的 bf16 权重 H2D（bf16 全量 27 GB 放不下
      24 GB，需 int8 常驻 + 逐 matmul 反量化到 bf16 分块），外加 620 ms 读盘；
   3. ~~RoPE 的 cos/sin 每层重传 1 GB，应在 forward 层算一次、设备常驻~~
@@ -1122,6 +1124,41 @@
   `0.999991743`，与优化前**逐位相同**。回归：ops/cuda/tokenizer/dev_ops/
   j5/j1/j7/k4 全 PASS，K5 模式 1 真实出片（默认 LoRA）ALL PASS；
   CMake 与两套构建脚本注册 `lcat_rope_bench`；CPU-only stub 语法检查通过。
+---
+
+## M8h. tc attention 改为单遍 flash 累加（已兑现 M8e 第 1 项）
+
+- [x] M8h **QK^T 每个 key tile 只算一次，在线重标定 F32 累加器**
+  问题：`attn_tc_dev_core` 虽然把 Q/K/V 和三条主链都留在 device 上，但
+  softmax 仍要两遍扫 key：第一遍算 running max / exp sum，第二遍重新做
+  QK^T 再乘 V。参考几何 37 440 token 下注意力核心实测约 2.2 s/层，
+  两遍 QK^T 是其中可消除的一半。
+  本次交付：
+  - 新增单遍 flash 路径并设为默认：`lcat_attn_ml_onepass_kernel` 在折叠
+    `(m, l)` 的同一次 launch 里用 block-reduced 的 `corr` 就地重标定
+    F32 PV 累加器（`acc *= corr`），不再单独分配 `d_corr` 或启动 rescale
+    kernel；`lcat_attn_exp_onepass_kernel` 写未归一化的
+    `P = exp(S - new_m)`（仍为 bf16），最终由
+    `lcat_attn_scatter_onepass_kernel` 除以 `l` 写回 `[seq, heads, dim]`。
+    因果遮蔽与 `[cond|noise]` 不等长 K/V 语义保持不变。
+  - `LCAT_ATTN_TC_ONEPASS=0` 保留原来的两遍路径做 A/B 与回退；
+    `LCAT_ATTN_TC_TRACE=1` 会打印当前模式。只改 CUDA 核心，C ABI 不变。
+  - 新增 `native/tests/lcat_attn_bench.c` + `lcat_attn_bench` target
+    （CMake 与两套构建脚本均已注册）：直接计时
+    `lcat_cuda_attention_tc_dev`，避开权重读盘、LoRA、VAE 与 FFmpeg 噪声。
+    稳态结果（32 heads × 128 dim，warmup 后 3 reps）：
+    37 440/37 984 token **883.6 → 716.2 ms（19% 更快）**，
+    16 384 token 172.0 → 172.4 ms、8 192 token 147.4 → 147.2 ms（噪声内）。
+    冷启动单次（37 440 token）2236.2 → 1728.9 ms；小几何与整机
+    `lcat_dit_full_test` 仍由权重加载/`rest` 主导，端到端 A/B 波动掩盖收益，
+    因此只把核心微基准作为验收依据。
+  - 数值：bf16 中间概率的归一化时点不同，允许与两遍路径有细微差异。
+    H6 单层对齐（onepass）：无 LoRA `cosine=0.999989348`、
+    DMD `0.999986820`、OPSD `0.999989712`，全部 ALL PASS；
+    微基准首值与 RMS 与两遍同量级（37 440 token 的 rms 同样为
+    0.004811）。`lcat_cuda_test`、`lcat_j5_test`、`lcat_dev_ops_test`
+    回归通过；K5 模式 1 真实出片（默认 bypass LoRA）ALL PASS，
+    75.1 s 产出 32×32/10 帧 H.264/AAC MP4；.NET Release 0 warning/0 error。
 ---
 
 ## 里程碑依赖
@@ -1207,8 +1244,9 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，up3 占 70%；
 按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）与
 M8e（三条主链已 device 常驻，单层 14.4 → 5.1 s；但离参考的 5.13 s/步还差
-约 47×，剩余项按序为：tc 注意力本身约 2.3 s/层（两遍扫 key 只有约 13 TFLOPS）、
-权重未常驻（每层 1.07 GB bf16 H2D + 620 ms 读盘））。M8e 原第 4 项
+约 47×，剩余首项是权重未常驻：每层 1.07 GB bf16 H2D + 620 ms 读盘）。
+M8e 原第 1 项"tc 注意力两遍扫 key"已由 **M8h** 解决：单遍 flash 默认启用，
+37 440 token 稳态 883.6 → 716.2 ms（19%）；原第 4 项
 "LoRA 生效时三条链全部回退主机路径"已由 **M8f** 解决：LoRA delta 现在在
 device 上注入，真实采样（默认开 LoRA）首次拿到 device 常驻收益（8192 token
 下 compute 部分约 1.6×）；原第 3 项"RoPE cos/sin 每层重传 1 GB"已由

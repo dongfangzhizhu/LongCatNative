@@ -26,6 +26,60 @@ int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                           lcat_f32_tensor *out) {
     (void)a; (void)b; (void)out; return 0;
 }
+/* M8e device-resident ops: a CPU-only build has no device, so every entry
+ * point reports failure and the callers keep using the host path. */
+float *lcat_cuda_dev_alloc(size_t n) { (void)n; return NULL; }
+void lcat_cuda_dev_free(float *p) { (void)p; }
+int lcat_cuda_dev_upload(float *d, const float *h, size_t n) {
+    (void)d; (void)h; (void)n; return 0;
+}
+int lcat_cuda_dev_download(float *h, const float *d, size_t n) {
+    (void)h; (void)d; (void)n; return 0;
+}
+int lcat_cuda_dev_copy(float *d, const float *s, size_t n) {
+    (void)d; (void)s; (void)n; return 0;
+}
+int lcat_cuda_dev_sync(void) { return 0; }
+int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k, const float *w,
+                         int64_t n, const float *b, float *o) {
+    (void)x; (void)m; (void)k; (void)w; (void)n; (void)b; (void)o; return 0;
+}
+int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
+                               const void *w, int64_t n, const float *b,
+                               float *o, void *s) {
+    (void)x; (void)m; (void)k; (void)w; (void)n; (void)b; (void)o; (void)s;
+    return 0;
+}
+void *lcat_cuda_dev_weight_bf16(const float *h, int64_t k, int64_t n) {
+    (void)h; (void)k; (void)n; return NULL;
+}
+int lcat_cuda_dev_rmsnorm(const float *x, const float *g, int64_t r, int64_t d,
+                          float *o) {
+    (void)x; (void)g; (void)r; (void)d; (void)o; return 0;
+}
+int lcat_cuda_dev_layernorm(const float *x, const float *g, const float *b,
+                            int64_t r, int64_t d, float *o) {
+    (void)x; (void)g; (void)b; (void)r; (void)d; (void)o; return 0;
+}
+int lcat_cuda_dev_affine(const float *x, const float *s, const float *h,
+                         int64_t n, int64_t d, float *o) {
+    (void)x; (void)s; (void)h; (void)n; (void)d; (void)o; return 0;
+}
+int lcat_cuda_dev_silu(const float *x, int64_t n, float *o) {
+    (void)x; (void)n; (void)o; return 0;
+}
+int lcat_cuda_dev_silu_mul(const float *a, const float *b, int64_t n, float *o) {
+    (void)a; (void)b; (void)n; (void)o; return 0;
+}
+int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *g,
+                                 int64_t n, int64_t d) {
+    (void)x; (void)y; (void)g; (void)n; (void)d; return 0;
+}
+int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
+                            int h, int d, int s, int ks, int c, float *o) {
+    (void)q; (void)k; (void)v; (void)h; (void)d; (void)s; (void)ks; (void)c;
+    (void)o; return 0;
+}
 int lcat_cuda_convrot_dequantize_device(const int8_t *q, const float *scales,
                                         uint64_t rows, uint64_t columns,
                                         int transpose, float **device_out) {

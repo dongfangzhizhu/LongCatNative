@@ -36,6 +36,42 @@ int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
  * peak at 165, and every DiT linear layer goes through this call. */
 int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                           lcat_f32_tensor *out);
+
+/* ---- M8e: device-resident DiT ops -------------------------------------
+ * The host-facing ops above upload their input and download their output, so
+ * one activation of 613 MB crosses PCIe twice per op and a DiT layer runs ~45
+ * of them.  These entry points keep the activation on the device; a block only
+ * needs one H2D at its entrance and one D2H at its exit. */
+float *lcat_cuda_dev_alloc(size_t n_floats);
+void lcat_cuda_dev_free(float *p);
+int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);
+int lcat_cuda_dev_download(float *host, const float *dev, size_t n);
+int lcat_cuda_dev_copy(float *dst, const float *src, size_t n);
+int lcat_cuda_dev_sync(void);
+/* out[m,n] = x[m,k] * w[k,n] + bias (device pointers, row-major). */
+int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k,
+                         const float *w, int64_t n, const float *bias,
+                         float *out);
+int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
+                               const void *w, int64_t n, const float *bias,
+                               float *out, void *scratch);
+/* Upload a [k,n] row-major F32 weight once, kept as bf16 on the device. */
+void *lcat_cuda_dev_weight_bf16(const float *host_w, int64_t k, int64_t n);
+int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,
+                          int64_t dim, float *out);
+int lcat_cuda_dev_layernorm(const float *x, const float *gain,
+                            const float *bias, int64_t rows, int64_t dim,
+                            float *out);
+int lcat_cuda_dev_affine(const float *x, const float *scale, const float *shift,
+                         int64_t n, int64_t dim, float *out);
+int lcat_cuda_dev_silu(const float *x, int64_t n, float *out);
+int lcat_cuda_dev_silu_mul(const float *a, const float *b, int64_t n,
+                           float *out);
+int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *gate,
+                                 int64_t n, int64_t dim);
+int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
+                            int heads, int dim, int seq, int kv_seq, int causal,
+                            float *out);
 /* G8 streamed-weight path for UMT5: dequantise int8 ConvRot directly on the
  * device (optionally transposed to row-major [in,out]) and use the result as
  * the B operand of a GEMM, avoiding a 21 GB host round-trip per encode.

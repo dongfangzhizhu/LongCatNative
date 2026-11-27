@@ -354,6 +354,12 @@ target_link_libraries(lcat_vae_bench PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_vae_bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M8e device-resident DiT op correctness and speed ----------------------
+add_executable(lcat_dev_ops_test "${E}/native/tests/lcat_dev_ops_test.c")
+target_link_libraries(lcat_dev_ops_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_dev_ops_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- K4 FFmpeg H.264 MP4 writer test ---------------------------------------
 add_executable(lcat_k4_test "${E}/native/tests/lcat_k4_test.c")
 target_link_libraries(lcat_k4_test PRIVATE lcatrt)

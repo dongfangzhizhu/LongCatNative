@@ -1024,17 +1024,22 @@
   已做：
   - `lcat_cuda_matmul_bf16`（bf16 tensor core + F32 累加，`LCAT_DIT_GEMM=f32`
     可钉住全精度）；单层 `rest` 11.4 → 10.4 s，`lcat_dit_align_test`
-    `noise pred cosine` 仍 0.999999988；
-  - `LCAT_GEMM_PROF=1` 的 malloc/upload/gemm/download 四段计时。
+    的 noise pred cosine 不变（0.999999988）；
+  - `LCAT_GEMM_PROF=1` 的 malloc/upload/gemm/download 四段计时；
+  - **device 常驻算子层已落地**（`lcat_cuda_dev_*`，参照 `lcat_cuda_vae_*_dev`
+    范式）：alloc/free/upload/download/copy/sync、`dev_linear`（F32 与 bf16
+    权重两种）、`dev_weight_bf16`（一次性上传权重并保留 bf16）、
+    rmsnorm、layernorm、affine、silu、silu_mul、gated_residual、
+    attention，全部 device→device，CPU-only 构建有对应 stub。
+  - 新增 `lcat_dev_ops_test`（CMake 目标）：同一 31 200×4096×4096 矩阵乘
+    分别走主机往返与 device 常驻，结果 **max abs 0.000e+00、cosine
+    1.000000000**（逐位一致），耗时 **390.8 ms → 27.2 ms（14.4×）**。
   待办（必须做完才能接近参考）：
-  1. 给 DiT block 增加 device 常驻算子（参照已有的 `lcat_cuda_vae_*_dev`
-     范式）：matmul（权重已在显存）、rmsnorm、layernorm、affine、silu、
-     silu_mul、gated_residual、rope、attention 全部改成 device→device；
-  2. `block_two_stream` 的 45 处调用改成 device 张量，整层只在入口/出口各
-     一次 H2D/D2H；
-  3. 权重按名字缓存在显存（bf16 全量 27 GB 放不下，需 int8 常驻 +
+  1. 把 `block_two_stream` 的 45 处调用改成 device 张量，整层只在入口/出口
+     各一次 H2D/D2H（算子层已就绪，这是纯改造工作）；
+  2. 权重按名字缓存在显存（bf16 全量 27 GB 放不下，需 int8 常驻 +
      逐 matmul 反量化到 bf16 分块，参考的 `comfy_kitchen_int8` 就是这条）；
-  4. 重测单层，目标 < 1 s（GEMM 25×12 ms + 算子），再对齐 5.13 s/步。
+  3. 重测单层，目标 < 1 s（GEMM 25×12 ms + 算子），再对齐 5.13 s/步。
   预期收益：`rest` 10.4 s → 约 0.4 s（25×），是当前投入产出最高的一项。
 ---
 

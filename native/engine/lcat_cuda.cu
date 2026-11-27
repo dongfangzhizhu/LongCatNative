@@ -2690,3 +2690,207 @@ fail:
     lcat_f32_free(&host);
     return 0;
 }
+
+/* ======================================================================== */
+/* M8e: device-resident DiT ops.                                            */
+/*                                                                          */
+/* Every host-facing op above uploads its input and downloads its output.   */
+/* At 37k tokens an activation is 613 MB, so one op costs ~1.2 GB of PCIe    */
+/* traffic; a DiT layer runs ~45 of them.  LCAT_GEMM_PROF measured 92% of a  */
+/* linear layer's wall time inside those copies while the GEMM itself ran    */
+/* at 105 TFLOPS.  These entry points take device pointers, so a whole block */
+/* can stay on the GPU between one H2D at the entrance and one D2H at the    */
+/* exit -- which is what the reference's dynamic VRAM loading does.          */
+/* ======================================================================== */
+
+float *lcat_cuda_dev_alloc(size_t n_floats) {
+    float *p = NULL;
+    if (!n_floats) return NULL;
+    if (!set_cuda_error("cudaMalloc(dev_alloc)",
+                        cudaMalloc((void **)&p, n_floats * sizeof(float))))
+        return NULL;
+    return p;
+}
+
+void lcat_cuda_dev_free(float *p) { if (p) cudaFree(p); }
+
+int lcat_cuda_dev_upload(float *dev, const float *host, size_t n) {
+    if (!dev || !host || !n) return set_error_msg("dev_upload: bad arguments");
+    return set_cuda_error("cudaMemcpy(dev_upload)",
+                          cudaMemcpy(dev, host, n * sizeof(float),
+                                     cudaMemcpyHostToDevice));
+}
+
+int lcat_cuda_dev_download(float *host, const float *dev, size_t n) {
+    if (!host || !dev || !n) return set_error_msg("dev_download: bad arguments");
+    return set_cuda_error("cudaMemcpy(dev_download)",
+                          cudaMemcpy(host, dev, n * sizeof(float),
+                                     cudaMemcpyDeviceToHost));
+}
+
+int lcat_cuda_dev_copy(float *dst, const float *src, size_t n) {
+    if (!dst || !src || !n) return set_error_msg("dev_copy: bad arguments");
+    return set_cuda_error("cudaMemcpy(dev_copy)",
+                          cudaMemcpy(dst, src, n * sizeof(float),
+                                     cudaMemcpyDeviceToDevice));
+}
+
+int lcat_cuda_dev_sync(void) { return finish_kernel(); }
+
+/* y[m,n] = x[m,k] * w[k,n] + bias, all device-resident. */
+int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k,
+                         const float *w, int64_t n, const float *bias,
+                         float *out) {
+    if (!x || !w || !out || m <= 0 || k <= 0 || n <= 0)
+        return set_error_msg("dev_linear: bad arguments");
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+    {
+        const float alpha = 1.0f, beta = 0.0f;
+        /* Row-major C[m,n] = A[m,k]*B[k,n] as column-major C^T[n,m] =
+         * B^T[n,k] * A^T[k,m]; both operands are already row-major on device. */
+        if (!set_cublas_error("cublasSgemm(dev_linear)",
+                cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                            (int)n, (int)m, (int)k, &alpha,
+                            w, (int)n, x, (int)k, &beta, out, (int)n)))
+            return 0;
+    }
+    if (bias) {
+        int64_t total = m * n;
+        if (total <= INT_MAX)
+            lcat_add_bias_kernel<<<(int)((total + 255) / 256), 256>>>(
+                out, bias, out, (int)total, (int)n);
+    }
+    return 1;
+}
+
+/* Same product on bf16 tensor cores; `w` is a bf16 buffer of [k,n] and
+ * `scratch` is a caller-owned bf16 buffer of at least m*k elements. */
+int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
+                               const void *w, int64_t n, const float *bias,
+                               float *out, void *scratch) {
+    __nv_bfloat16 *cast = (__nv_bfloat16 *)scratch;
+    if (!x || !w || !out || !cast || m <= 0 || k <= 0 || n <= 0)
+        return set_error_msg("dev_linear_wbf16: bad arguments");
+    const size_t x_elems = (size_t)m * (size_t)k;
+    {
+        int blocks = (int)((x_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_f32_to_bf16_kernel<<<blocks, 256>>>(x, cast, (int64_t)x_elems);
+    }
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+    {
+        const float alpha = 1.0f, beta = 0.0f;
+        if (!set_cublas_error("cublasGemmEx(dev_linear_wbf16)",
+                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                             (int)n, (int)m, (int)k, &alpha,
+                             w, CUDA_R_16BF, (int)n,
+                             cast, CUDA_R_16BF, (int)k,
+                             &beta, out, CUDA_R_32F, (int)n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+            return 0;
+    }
+    if (bias) {
+        int64_t total = m * n;
+        if (total <= INT_MAX)
+            lcat_add_bias_kernel<<<(int)((total + 255) / 256), 256>>>(
+                out, bias, out, (int)total, (int)n);
+    }
+    return 1;
+}
+
+/* Upload a [k,n] row-major F32 weight once and keep it as bf16 on the device.
+ * bf16 for the whole model is 27 GB, which does not fit next to activations,
+ * so the caller decides what to keep resident. */
+void *lcat_cuda_dev_weight_bf16(const float *host_w, int64_t k, int64_t n) {
+    if (!host_w || k <= 0 || n <= 0) { set_error_msg("dev_weight: bad arguments"); return NULL; }
+    size_t elems = (size_t)k * (size_t)n;
+    __nv_bfloat16 *d_w = NULL;
+    float *d_stage = NULL;
+    if (!set_cuda_error("cudaMalloc(dev_weight)",
+                        cudaMalloc((void **)&d_w, elems * sizeof(*d_w)))) return NULL;
+    if (!set_cuda_error("cudaMalloc(dev_weight stage)",
+                        cudaMalloc((void **)&d_stage, elems * sizeof(float)))) {
+        cudaFree(d_w); return NULL;
+    }
+    if (!set_cuda_error("cudaMemcpy(dev_weight stage)",
+            cudaMemcpy(d_stage, host_w, elems * sizeof(float),
+                       cudaMemcpyHostToDevice))) {
+        cudaFree(d_stage); cudaFree(d_w); return NULL;
+    }
+    {
+        int blocks = (int)((elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_f32_to_bf16_kernel<<<blocks, 256>>>(d_stage, d_w, (int64_t)elems);
+    }
+    if (!finish_kernel()) { cudaFree(d_stage); cudaFree(d_w); return NULL; }
+    cudaFree(d_stage);
+    return (void *)d_w;
+}
+
+int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,
+                          int64_t dim, float *out) {
+    if (!x || !gain || !out || rows <= 0 || dim <= 0 || rows > INT_MAX)
+        return set_error_msg("dev_rmsnorm: bad arguments");
+    lcat_rmsnorm_f32_kernel<<<(int)rows, 256>>>(x, gain, out, (int)dim, 1);
+    return 1;
+}
+
+int lcat_cuda_dev_layernorm(const float *x, const float *gain,
+                            const float *bias, int64_t rows, int64_t dim,
+                            float *out) {
+    if (!x || !out || rows <= 0 || dim <= 0 || rows > INT_MAX)
+        return set_error_msg("dev_layernorm: bad arguments");
+    lcat_layernorm_kernel<<<(int)rows, 256>>>(x, gain, bias, out, (int)dim,
+                                              1e-6f, gain != NULL, bias != NULL);
+    return 1;
+}
+
+int lcat_cuda_dev_affine(const float *x, const float *scale, const float *shift,
+                         int64_t n, int64_t dim, float *out) {
+    if (!x || !scale || !shift || !out || n <= 0 || dim <= 0 || n > INT_MAX)
+        return set_error_msg("dev_affine: bad arguments");
+    lcat_affine_kernel<<<(int)((n + 255) / 256), 256>>>(x, scale, shift, out,
+                                                        (int)n, (int)dim);
+    return 1;
+}
+
+int lcat_cuda_dev_silu(const float *x, int64_t n, float *out) {
+    if (!x || !out || n <= 0 || n > INT_MAX)
+        return set_error_msg("dev_silu: bad arguments");
+    lcat_silu_kernel<<<(int)((n + 255) / 256), 256>>>(x, out, (int)n);
+    return 1;
+}
+
+int lcat_cuda_dev_silu_mul(const float *a, const float *b, int64_t n,
+                           float *out) {
+    if (!a || !b || !out || n <= 0 || n > INT_MAX)
+        return set_error_msg("dev_silu_mul: bad arguments");
+    lcat_silu_mul_kernel<<<(int)((n + 255) / 256), 256>>>(a, b, out, (int)n);
+    return 1;
+}
+
+/* x += y * gate (in place on device). */
+int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *gate,
+                                 int64_t n, int64_t dim) {
+    if (!x || !y || !gate || n <= 0 || dim <= 0 || n > INT_MAX)
+        return set_error_msg("dev_gated_residual: bad arguments");
+    lcat_gated_residual_kernel<<<(int)((n + 255) / 256), 256>>>(x, y, gate,
+                                                               (int)n, (int)dim);
+    return 1;
+}
+
+/* Self/cross attention over device-resident [seq, heads, dim] tensors. */
+int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
+                            int heads, int dim, int seq, int kv_seq, int causal,
+                            float *out) {
+    if (!q || !k || !v || !out || heads <= 0 || dim <= 0 || seq <= 0 || kv_seq <= 0)
+        return set_error_msg("dev_attention: bad arguments");
+    if (dim > 128) return set_error_msg("dev_attention: head_dim > 128");
+    dim3 grid((unsigned)seq, (unsigned)heads);
+    lcat_attention_f32_kernel<<<grid, 128>>>(q, k, v, out, heads, dim, kv_seq,
+                                             seq, causal);
+    return 1;
+}
+

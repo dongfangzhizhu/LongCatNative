@@ -85,6 +85,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | G6d 逐层 rel bias | 24 层逐层 cosine 1.000000000；最终 embedding cosine 0.999999989（max 1.575e-04） |
 | M8a DiT + LoRA | 单层单步 noise pred cosine 0.999999988（DMD max 5.9e-03 / OPSD max 6.0e-03）；忽略 LoRA 只得 0.999803、max 9.95e-01 |
 | M8c VAE GPU | k2 device kernel max ≤ 5.96e-08；k3 在 GPU / 分块 / CPU 三条路径均 cos=1.000000000（max 2.03e-06 / 2.74e-06 / 2.74e-06）；64×64 解码 0.5 s vs CPU 422.5 s |
+| M8b 权重加载 | 分块+多线程转置后 DiT 每层 4.8 s → 0.99 s（权重 4.1 s → 0.55 s），输出 rms 逐位相同 |
 
 ## 5. 平台与集成验证
 
@@ -137,12 +138,17 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
    OPSD 4 步用 OPSD、DMD 4 步用 DMD，基模权重从不重载。
    单层单步对 ComfyUI 参考 cosine **0.999999988**（DMD max 5.9e-03、
    OPSD max 6.0e-03），与不带 LoRA 的基线同量级。仍为 F32 计算。
-4. **M8b 完整深度未验证且实测极慢**：`dit_layers` 默认 48、`segment_frames`
-   93、`text_max_len` 512，但所有自动化用例都传 2/9/160。以默认值实测
-   32×32、0.4 s 音频跑 54 min 27 s 仍未出片（进程持续推进，非死锁）。
-   DiT 15.9 GB int8 在 24 GB 卡上按层换入换出，当前每步每层都重新反量化 +
-   上传权重；cond 流 K/V 缓存已实现但**生产路径尚未启用**（`k5_predict`
-   未设 `opts.cond_cache`），每步都重算 cond 流。
+4. **M8b 完整深度仍未验证，但权重加载已提速 7.5×**：`dit_layers` 默认 48、
+   `segment_frames` 93、`text_max_len` 512，但所有自动化用例都传 2/9/160。
+   以默认值实测 32×32、0.4 s 音频跑 54 min 27 s 仍未出片（进程持续推进，
+   非死锁）。`LCAT_DIT_PROF=1` 逐层计时定位到：每层 4.1 s 里有 **3.8 s** 花在
+   主机端 `lcat_f32_transpose`（权重文件是 `[out,in]`，GEMM 要 `[in,out]`，
+   原实现逐行跨列写、全 cache miss）。改为 32×32 分块 + 16 线程后，
+   每层权重 4.1 s → **0.55 s**，逐层总耗时 4.8 s → 0.99 s，输出 rms 与改前
+   逐位相同。按 48 层 × 8 步外推，权重部分从 ~26 min 降到 ~3.5 min。
+   仍未做：真实 token 数下的 compute 占比未测；DiT 每步每层仍重新反量化 +
+   上传，没有 int8 常驻显存（13 GB）或跨步缓存；cond 流 K/V 缓存已实现但
+   生产路径未启用（`k5_predict` 未设 `opts.cond_cache`）。
 5. **M8c Wan2.1 VAE 解码已 GPU 化**（原为纯 CPU）：conv3d（小层朴素 kernel、
    大层 im2col + SGEMM）、RMSNorm、逐帧空间注意力都接入了 device 实现，
    `LCAT_VAE_CPU=1` 仍固定走主机参考路径。`lcat_k2_test` 三个 device kernel

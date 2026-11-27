@@ -18,9 +18,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define LCAT_DIT_EPS 1e-6f
 #define LCAT_DEFAULT_FFN_CHUNK 8192
+
+/* M8b: LCAT_DIT_PROF=1 splits a full forward into weight fetch/dequant and
+ * block compute.  The 48-layer default measured 54 min without producing an
+ * MP4, and the plan blamed per-step re-dequantisation; measuring is cheaper
+ * than guessing which half to rewrite. */
+static int g_dit_prof = 0;
+static double g_dit_load_ms = 0.0;   /* cumulative time inside load_f32 */
+
+static double dit_now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
 
 static void failf(char *error, size_t size, const char *fmt, ...) {
     if (!error || !size) return;
@@ -47,14 +61,23 @@ static int load_f32(const lcat_st_header *h, const char *name,
                     int transpose) {
     char local[512];
     lcat_f32_tensor raw = {0};
-    if (!lcat_st_read_f32(h, name, &raw, local, sizeof(local))) {
+    double t0 = g_dit_prof ? dit_now_ms() : 0.0;
+    int read_ok = lcat_st_read_f32(h, name, &raw, local, sizeof(local));
+    int ok;
+    if (!read_ok) {
         failf(error, size, "%s: %s", name, local);
+        if (g_dit_prof) g_dit_load_ms += dit_now_ms() - t0;
         return 0;
     }
-    if (!transpose) { *out = raw; return 1; }
-    int ok = lcat_f32_transpose(&raw, out);
+    if (!transpose) {
+        *out = raw;
+        if (g_dit_prof) g_dit_load_ms += dit_now_ms() - t0;
+        return 1;
+    }
+    ok = lcat_f32_transpose(&raw, out);
     lcat_f32_free(&raw);
     if (!ok) failf(error, size, "%s: transpose failed", name);
+    if (g_dit_prof) g_dit_load_ms += dit_now_ms() - t0;
     return ok;
 }
 
@@ -974,7 +997,14 @@ int lcat_dit_forward(const char *model_path,
         /* `filled` persists across sampling steps: once populated, the cond
          * stream is skipped and its cached K/V are reused. */
     }
+    {
+        const char *prof = getenv("LCAT_DIT_PROF");
+        g_dit_prof = prof && *prof && *prof != '0';
+        if (g_dit_prof) g_dit_load_ms = 0.0;
+    }
     for (int layer = 0; layer < num_layers; ++layer) {
+        double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
+        double l0 = g_dit_load_ms;
         if (!block_two_stream(&h, layer,
                               &x_cond, cond_len, pe_cond,
                               &x_noise, noise_len, pe_noise,
@@ -989,6 +1019,13 @@ int lcat_dit_forward(const char *model_path,
                               opts ? opts->sol_attn : NULL,
                               opts ? opts->lora : NULL,
                               error, error_size)) goto cleanup;
+        if (g_dit_prof) {
+            double total = dit_now_ms() - lt0, load = g_dit_load_ms - l0;
+            fprintf(stderr,
+                    "dit-prof layer %2d  total %9.1f ms  weights %9.1f ms  "
+                    "compute %9.1f ms\n", layer, total, load, total - load);
+            fflush(stderr);
+        }
     }
     if (cache) cache->filled = 1;
     lcat_f32_free(&t2);

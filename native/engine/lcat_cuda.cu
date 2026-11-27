@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
 
 #include <limits.h>
 #include <math.h>
@@ -700,6 +701,313 @@ fail:
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
     lcat_f32_free(out);
     return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Tensor-core attention: bf16 GEMMs + fp32 softmax, tiled over queries/keys */
+/* ------------------------------------------------------------------------ */
+/* ComfyUI runs this model's self-attention through comfy_kitchen's INT8
+ * kernel -- every block's `comfy_attention.config` in the checkpoint reads
+ * {"attention": "comfy_kitchen_int8"} -- so the reference gets tensor-core
+ * throughput where our F32 CUDA-core kernel manages ~0.2 TFLOPS.  This path
+ * reproduces the shape of that design at bf16: QK^T and PV go through
+ * cublasGemmEx on tensor cores with fp32 accumulation, the softmax stays
+ * fp32, and the score matrix is tiled so memory stays bounded.  Two sweeps
+ * over the key tiles (max/sum, then exp*V) keep it simple; the second QK^T
+ * is cheaper than storing 37k x 37k scores would be.
+ *
+ * Layout: q/k/v arrive as [seq, heads, dim]; the pack kernel converts them to
+ * bf16 [heads, seq, dim] so each head is a contiguous batched-GEMM operand. */
+#define LCAT_ATTN_TC_TILE 2048
+
+__global__ void lcat_attn_pack_bf16_kernel(const float *__restrict__ src,
+                                           __nv_bfloat16 *__restrict__ dst,
+                                           int seq, int heads, int dim) {
+    int64_t total = (int64_t)seq * heads * dim;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        int d = (int)(i % dim);
+        int64_t r = i / dim;
+        int h = (int)(r % heads);
+        int s = (int)(r / heads);
+        dst[((int64_t)h * seq + s) * dim + d] = __float2bfloat16(src[i]);
+    }
+}
+
+__global__ void lcat_attn_unpack_f32_kernel(const float *__restrict__ src,
+                                            float *__restrict__ dst,
+                                            int seq, int heads, int dim) {
+    int64_t total = (int64_t)seq * heads * dim;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        int d = (int)(i % dim);
+        int64_t r = i / dim;
+        int h = (int)(r % heads);
+        int s = (int)(r / heads);
+        dst[((int64_t)h * seq + s) * dim + d] = src[i];
+    }
+}
+
+__global__ void lcat_attn_init_ml_kernel(float *m, float *l, int rows) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) { m[i] = -INFINITY; l[i] = 0.0f; }
+}
+
+/* Fold one score tile [rows, cols] into the running max / exponent sum of each
+ * query row.  Sequential across key tiles, so it is launched once per tile. */
+__global__ void lcat_attn_ml_kernel(const float *__restrict__ s,
+                                    int rows, int cols, int q0, int k0,
+                                    int causal, int seq,
+                                    float *__restrict__ m, float *__restrict__ l) {
+    __shared__ float scratch[128];
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int tid = threadIdx.x;
+    int q = q0 + row;
+    const float *srow = s + (int64_t)row * cols;
+
+    float lm = -INFINITY;
+    for (int c = tid; c < cols; c += blockDim.x) {
+        if (causal && k0 + c > q) continue;
+        lm = fmaxf(lm, srow[c]);
+    }
+    float tmax = block_reduce_max(lm, scratch);
+    float prev = m[row];
+    float newm = fmaxf(prev, tmax);
+    float corr = (prev == -INFINITY) ? 0.0f : __expf(prev - newm);
+    float ls = 0.0f;
+    for (int c = tid; c < cols; c += blockDim.x) {
+        if (causal && k0 + c > q) continue;
+        ls += __expf(srow[c] - newm);
+    }
+    float tsum = block_reduce_sum(ls, scratch);
+    /* Only one thread may fold the tile into the running (m, l): the pair lives
+     * in global memory, so `l[row] = l[row] * corr + tsum` executed by all 128
+     * threads is a read-modify-write race.  It happened to be harmless on the
+     * first tile (corr == 0 makes the update idempotent), which is why single
+     * tile sequences looked correct while any kseq > LCAT_ATTN_TC_TILE produced
+     * a different answer on every run.  The next kernel launch is stream
+     * ordered, so no trailing __syncthreads() is needed here. */
+    if (threadIdx.x == 0) {
+        l[row] = l[row] * corr + tsum;
+        m[row] = newm;
+    }
+}
+
+__global__ void lcat_attn_exp_kernel(const float *__restrict__ s,
+                                     __nv_bfloat16 *__restrict__ p,
+                                     int rows, int cols, int q0, int k0,
+                                     int causal, int seq,
+                                     const float *__restrict__ m,
+                                     const float *__restrict__ inv_l) {
+    int64_t total = (int64_t)rows * cols;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        int row = (int)(i / cols);
+        int c = (int)(i % cols);
+        float val = 0.0f;
+        if (!(causal && k0 + c > q0 + row))
+            val = __expf(s[i] - m[row]) * inv_l[row];
+        p[i] = __float2bfloat16(val);
+    }
+}
+
+__global__ void lcat_attn_inv_kernel(const float *l, float *inv, int rows) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) inv[i] = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
+}
+
+/* One score tile: S[rows, cols] = (Q[q0..] * K[k0..]^T) * scale, row-major.
+ * q and k have their own sequence lengths (the noise stream attends to the
+ * concatenated [cond | noise] keys), so both strides are explicit. */
+static int attn_tc_scores(int h, int qseq, int kseq, int dim, int q0, int rows,
+                          int k0, int cols, float scale,
+                          const __nv_bfloat16 *d_q, const __nv_bfloat16 *d_k,
+                          float *d_s) {
+    const float alpha = scale, beta = 0.0f;
+    const __nv_bfloat16 *q = d_q + ((int64_t)h * qseq + q0) * dim;
+    const __nv_bfloat16 *k = d_k + ((int64_t)h * kseq + k0) * dim;
+    /* Row-major C[rows, cols] = Q[rows, dim] * K[cols, dim]^T is the
+     * column-major product C[cols, rows] = K^T * Q.  K is stored row-major
+     * [cols, dim], i.e. column-major [dim, cols], so its op is OP_T (with
+     * lda = dim >= k); Q is column-major [dim, rows] with ldb = dim, which
+     * needs ldb >= k = dim, not >= rows -- that is why the earlier
+     * OP_N/OP_N form was rejected with "parameter 9 illegal". */
+    return set_cublas_error("cublasGemmEx(attn scores)",
+        cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     cols, rows, dim, &alpha,
+                     k, CUDA_R_16BF, dim, q, CUDA_R_16BF, dim,
+                     &beta, d_s, CUDA_R_32F, cols,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+}
+
+/* Opt-in trace for the tiled path: the host loop is easy to get subtly wrong
+ * and a failed launch only surfaces as a fallback to the F32 kernel. */
+static void tc_trace(const char *fmt, ...) {
+    if (!getenv("LCAT_ATTN_TC_TRACE")) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fflush(stderr);
+}
+
+int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                               const lcat_f32_tensor *v, int causal,
+                               lcat_f32_tensor *out) {
+    if (!q || !k || !v || !out || q->ndim != 3 || k->ndim != 3 || v->ndim != 3)
+        return set_error_msg("attn_tc: bad arguments");
+    if (!q->data || !k->data || !v->data) return set_error_msg("attn_tc: null data");
+    int64_t seq = q->shape[0], heads = q->shape[1], dim = q->shape[2];
+    int64_t kseq = k->shape[0];
+    if (k->shape[1] != heads || v->shape[1] != heads ||
+        k->shape[2] != dim || v->shape[2] != dim || v->shape[0] != kseq)
+        return set_error_msg("attn_tc: shape mismatch");
+    if (seq <= 0 || kseq <= 0 || heads <= 0 || dim <= 0 ||
+        seq > INT_MAX || kseq > INT_MAX || heads > INT_MAX || dim > INT_MAX)
+        return set_error_msg("attn_tc: unsupported shape");
+    if (causal && kseq != seq) return set_error_msg("attn_tc: causal needs k == q");
+    tc_trace("attn_tc enter seq=%lld kseq=%lld heads=%lld dim=%lld causal=%d\n",
+             (long long)seq, (long long)kseq, (long long)heads, (long long)dim, causal);
+
+    memset(out, 0, sizeof(*out));
+    int64_t shape[3] = { seq, heads, dim };
+    if (!alloc_output(out, 3, shape, (size_t)seq * heads * dim))
+        return set_error_msg("attn_tc: output allocation failed");
+
+    const int qm = LCAT_ATTN_TC_TILE;
+    const int kn = LCAT_ATTN_TC_TILE;
+    const float scale = 1.0f / sqrtf((float)dim);
+    const size_t q_elems = (size_t)seq * heads * dim;
+    const size_t kv_elems = (size_t)kseq * heads * dim;
+    __nv_bfloat16 *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_p = NULL;
+    float *d_s = NULL, *d_acc = NULL, *d_m = NULL, *d_l = NULL, *d_inv = NULL;
+    float *d_stage = NULL, *host_acc = NULL;
+    int ok = 0;
+
+    if (!set_cuda_error("cudaMalloc(attn_tc q)",
+                        cudaMalloc((void **)&d_q, q_elems * sizeof(*d_q))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc k)",
+                        cudaMalloc((void **)&d_k, kv_elems * sizeof(*d_k))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc v)",
+                        cudaMalloc((void **)&d_v, kv_elems * sizeof(*d_v))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc s)",
+                        cudaMalloc((void **)&d_s, (size_t)qm * kn * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc p)",
+                        cudaMalloc((void **)&d_p, (size_t)qm * kn * sizeof(*d_p))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc acc)",
+                        cudaMalloc((void **)&d_acc, (size_t)qm * dim * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc m)",
+                        cudaMalloc((void **)&d_m, (size_t)qm * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc l)",
+                        cudaMalloc((void **)&d_l, (size_t)qm * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc inv)",
+                        cudaMalloc((void **)&d_inv, (size_t)qm * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(attn_tc stage)",
+                        cudaMalloc((void **)&d_stage, kv_elems * sizeof(float))))
+        goto cleanup;
+    host_acc = (float *)malloc((size_t)qm * dim * sizeof(float));
+    if (!host_acc) { set_error_msg("attn_tc: host OOM"); goto cleanup; }
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        goto cleanup;
+
+    {
+        /* One F32 staging buffer reused for q/k/v: the pack kernel needs the
+         * source on the device, and reusing the buffer keeps peak VRAM at one
+         * F32 tensor plus the three bf16 copies. */
+        const float *srcs[3] = { q->data, k->data, v->data };
+        const int64_t lens[3] = { seq, kseq, kseq };
+        __nv_bfloat16 *dsts[3] = { d_q, d_k, d_v };
+        for (int i = 0; i < 3; ++i) {
+            size_t elems = (size_t)lens[i] * heads * dim;
+            int blocks = (int)((elems + 255) / 256);
+            if (blocks > 65535) blocks = 65535;
+            if (!set_cuda_error("cudaMemcpy(attn_tc stage)",
+                    cudaMemcpy(d_stage, srcs[i], elems * sizeof(float),
+                               cudaMemcpyHostToDevice)))
+                goto cleanup;
+            lcat_attn_pack_bf16_kernel<<<blocks, 256>>>(d_stage, dsts[i],
+                                                        (int)lens[i], (int)heads, (int)dim);
+        }
+        if (!finish_kernel()) goto cleanup;
+        tc_trace("attn_tc packed\n");
+    }
+
+    for (int h = 0; h < (int)heads; ++h) {
+        for (int q0 = 0; q0 < (int)seq; q0 += qm) {
+            int rows = (int)seq - q0 < qm ? (int)seq - q0 : qm;
+            int klimit = causal ? q0 + rows : (int)kseq;
+            lcat_attn_init_ml_kernel<<<(rows + 127) / 128, 128>>>(d_m, d_l, rows);
+
+            /* Sweep 1: running max / exponent sum over the key tiles. */
+            for (int k0 = 0; k0 < klimit; k0 += kn) {
+                int cols = klimit - k0 < kn ? klimit - k0 : kn;
+                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows, k0, cols,
+                                    scale, d_q, d_k, d_s)) goto cleanup;
+                lcat_attn_ml_kernel<<<rows, 128>>>(d_s, rows, cols, q0, k0,
+                                                   causal, (int)kseq, d_m, d_l);
+            }
+            lcat_attn_inv_kernel<<<(rows + 127) / 128, 128>>>(d_l, d_inv, rows);
+
+            /* Sweep 2: P = exp(S - m) / l in bf16, accumulated against V. */
+            if (!set_cuda_error("cudaMemset(attn_tc acc)",
+                    cudaMemset(d_acc, 0, (size_t)qm * dim * sizeof(float))))
+                goto cleanup;
+            for (int k0 = 0; k0 < klimit; k0 += kn) {
+                int cols = klimit - k0 < kn ? klimit - k0 : kn;
+                if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0, rows, k0, cols,
+                                    scale, d_q, d_k, d_s)) goto cleanup;
+                {
+                    int64_t total = (int64_t)rows * cols;
+                    int blocks = (int)((total + 255) / 256);
+                    if (blocks > 65535) blocks = 65535;
+                    lcat_attn_exp_kernel<<<blocks, 256>>>(d_s, d_p, rows, cols,
+                                                          q0, k0, causal,
+                                                          (int)kseq, d_m, d_inv);
+                }
+                {
+                    const float one = 1.0f;
+                    const __nv_bfloat16 *vb = d_v + ((int64_t)h * kseq + k0) * dim;
+                    if (!set_cublas_error("cublasGemmEx(attn pv)",
+                            cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                         (int)dim, rows, cols, &one,
+                                         vb, CUDA_R_16BF, (int)dim,
+                                         d_p, CUDA_R_16BF, cols,
+                                         &one, d_acc, CUDA_R_32F, (int)dim,
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+                        goto cleanup;
+                }
+            }
+            /* One synchronisation per query tile is enough: every launch above
+             * is stream-ordered, and syncing per kernel dominated the runtime. */
+            if (!finish_kernel()) goto cleanup;
+            if (!set_cuda_error("cudaMemcpy(attn_tc acc)",
+                    cudaMemcpy(host_acc, d_acc, (size_t)rows * dim * sizeof(float),
+                               cudaMemcpyDeviceToHost)))
+                goto cleanup;
+            for (int r = 0; r < rows; ++r)
+                memcpy(out->data + ((size_t)(q0 + r) * heads + h) * dim,
+                       host_acc + (size_t)r * dim, (size_t)dim * sizeof(float));
+            tc_trace("attn_tc head=%d q0=%d rows=%d written\n", h, q0, rows);
+        }
+    }
+    ok = 1;
+cleanup:
+    if (!ok) lcat_f32_free(out);
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
+    cudaFree(d_s); cudaFree(d_p); cudaFree(d_acc);
+    cudaFree(d_m); cudaFree(d_l); cudaFree(d_inv); cudaFree(d_stage);
+    free(host_acc);
+    return ok;
 }
 
 /* ------------------------------------------------------------------------ */

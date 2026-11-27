@@ -910,11 +910,51 @@
   flash-attention 的方式重标定 running max/sum，共享内存与 seq 无关。
   `lcat_cuda_test` 的 GPU/CPU 注意力对齐仍 PASS，H6 的 noise pred cosine
   仍是 **0.999999988**（max 5.82e-03）。
-  **仍不够**：8192 token 时等效约 0.17 TFLOPS，且仍随 token 二次增长。
-  480×832 是 37 440 token（= 8192 的 4.6 倍），按二次外推单层约 125 s，
-  48 层 × 8 步 ≈ 13 h。要进入可用区间还需要：K/V tile 进共享内存复用、
-  2D 分块（一个 block 处理多个 query）、以及 FP16/tensor-core 路径；
-  或者确认模式 2 的 `sol_attn` 块稀疏路径在真实 token 数下的成本并推广。
+  **第三处已定位并修复：自注意力改走 bf16 tensor core（5–6×）。**
+  参考实现的 checkpoint 里 48 个 block 都带
+  `blocks.N.self_attn.comfy_attention.config = {"attention": "comfy_kitchen_int8"}`，
+  即参考跑的是 int8 tensor core；我们经 cuBLAS 只能拿到 bf16，是等价路线里
+  精度更高的一档。新增 `lcat_cuda_attention_tc_f32`（`lcat_cuda.cu`）：
+  q/k/v 打包成 bf16 `[heads, seq, dim]` → 每个 query tile（2048 行）两遍扫
+  key tile，`cublasGemmEx(CUDA_R_16BF, COMPUTE_32F)` 算 `S = K^T·Q`、
+  `O = V·P`，中间用 F32 做 online softmax（`m`/`l` 常驻显存，`d_acc` 累加）。
+  布局要点：行主序 `S[rows,cols] = Q·K^T` 等于列主序 `K^T·Q`，K 需 `OP_T`
+  且 `lda = dim`（`ld >= k`，不是 `>= rows`；写成 `OP_N/OP_N` 会被 cuBLAS
+  以 "parameter 9 illegal" 拒绝），K 存成行主序后列主序 C 恰好就是行主序 S。
+  `LCAT_DIT_ATTN=f32` 可钉住全精度核，`LCAT_ATTN_TC_TRACE=1` 打点。
+  **过程中修掉两个真 bug：**
+  1. 噪声流自注意力的 K/V 是 `[cond | noise]` 拼接，`kv_seq != seq`，
+     原实现直接 `return "expects self-attention"` 回退到 F32 核——trace 显示
+     每次前向只进 1 次 tc。改成 `qseq`/`kseq` 各自带 stride、`klimit` 分开算、
+     每个 query tile 单独 memset `d_acc` 后，每层 3 处全部命中。
+  2. `lcat_attn_ml_kernel` 里 `l[row] = l[row] * corr + tsum;` 是**无同步的
+     读-改-写**，128 个线程并发执行。首个 key tile 时 `corr == 0` 恰好幂等，
+     所以 `seq=1024`（单 tile）看起来正常；一旦 `kseq > 2048`（4096 分两 tile）
+     第二个 tile 的 `corr != 1`，后到的线程读到已被改写的 `l`，结果**每次运行
+     都不同**（实测 rms 4662.87 / 4662.92 / 4663.03，cache 复用 diff 4.1/4.75/4.05）。
+     改成只由 `threadIdx.x == 0` 更新后，三次运行逐位一致、`max abs diff = 0`。
+     （F32 核没有这个问题，因为 `m`/`l`/`acc` 是每线程寄存器副本。）
+  实测单层（`LCAT_DIT_PROF=1`，2 层，取 layer 0/1）：
+  | tokens | f32 attn | tc attn | 提速 |
+  |---|---|---|---|
+  | 4096 | 502 / 868 ms | 117 / 113 ms | **~6.0×** |
+  | 8192 | 1062 / 1102 ms | 202 / 216 ms | **~5.2×** |
+  数值：同尺寸下 f32 vs tc 逐元素 **cosine 0.999999914**、rms 9.1060 vs 9.1068
+  （0.008%）、max abs 2.9e-02（相对 rms 9.1 约 0.3%），是 bf16 注意力量级的
+  噪声，比参考的 int8 更精细；`lcat_cuda_test` GPU/CPU 对齐 PASS，H6 对齐
+  `noise pred cosine = 0.999999988` 不变。
+  **瓶颈已经转移，不再是注意力。** 同一份逐层计时把单层拆成三段
+  （4096 token）：`weights` 486–577 ms、`attn` 113–117 ms、
+  `rest` 1267–1498 ms。按 FLOPs 反推 `rest` 只有约 **1 TFLOPS**
+  （4090 bf16 峰值 165 TFLOPS），差距来自两处架构性差异，而不是某个核写得慢：
+  - **权重每层每步都从磁盘重读 + 主机端转置 + 每次 matmul 重新 H2D。**
+    `load_f32` 直接 `lcat_st_read_f32` 读文件，`lcat_cuda_matmul_f32` 拿主机
+    指针当权重。48 层 × 8 步 = 384 次 × 约 388 MB ≈ 149 GB，光磁盘 0.8 GB/s
+    就是 186 s/段，PCIe 再走一遍。参考实现是**加载时反量化一次、int8 常驻显存**
+    （约 9.3 GB，24 GB 显存放得下），全程零重读。
+  - **线性层走 F32 SGEMM。** 参考全程 int8/bf16 tensor core。
+  结论：要进 60–70 min 区间，必须按参考的做法做「权重常驻显存 + tensor core
+  线性层」，见新增的 M8e。注意力这一项已经不再是首要矛盾。
   完整 48 层/93 帧段/512 token 仍未跑完并纳入回归。
 - [x] M8c **Wan2.1 VAE 解码 GPU 化**（原为纯 CPU，占 WebUI 全链路 80%）
   原状态：`lcat_vae_decoder.c`（651 行）与 `lcat_vae_ops.c` 中
@@ -959,6 +999,25 @@
   输入（feat_cache）、按 2 帧推进。既无重复计算，工作集也只有
   2 帧 × 每层通道，可让 480×832 回到与 FLOPs 相称的量级
   （理想 ~3 s，含每层 PCIe 往返估计 30~60 s）。
+- [ ] M8e **权重每层每步重读磁盘 + 线性层走 F32，是当前首要瓶颈**
+  M8b 的逐层拆解（4096 token）显示注意力降到 113 ms 后，单层剩下
+  `weights` 486–577 ms + `rest` 1267–1498 ms，`rest` 的等效算力只有
+  **约 1 TFLOPS**（4090 bf16 峰值 165 TFLOPS）。两处原因都在架构层面：
+  - `load_f32()` 每次调用都 `lcat_st_read_f32` 重读 safetensors，再在主机端
+    `lcat_f32_transpose`；`lcat_cuda_matmul_f32()` 接收主机权重指针，
+    等于**每次 matmul 都把权重重新 H2D**。48 层 × 8 步 × 约 388 MB ≈ 149 GB/段，
+    仅磁盘 0.8 GB/s 就 186 s，PCIe 再来一遍。
+  - 所有线性层都是 F32 SGEMM，没有 tensor core。
+  参考实现的做法：加载时反量化一次，**int8 权重常驻显存**（约 9.3 GB，
+  24 GB 显存放得下），前向全程零重读，GEMM 走 int8/bf16 tensor core。
+  待办：
+  1. 显存常驻权重池（int8 + 每层 scale，或 bf16 直接驻留），
+     `load_f32` 改为首次读盘、之后命中缓存；
+  2. 线性层改 bf16 tensor core（`cublasGemmEx` + `CUDA_R_16BF`，
+     已有 `attn_tc_scores` 的调用范式可复用），激活保持 F32 进出；
+  3. 复核 24 GB 预算：48 层权重 + 激活 + 注意力暂存；
+  4. 重测单层三段耗时，再外推 93 帧段 / 48 层 / 8 步，对齐参考的
+     2 分钟音频 → 60~70 min。
 ---
 
 ## 里程碑依赖
@@ -1033,7 +1092,10 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 冒烟 386 s → 212 s。
 
 **仍未完成**：M8b（完整 48 层/93 帧段/512 token 端到端仍未跑完；权重加载已由
-4.1 s/层降到 0.55 s/层，但真实 token 数下的 compute 占比未测，且仍是每步每层
-重新反量化+上传、没有 int8 常驻显存或跨步缓存）与
+4.1 s/层降到 0.55 s/层，自注意力已改 bf16 tensor core 再快 5–6×，但真实 token
+数下的绝对耗时仍未达标）、
 M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，up3 占 70%；
-按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）。
+按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）与
+M8e（权重每层每步重读磁盘 + 每次 matmul 重新 H2D + 线性层 F32，
+实测单层 `rest` 仅约 1 TFLOPS；参考实现是 int8 常驻显存 + tensor core，
+这是当前首要瓶颈）。

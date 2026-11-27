@@ -105,6 +105,15 @@ int main(int argc, char **argv) {
            (long long)out.shape[0], (long long)out.shape[1],
            (long long)out.shape[2], (long long)out.shape[3],
            finite, (long long)nonzero, tensor_rms(&out));
+    {   /* Lets a f32-vs-tensor-core run be diffed elementwise outside the test. */
+        const char *dd = getenv("LCAT_DIT_DUMP");
+        if (dd) {
+            char pth[512];
+            snprintf(pth, sizeof(pth), "%s/out.bin", dd);
+            FILE *f = fopen(pth, "wb");
+            if (f) { fwrite(out.data, sizeof(float), (size_t)n, f); fclose(f); }
+        }
+    }
     if (!shape_ok || !finite || nonzero == 0) {
         printf("FAILED\n"); return 1;
     }

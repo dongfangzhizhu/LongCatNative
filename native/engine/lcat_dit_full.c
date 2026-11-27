@@ -29,6 +29,7 @@
  * than guessing which half to rewrite. */
 static int g_dit_prof = 0;
 static double g_dit_load_ms = 0.0;   /* cumulative time inside load_f32 */
+static double g_dit_attn_ms = 0.0;   /* cumulative time inside self-attention */
 
 static double dit_now_ms(void) {
     struct timespec ts;
@@ -133,6 +134,27 @@ static int linear_lora_fwd(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
     for (size_t i = 0; i < n; ++i) out->data[i] += delta.data[i];
     lcat_f32_free(&delta);
     return 1;
+}
+
+/* M8b: tensor-core self-attention with an F32 fallback.  The checkpoint
+ * declares {"attention": "comfy_kitchen_int8"} for all 48 blocks, so the
+ * reference runs these on tensor cores; bf16 GEMMs with an F32 softmax are
+ * the closest we can get through cuBLAS.  LCAT_DIT_ATTN=f32 pins the
+ * full-precision kernel, which the numeric alignment tests rely on. */
+static int dit_self_attention(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                              const lcat_f32_tensor *v, lcat_f32_tensor *out) {
+    static int use_tc = -1;
+    if (use_tc < 0) {
+        const char *e = getenv("LCAT_DIT_ATTN");
+        use_tc = (e && (!strcmp(e, "f32") || !strcmp(e, "0"))) ? 0 : 1;
+    }
+    double a0 = g_dit_prof ? dit_now_ms() : 0.0;
+    int ok;
+    if (use_tc && q->shape[0] >= 256 &&
+        lcat_cuda_attention_tc_f32(q, k, v, 0, out)) ok = 1;
+    else ok = lcat_cuda_attention_f32(q, k, v, 0, out);
+    if (g_dit_prof) g_dit_attn_ms += dit_now_ms() - a0;
+    return ok;
 }
 
 /* Build per-token 3D RoPE cos/sin from (t,h,w) positions, axes (44,42,42). */
@@ -355,7 +377,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             if (!slice_tokens(&qn_out, a, b, &qseg) ||
                 !slice_tokens(&kn_out, a, b, &kseg) ||
                 !slice_tokens(&v, a, b, &vseg)) goto cleanup;
-            CALL(lcat_cuda_attention_f32(&qseg, &kseg, &vseg, 0, &aseg), "self attn cond");
+            CALL(dit_self_attention(&qseg, &kseg, &vseg, &aseg), "self attn cond");
             dump_dit("c_att", &aseg);
             as_flat(&aseg, b - a);
             if (!linear_lora_fwd(&aseg, &ow, &ob, lora, layer,
@@ -483,7 +505,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                     !slice_tokens(&kall, ka, kb, &ksub) ||
                     !slice_tokens(&vall, ka, kb, &vsub)) goto cleanup;
                 (void)ks; (void)vs;
-                CALL(lcat_cuda_attention_f32(&qs, &ksub, &vsub, 0, &as), "self attn refmask");
+                CALL(dit_self_attention(&qs, &ksub, &vsub, &as), "self attn refmask");
                 as_flat(&as, qb - qa);
                 if (!linear_lora_fwd(&as, &ow, &ob, lora, layer,
                                      LCAT_LORA_SELF_ATTN_O, &os,
@@ -524,7 +546,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                                  LCAT_LORA_SELF_ATTN_O, &oproj,
                                  error, size, "self.o noise")) goto cleanup;
         } else {
-            CALL(lcat_cuda_attention_f32(&qn_out, &kall, &vall, 0, &att), "self attn noise");
+            CALL(dit_self_attention(&qn_out, &kall, &vall, &att), "self attn noise");
             dump_dit("n_att", &att);
             as_flat(&att, noise_len);
             if (!linear_lora_fwd(&att, &ow, &ob, lora, layer,
@@ -1005,6 +1027,7 @@ int lcat_dit_forward(const char *model_path,
     for (int layer = 0; layer < num_layers; ++layer) {
         double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
         double l0 = g_dit_load_ms;
+        double a0 = g_dit_attn_ms;
         if (!block_two_stream(&h, layer,
                               &x_cond, cond_len, pe_cond,
                               &x_noise, noise_len, pe_noise,
@@ -1021,9 +1044,11 @@ int lcat_dit_forward(const char *model_path,
                               error, error_size)) goto cleanup;
         if (g_dit_prof) {
             double total = dit_now_ms() - lt0, load = g_dit_load_ms - l0;
+            double attn = g_dit_attn_ms - a0;
             fprintf(stderr,
                     "dit-prof layer %2d  total %9.1f ms  weights %9.1f ms  "
-                    "compute %9.1f ms\n", layer, total, load, total - load);
+                    "attn %9.1f ms  rest %9.1f ms\n",
+                    layer, total, load, attn, total - load - attn);
             fflush(stderr);
         }
     }

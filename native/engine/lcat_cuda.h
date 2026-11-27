@@ -51,6 +51,15 @@ int lcat_cuda_swiglu_f32(const lcat_f32_tensor *gate, const lcat_f32_tensor *up,
 int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
                             const lcat_f32_tensor *v, int causal,
                             lcat_f32_tensor *out);
+/* M8b: tensor-core self-attention.  q/k/v are [tokens, heads, dim] F32 with
+ * seq == kv_seq; QK^T and PV run as bf16 cuBLAS GEMMs with F32 accumulation
+ * and the softmax stays F32, tiled at 2048x2048 scores so memory is bounded.
+ * Mirrors comfy_kitchen's INT8 attention (the method the checkpoint declares
+ * for all 48 blocks) at bf16 precision.  Returns 0 when unavailable so the
+ * caller can fall back to lcat_cuda_attention_f32. */
+int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                               const lcat_f32_tensor *v, int causal,
+                               lcat_f32_tensor *out);
 /* T5 self-attention: q/k/v [seq, heads, dim], bias [heads, seq, seq] (may be
  * NULL), mask [seq] (may be NULL). Scores are unscaled because ComfyUI's T5
  * cancels SDPA's 1/sqrt(dim) by pre-scaling K by sqrt(dim). */

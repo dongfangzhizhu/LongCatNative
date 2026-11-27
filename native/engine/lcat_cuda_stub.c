@@ -51,6 +51,12 @@ int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
                             lcat_f32_tensor *out) {
     (void)q; (void)k; (void)v; (void)causal; (void)out; return 0;
 }
+
+int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
+                               const lcat_f32_tensor *v, int causal,
+                               lcat_f32_tensor *out) {
+    (void)q; (void)k; (void)v; (void)causal; (void)out; return 0;
+}
 int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
                                  const lcat_f32_tensor *k,
                                  const lcat_f32_tensor *v,

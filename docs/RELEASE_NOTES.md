@@ -146,9 +146,15 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
    原实现逐行跨列写、全 cache miss）。改为 32×32 分块 + 16 线程后，
    每层权重 4.1 s → **0.55 s**，逐层总耗时 4.8 s → 0.99 s，输出 rms 与改前
    逐位相同。按 48 层 × 8 步外推，权重部分从 ~26 min 降到 ~3.5 min。
-   仍未做：真实 token 数下的 compute 占比未测；DiT 每步每层仍重新反量化 +
-   上传，没有 int8 常驻显存（13 GB）或跨步缓存；cond 流 K/V 缓存已实现但
-   生产路径未启用（`k5_predict` 未设 `opts.cond_cache`）。
+   仍未做：DiT 每步每层仍重新反量化 + 上传，没有 int8 常驻显存（13 GB）或跨步
+   缓存；cond 流 K/V 缓存已实现但生产路径未启用（`k5_predict` 未设
+   `opts.cond_cache`）。**真正的瓶颈是注意力**：把 latent 尺寸做成可配
+   （`DIT_T/DIT_H/DIT_W`）后实测单层 compute 随 token 数二次增长
+   （256→0.34 s、1024→0.94 s、4096→**10.0 s**），因为
+   `lcat_attention_f32_kernel` 每个 (query, head) 一个 block、为 max/sum/加权和
+   把点积重算三遍，等效仅 ~0.03 TFLOPS。480×832 的 37 440 token 下即使用
+   flash-attention 级核也要 1.5~8 h，当前核则要上千小时。
+   有界冒烟（2 层/9 帧段）因权重加载提速从 226 s 降到 **76.6 s**。
 5. **M8c Wan2.1 VAE 解码已 GPU 化**（原为纯 CPU）：conv3d（小层朴素 kernel、
    大层 im2col + SGEMM）、RMSNorm、逐帧空间注意力都接入了 device 实现，
    `LCAT_VAE_CPU=1` 仍固定走主机参考路径。`lcat_k2_test` 三个 device kernel

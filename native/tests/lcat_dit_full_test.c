@@ -16,11 +16,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* minimal latent: T=2 frames of 2x2, patch_size (1,2,2) -> 1 token/frame.
- * One condition frame + one noise frame, so cond_len=1, noise_len=1. */
-#define T_FRAMES 2
-#define LAT_H 2
-#define LAT_W 2
+/* Latent size defaults to T=2 frames of 2x2 (patch_size 1,2,2 -> 1 token per
+ * frame), which isolates weight-loading cost.  DIT_T/DIT_H/DIT_W override it
+ * so the same harness can measure per-layer compute at realistic token
+ * counts. */
+
+
+
 #define CTX_TOKENS 4
 
 static double tensor_rms(const lcat_f32_tensor *t) {
@@ -36,6 +38,15 @@ int main(int argc, char **argv) {
         : "C:/AI_Models/LongCat/diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors";
     int layers = argc > 2 ? atoi(argv[2]) : 2;
     if (layers < 1 || layers > 48) layers = 2;
+    int t_frames = 2, lat_h = 2, lat_w = 2;
+    {
+        const char *e = getenv("DIT_T"); if (e && *e) t_frames = atoi(e);
+        e = getenv("DIT_H"); if (e && *e) lat_h = atoi(e);
+        e = getenv("DIT_W"); if (e && *e) lat_w = atoi(e);
+        if (t_frames < 2) t_frames = 2;
+        if (lat_h < 2 || lat_h % 2) lat_h = 2;
+        if (lat_w < 2 || lat_w % 2) lat_w = 2;
+    }
     printf("lcatrt H3 full DiT test\n  model: %s\n  layers: %d\n", model, layers);
     if (!lcat_cuda_build_enabled()) {
         printf("SKIP: full DiT requires a CUDA build.\n");
@@ -43,15 +54,15 @@ int main(int argc, char **argv) {
     }
 
     lcat_f32_tensor x = {0}, cond = {0}, context = {0}, out = {0}, out2 = {0};
-    x.ndim = 4; x.shape[0] = 16; x.shape[1] = T_FRAMES; x.shape[2] = LAT_H; x.shape[3] = LAT_W;
-    x.data = (float *)malloc(sizeof(float) * 16 * T_FRAMES * LAT_H * LAT_W);
-    for (int64_t i = 0; i < 16 * T_FRAMES * LAT_H * LAT_W; ++i)
+    x.ndim = 4; x.shape[0] = 16; x.shape[1] = t_frames; x.shape[2] = lat_h; x.shape[3] = lat_w;
+    x.data = (float *)malloc(sizeof(float) * 16 * t_frames * lat_h * lat_w);
+    for (int64_t i = 0; i < 16 * t_frames * lat_h * lat_w; ++i)
         x.data[i] = 0.1f * (float)((i * 13) % 21 - 10) / 10.0f;
 
     /* one clean condition frame */
-    cond.ndim = 4; cond.shape[0] = 16; cond.shape[1] = 1; cond.shape[2] = LAT_H; cond.shape[3] = LAT_W;
-    cond.data = (float *)malloc(sizeof(float) * 16 * LAT_H * LAT_W);
-    for (int64_t i = 0; i < 16 * LAT_H * LAT_W; ++i)
+    cond.ndim = 4; cond.shape[0] = 16; cond.shape[1] = 1; cond.shape[2] = lat_h; cond.shape[3] = lat_w;
+    cond.data = (float *)malloc(sizeof(float) * 16 * lat_h * lat_w);
+    for (int64_t i = 0; i < 16 * lat_h * lat_w; ++i)
         cond.data[i] = 0.05f * (float)((i * 7) % 11 - 5) / 5.0f;
 
     context.ndim = 2; context.shape[0] = CTX_TOKENS; context.shape[1] = 4096;
@@ -67,15 +78,15 @@ int main(int argc, char **argv) {
     /* condition K/V cache: first call populates, second reuses */
     lcat_dit_cond_cache cache;
     memset(&cache, 0, sizeof(cache));
-    if (!lcat_dit_cache_init(&cache, layers, 1)) {
+    if (!lcat_dit_cache_init(&cache, layers, (lat_h / 2) * (lat_w / 2))) {
         printf("FAIL cache init\n"); return 1;
     }
     opts.cond_cache = &cache;
 
     { const char *dd = getenv("LCAT_DIT_DUMP");
       if (dd) { char pth[512];
-        snprintf(pth,sizeof(pth),"%s/test_x.bin",dd); FILE*f=fopen(pth,"wb"); if(f){fwrite(x.data,sizeof(float),16*T_FRAMES*LAT_H*LAT_W,f);fclose(f);}
-        snprintf(pth,sizeof(pth),"%s/test_cond.bin",dd); f=fopen(pth,"wb"); if(f){fwrite(cond.data,sizeof(float),16*LAT_H*LAT_W,f);fclose(f);} } }
+        snprintf(pth,sizeof(pth),"%s/test_x.bin",dd); FILE*f=fopen(pth,"wb"); if(f){fwrite(x.data,sizeof(float),16*t_frames*lat_h*lat_w,f);fclose(f);}
+        snprintf(pth,sizeof(pth),"%s/test_cond.bin",dd); f=fopen(pth,"wb"); if(f){fwrite(cond.data,sizeof(float),16*lat_h*lat_w,f);fclose(f);} } }
 
     char error[1024];
     int ok = lcat_dit_forward(model, &x, 1.0f, &context, &cond, NULL,
@@ -83,9 +94,9 @@ int main(int argc, char **argv) {
     if (!ok) { printf("FAIL forward: %s\n", error); lcat_dit_cache_free(&cache); return 1; }
 
     int shape_ok = out.ndim == 4 && out.shape[0] == 16 &&
-                   out.shape[1] == T_FRAMES && out.shape[2] == LAT_H && out.shape[3] == LAT_W;
+                   out.shape[1] == t_frames && out.shape[2] == lat_h && out.shape[3] == lat_w;
     int finite = 1, nonzero = 0;
-    int64_t n = 16 * T_FRAMES * LAT_H * LAT_W;
+    int64_t n = 16 * t_frames * lat_h * lat_w;
     for (int64_t i = 0; i < n; ++i) {
         if (!isfinite(out.data[i])) { finite = 0; break; }
         if (fabsf(out.data[i]) > 1e-10f) nonzero++;

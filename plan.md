@@ -894,9 +894,27 @@
   16 线程后：每层权重 4.1 s → **0.55 s（7.5×）**，逐层总耗时 4.8 s → 0.99 s，
   输出 rms 与改前逐位相同（99.141359），ops/cuda/tokenizer/j5/k2/k3/umt5 全过。
   按 48 层 × 8 步外推，仅权重部分从 ~26 min 降到 ~3.5 min。
-  **仍未完成**：真实 token 数下的 compute 占比未测（1 token 的 0.44 s/层
-  不代表 6144 token）；DiT 仍是每步每层重新反量化 + 上传，没有 int8 常驻
-  显存（13 GB）或跨步缓存；完整 48 层/93 帧段/512 token 仍未跑完并纳入回归。
+  **第二处已定位（未修）：compute 是 O(tokens²)，且 dense 注意力核只有 ~0.03 TFLOPS。**
+  把 `lcat_dit_full_test` 的 latent 尺寸改成可配（`DIT_T/DIT_H/DIT_W`）后逐点实测
+  单层 compute（权重部分已排除）：
+  | tokens | compute/层 |
+  |---|---|
+  | 1 | 0.35 s（全是权重上传的固定开销） |
+  | 256 | 0.34 s |
+  | 1024 | 0.94 s |
+  | 4096 | **10.0 s** |
+  1024→4096 是 4× token、10.7× 时间，即二次方 —— 瓶颈是
+  `lcat_attention_f32_kernel`：每个 block 负责一个 (query, head)，128 个线程分
+  摊 key，并且为了 max / sum / 加权和 **把点积重算三遍**，全程标量、无共享内存
+  复用、无 tensor core。4096 token 时等效 0.03 TFLOPS。
+  按此推算 480×832（latent 24×60×104 → 37 440 token）单层注意力 ≈ 7.2e14 FLOP，
+  48 层 × 8 步约 2.8e17 FLOP：即使换成 flash-attention 级的 10~50 TFLOPS 也要
+  1.5~8 h，而现在的核要上千小时。**这就是「完整深度不可用」的真正原因，
+  不是权重加载。**
+  后续需要：写一个 tile + online-softmax 的 flash 风格注意力核（head_dim 128、
+  32 头），把三次重算合成一次；或确认模式 2 的 sol_attn 块稀疏路径在真实
+  token 数下的实际成本并推广到模式 1/3。
+  完整 48 层/93 帧段/512 token 仍未跑完并纳入回归。
 - [x] M8c **Wan2.1 VAE 解码 GPU 化**（原为纯 CPU，占 WebUI 全链路 80%）
   原状态：`lcat_vae_decoder.c`（651 行）与 `lcat_vae_ops.c` 中
   `cuda`/`gpu`/`device` 出现次数为 **0**，K2/K3 交付的是主机端 F32 实现；

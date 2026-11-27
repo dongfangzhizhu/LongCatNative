@@ -497,7 +497,13 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     if (seg_frames < 5) seg_frames = 5;
     else if (seg_frames > 93) seg_frames = 93;
     if (overlap < 1) overlap = 1;
-    else if (overlap >= seg_frames) overlap = seg_frames - 1;
+    /* Do not silently clamp an inconsistent overlap: it changes the caller's
+     * intent and used to blow up later as "vae_stitch: segment N overflows
+     * output".  Reject it up front instead, before any weight is touched. */
+    if (overlap >= seg_frames)
+        return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+                       "overlap_frames (%d) must be smaller than segment_frames (%d)",
+                       overlap, seg_frames);
     if (strength <= 0.0f) strength = 1.0f;
 
     if (out && *out) snprintf(job->output_path, sizeof(job->output_path), "%s", out);

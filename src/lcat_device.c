@@ -35,7 +35,7 @@ cJSON *lcat_device_json(lcatrt_handle *h) {
                 cJSON_AddStringToObject(root, "driver", drv ? drv : "unknown");
                 cJSON_AddStringToObject(root, "device_type", "cuda");
                 cJSON_AddStringToObject(root, "note",
-                    "GPU reported by nvidia-smi; inference kernels are native TODO.");
+                    "GPU reported by nvidia-smi; inference kernels are native C/CUDA.");
             } else {
                 cJSON_AddBoolToObject(root, "cuda_available", 0);
                 cJSON_AddStringToObject(root, "device_type", "cpu");

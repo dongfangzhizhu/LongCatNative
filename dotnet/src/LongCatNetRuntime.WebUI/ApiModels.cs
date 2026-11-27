@@ -22,6 +22,12 @@ public sealed class GenerateApiRequest
     public int OverlapFrames { get; set; } = 13;
     public double SolTau { get; set; } = 1.3;
     public bool DryRun { get; set; } = false;
+    /// <summary>Optional depth/length overrides. Leave null for the full model
+    /// (48 DiT layers, 93-frame segments, 512-token text).</summary>
+    public int? DitLayers { get; set; }
+    public int? Fps { get; set; }
+    public int? SegmentFrames { get; set; }
+    public int? TextMaxLen { get; set; }
 
     public LcatGenerateRequest ToNative(string outputPath) => new()
     {
@@ -31,6 +37,8 @@ public sealed class GenerateApiRequest
         BaseClipSec = BaseClipSec, Width = Width, Height = Height, Seed = Seed,
         Dual = Dual, UseBypassLora = UseBypassLora, EnableSrAfter = EnableSrAfter,
         OverlapFrames = OverlapFrames, SolTau = SolTau,
+        DitLayers = DitLayers, Fps = Fps, SegmentFrames = SegmentFrames,
+        TextMaxLen = TextMaxLen,
         OutputPath = outputPath, DryRun = DryRun
     };
 }

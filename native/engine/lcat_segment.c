@@ -61,7 +61,14 @@ int lcat_segment_plan(double duration_sec, uint64_t base_seed,
         failf(error, error_size, "segment_plan: too many frames");
         return 0;
     }
-    int trim = overlap > 0 ? ((overlap - 1) / 4) * 4 + 1 : 0;
+    /* Stitching appends each segment after the previous one, so the frames kept
+     * from segment i>0 must be exactly `stride`; that requires trim == overlap.
+     * This used to round trim down to 4k+1, which silently broke the invariant
+     * for any overlap not of that form (e.g. overlap=8 -> trim=5, keep=4 while
+     * stride=1) and surfaced much later as "vae_stitch: segment N overflows
+     * output".  All shipped configurations use overlap 1 or 13, where both
+     * formulas agree, which is why this stayed hidden. */
+    int trim = overlap;
     if (trim > segment_frames) trim = segment_frames;
 
     lcat_segment *items = (lcat_segment *)calloc((size_t)count, sizeof(*items));

@@ -52,6 +52,14 @@ public sealed class LcatGenerateRequest
     public int OverlapFrames { get; set; } = 13;
     public double SolTau { get; set; } = 1.3;
     public double SolStartPercent { get; set; } = 0.15;
+    /* Depth/length knobs.  These mirror the native request fields one-for-one so
+     * a caller can request the reduced-work configuration the native regression
+     * tests use (dit_layers=2, segment_frames=9, text_max_len=160) instead of
+     * always paying for the full 48-layer / 93-frame / 512-token path. */
+    public int? DitLayers { get; set; }
+    public int? Fps { get; set; }
+    public int? SegmentFrames { get; set; }
+    public int? TextMaxLen { get; set; }
     public string? OutputPath { get; set; }
     public bool DryRun { get; set; }
 
@@ -80,6 +88,10 @@ public sealed class LcatGenerateRequest
         if (BaseVideoPath is not null) d["base_video_path"] = BaseVideoPath;
         if (FaceCachePath is not null) d["face_cache_path"] = FaceCachePath;
         if (OutputPath is not null) d["output_path"] = OutputPath;
+        if (DitLayers is int dl) d["dit_layers"] = dl;
+        if (Fps is int fps) d["fps"] = fps;
+        if (SegmentFrames is int sf) d["segment_frames"] = sf;
+        if (TextMaxLen is int tl) d["text_max_len"] = tl;
         return JsonSerializer.Serialize(d, LcatRuntimeOptions.JsonOpts);
     }
 }

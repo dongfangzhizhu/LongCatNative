@@ -131,14 +131,23 @@ app.MapPost("/api/upload", async (IFormFile file, WebUiOptions opt) =>
 {
     if (file is null || file.Length == 0) return Results.BadRequest(new { error = "empty file" });
     if (file.Length > 512L * 1024 * 1024) return Results.BadRequest(new { error = "file too large (512 MB max)" });
-    string name = $"{Guid.NewGuid():N[..8]}_{Path.GetFileName(file.FileName)}";
-    string path = Path.Combine(opt.UploadDir, name);
-    await using (var stream = File.Create(path)) await file.CopyToAsync(stream);
-    return Results.Ok(new UploadResponse
+    try
     {
-        Path = path, Name = file.FileName, Size = file.Length,
-        Url = $"/files/uploads/{Uri.EscapeDataString(name)}"
-    });
+        Directory.CreateDirectory(opt.UploadDir);
+        string name = $"{Guid.NewGuid():N}"[..8] + "_" + Path.GetFileName(file.FileName);
+        string path = Path.Combine(opt.UploadDir, name);
+        await using (var stream = File.Create(path)) await file.CopyToAsync(stream);
+        return Results.Ok(new UploadResponse
+        {
+            Path = path, Name = file.FileName, Size = file.Length,
+            Url = $"/files/uploads/{Uri.EscapeDataString(name)}"
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem($"upload failed: {ex.GetType().Name}: {ex.Message}",
+                               statusCode: StatusCodes.Status500InternalServerError);
+    }
 }).DisableAntiforgery();
 
 app.MapPost("/api/preload", (RuntimeHost host) =>

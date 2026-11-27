@@ -36,14 +36,93 @@ var result = await runtime.GenerateAsync(new LcatGenerateRequest
 Console.WriteLine($"result: mode={result.Mode} stages={result.Stages.Count} dryRun={result.DryRun}");
 if (result.Stages.Count < 2) throw new Exception("expected multiple stages in schema_a dry run");
 
-try
+// Real generation through the managed API.  Modes 1/2/3 have been delivered
+// (K5/L5), so this must now actually produce an MP4 instead of raising
+// Unsupported.  Work is bounded the same way the native regressions bound it
+// (dit_layers=2, segment_frames=9, text_max_len=160): the full 48-layer /
+// 93-frame / 512-token path takes tens of minutes for a sub-second clip, so a
+// smoke test that always ran it would be useless.  Set LCAT_SMOKE_FULL=1 to run
+// the unbounded configuration instead.
+var inputDir = Path.Combine(AppContext.BaseDirectory, "work", "smoke");
+Directory.CreateDirectory(inputDir);
+var ppmPath = Path.Combine(inputDir, "smoke_input.ppm");
+var wavPath = Path.Combine(inputDir, "smoke_input.wav");
+WritePpm(ppmPath, 32, 32);
+WriteWav(wavPath, 16000, 0.4);
+
+bool full = Environment.GetEnvironmentVariable("LCAT_SMOKE_FULL") == "1";
+var mp4Path = Path.Combine(inputDir, full ? "smoke_sol_full.mp4" : "smoke_sol.mp4");
+if (File.Exists(mp4Path)) File.Delete(mp4Path);
+
+var real = await runtime.GenerateAsync(new LcatGenerateRequest
 {
-    await runtime.GenerateAsync(new LcatGenerateRequest { Mode = "sol", DryRun = false }, progress);
-    throw new Exception("real generate should have thrown Unsupported");
+    Mode = "sol",
+    ImagePath = ppmPath,
+    AudioPath = wavPath,
+    Width = 32,
+    Height = 32,
+    BaseClipSec = 0.4,
+    Seed = 42,
+    DitLayers = full ? null : 2,
+    SegmentFrames = full ? null : 9,
+    OverlapFrames = full ? 13 : 1,
+    TextMaxLen = full ? null : 160,
+    OutputPath = mp4Path,
+    DryRun = false
+}, progress);
+
+Console.WriteLine($"real generate: ditLayers={(full ? 48 : 2)} bounded={!full}");
+
+if (real.DryRun) throw new Exception("real generate reported dryRun=true");
+if (real.Mode != "sol") throw new Exception($"unexpected mode '{real.Mode}'");
+var mp4 = new FileInfo(real.Output);
+if (!mp4.Exists || mp4.Length < 4096)
+    throw new Exception($"real generate produced no usable MP4 at '{real.Output}'");
+
+var probe = JsonDocument.Parse(runtime.ProbeMedia(real.Output).RawJson).RootElement;
+string probeText = probe.GetRawText();
+if (!probeText.Contains("h264") || !probeText.Contains("aac"))
+    throw new Exception($"generated MP4 is missing h264/aac streams: {probeText}");
+Console.WriteLine($"real generate OK: {real.Output} ({mp4.Length} bytes, {real.ElapsedMs:F0} ms)");
+Console.WriteLine($"  probe: {probeText[..Math.Min(200, probeText.Length)]}");
+
+static void WritePpm(string path, int w, int h)
+{
+    using var fs = File.Create(path);
+    using var bw = new BinaryWriter(fs);
+    bw.Write(System.Text.Encoding.ASCII.GetBytes($"P6\n{w} {h}\n255\n"));
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            bw.Write((byte)(x * 255 / (w - 1)));
+            bw.Write((byte)(y * 255 / (h - 1)));
+            bw.Write((byte)((x + y) * 255 / (2 * (w - 1))));
+        }
 }
-catch (LcatRuntimeException ex) when (ex.Status == LcatStatus.Unsupported)
+
+static void WriteWav(string path, int rate, double seconds)
 {
-    Console.WriteLine($"honest TODO confirmed: {ex.Message[..Math.Min(120, ex.Message.Length)]}");
+    int samples = (int)(rate * seconds);
+    using var fs = File.Create(path);
+    using var bw = new BinaryWriter(fs);
+    bw.Write("RIFF"u8.ToArray());
+    bw.Write(36 + samples * 2);
+    bw.Write("WAVE"u8.ToArray());
+    bw.Write("fmt "u8.ToArray());
+    bw.Write(16);
+    bw.Write((short)1);
+    bw.Write((short)1);
+    bw.Write(rate);
+    bw.Write(rate * 2);
+    bw.Write((short)2);
+    bw.Write((short)16);
+    bw.Write("data"u8.ToArray());
+    bw.Write(samples * 2);
+    for (int i = 0; i < samples; ++i)
+    {
+        double t = (double)i / rate;
+        bw.Write((short)(Math.Sin(2.0 * Math.PI * 220.0 * t) * 12000.0));
+    }
 }
 
 // M1 kernel diagnostics surfaced through the managed API.

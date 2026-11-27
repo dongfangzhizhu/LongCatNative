@@ -811,6 +811,14 @@
 
 - [x] M1 README / ROADMAP / ENGINE_TODO 文档
 - [x] M2 每阶段 Windows + Linux 双平台编译与 smoke
+- [x] M2b 人工测试交接文档 `docs/MANUAL_TEST.md`：启动方式、四模式逐步操作与
+  预期结果、边界与负向用例、可复跑回归命令。配套修正交付脚本：`run-webui.cmd`
+  改为优先加载 `dist\win-x64-cuda\lcatrt.dll`（原先固定指向 CPU-only 的
+  `dist\win-x64`，导致 WebUI 无法真实出片）并在缺失时告警；`build.cmd` 摆库时
+  同样优先 CUDA 版本；`lcatrt_device_info` 的 `note` 由过期文案
+  "inference kernels are native TODO." 改为 "native C/CUDA."；
+  `LongCatSmoke` 里"真实生成必须抛 Unsupported"的过期断言改为真实出片 +
+  `ProbeMedia` 校验 h264/aac。
 - [x] M3 四模式端到端回归测试（真实 MP4、帧数/时长正确）
   交付 `native/tests/lcat_m3_test.c` 与 `scripts/test-all-modes.cmd`：在单个进程中
   以 `dry_run=false` 依次执行模式 1/2/3/4（支持 `LCAT_M3_ONLY` 筛选），每次都经
@@ -839,6 +847,33 @@
   .NET `LongCatNative.sln` Release 构建 20.1 s 成功（0 warning/0 error）；
   CUDA 全量构建与基础测试、四模式回归均通过。剩余 G6b/G8/F9 在清单中明确
   标记为未验收通过项，不冒充完成。
+
+## M8. 交付人工测试前发现的两项未完成质量项
+
+> 2026-11-27 复核"是否已完成迁移、能否正常出片"时，代码层面 86/86 已完成，
+> 但下面两项**没有完成**，且都会影响人工测试的观感结论。列出来是为了不让
+> `[x]` 的勾选掩盖事实。
+
+- [ ] M8a **LoRA 增量未挂到 DiT 前向**
+  `lcat_lora.c` 的模块表与 bypass 增量 `up(down(x))*strength*alpha/rank` 本身
+  已在 `lcat_j5_test` 与参考对齐（`lora-dmd max=2.8e-09`、`lora-opsd max=5.2e-10`），
+  但全仓库只有该测试调用 `lcat_lora_delta()`；`lcat_dit_full.c` 未调用，
+  `src/lcat_pipeline.c` 只把 `use_bypass_lora` 回显进计划/结果 JSON。
+  即四种模式的采样实际跑在**基模权重**上，与 ComfyUI 工作流
+  （OPSD4→DMD4 + rank128 DMD/OPSD LoRA）不等价，画面还原度不可与参考对照。
+  J5 当时的任务范围明确排除了这一步（"留待 J6/K6"），后续未补。
+  结果 JSON 的 `todo` 里 `lora_bypass` 一条已改为如实描述。
+- [ ] M8b **完整深度端到端未验证，且实测极慢**
+  `dit_layers` 默认 48、`segment_frames` 默认 93、`text_max_len` 默认 512，
+  但 `lcat_k5_test` 与 `lcat_m3_test` 全部传 `dit_layers=2`、
+  `segment_frames=9`、`text_max_len=160`，因此**此前没有任何自动化用例跑过
+  完整深度端到端**。本次用 .NET SDK（`LcatGenerateRequest` 当时无法表达这三个
+  字段，已补 `DitLayers`/`Fps`/`SegmentFrames`/`TextMaxLen`）以默认值实测：
+  32×32、0.4 s 音频，运行 54 min 27 s 仍未产出 MP4（进程持续推进、CPU/GPU
+  均在活动，非死锁），遂中止。按每层重量化/换入的成本估算，完整配置
+  在 480×832、数秒片段下不具备可用性。
+  后续需要：确认 DiT 逐层换入换出是否可复用（当前每步每层重新反量化+上传），
+  或改为常驻/分块常驻；给出完整配置的可接受运行时并纳入回归。
 ---
 
 ## 里程碑依赖

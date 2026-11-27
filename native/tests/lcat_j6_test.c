@@ -70,6 +70,44 @@ int main(void) {
         lcat_segment_plan_free(&sched);
     }
     fclose(f);
+
+    /* G6e regression: vae_stitch appends each segment after the previous one,
+     * so the sum of kept frames must equal total_frames for EVERY legal
+     * (segment_frames, overlap).  A trim formula that rounded overlap down to
+     * 4k+1 violated this for overlap != 1 (mod 4) and only surfaced much later
+     * as "vae_stitch: segment N overflows output". */
+    int combos = 0;
+    for (int sf = 5; sf <= 93 && pass; sf += 4) {
+        for (int ov = 1; ov < sf && pass; ++ov) {
+            lcat_segment_options o = {sf, ov, 25};
+            lcat_segment_schedule s;
+            char err[256] = {0};
+            if (!lcat_segment_plan(1.0, BASE_SEED, &o, &s, err, sizeof(err))) {
+                printf("  plan failed sf=%d ov=%d: %s\n", sf, ov, err);
+                pass = 0;
+                break;
+            }
+            long keep_sum = 0;
+            for (int i = 0; i < s.count; ++i) {
+                const lcat_segment *seg = &s.items[i];
+                if (seg->trim_frames > ov) {
+                    printf("  trim %d > overlap %d (sf=%d)\n",
+                           seg->trim_frames, ov, sf);
+                    pass = 0;
+                }
+                keep_sum += seg->frames - seg->trim_frames;
+            }
+            if (keep_sum != s.total_frames) {
+                printf("  stitch overflow sf=%d ov=%d keep_sum=%ld total=%d\n",
+                       sf, ov, keep_sum, s.total_frames);
+                pass = 0;
+            }
+            lcat_segment_plan_free(&s);
+            ++combos;
+        }
+    }
+    printf("stitch invariant: %d (segment_frames, overlap) combos checked\n", combos);
+
     printf("%s\n", pass && cases == 5 ? "ALL PASS" : "SOME FAIL");
     return pass && cases == 5 ? 0 : 1;
 }

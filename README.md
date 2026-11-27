@@ -32,7 +32,8 @@ ASP.NET Core WebUI。四种模式的 `Generate(dry_run=false)` 都能产出真�
 
 > 开发路线与 h3 算子复用审计见 [`docs/ROADMAP.md`](docs/ROADMAP.md)；
 > M1 之前需移植的完整算子清单见 [`docs/ENGINE_TODO.md`](docs/ENGINE_TODO.md)；
-> 发布说明与验收清单见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)。
+> 发布说明与验收清单见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)；
+> **人工测试怎么跑、该看到什么见 [`docs/MANUAL_TEST.md`](docs/MANUAL_TEST.md)**。
 
 **已知边界**：UMT5 完整 24 层对 ComfyUI 的全局 cosine 已收敛至 0.999999989
 （24 层逐层 1.000000000；G6c 修 F16 subnormal 解码、G6d 修逐层 relative

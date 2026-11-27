@@ -30,6 +30,7 @@
 static int g_dit_prof = 0;
 static double g_dit_load_ms = 0.0;   /* cumulative time inside load_f32 */
 static double g_dit_attn_ms = 0.0;   /* cumulative time inside self-attention */
+static double g_dit_wdeq_ms = 0.0;   /* M8j: cumulative device-side dequant+H2D */
 
 static double dit_now_ms(void) {
     struct timespec ts;
@@ -95,6 +96,105 @@ static int load_linear(const lcat_st_header *h, const char *name,
         snprintf(bname, sizeof(bname), "%s.bias", name);
     if (!lcat_st_find(h, bname)) return 1;  /* FFN / patch head may be bias-free */
     return load_f32(h, bname, b, error, size, 0);
+}
+
+/* M8j: load one ConvRot I8 weight straight from safetensors into a device-resident
+ * bf16 matrix in the layout `lcat_cuda_dev_linear_wbf16` consumes.
+ *
+ * The old path was load_f32(name, transpose=1) [mmap read + 16-thread host
+ * butterfly dequant + host transpose] followed by lcat_cuda_dev_weight_bf16()
+ * [F32 H2D + device F32->bf16 conversion].  At realistic geometry that cost
+ * ~620 ms and a 1.07 GB F32 H2D per layer.  M8i proved the device butterfly
+ * yields bit-identical bf16, so read the raw I8/scales bytes and let the GPU do
+ * both dequant and transpose in one kernel.  Only the ~0.27 GB I8 payload
+ * crosses PCIe; the caller owns `*out` and frees it with lcat_cuda_free_device.
+ *
+ * `transpose` is always 1 here: PyTorch Linear weights are stored
+ * [out,in], but the GEMM wants [in,out], exactly like load_f32(...,1). */
+static int load_dev_weight_bf16(const lcat_st_header *h, const char *name,
+                                void **out, char *error, size_t size) {
+    char local[512];
+    double t0 = g_dit_prof ? dit_now_ms() : 0.0;
+    *out = NULL;
+    const lcat_st_tensor *t = lcat_st_find(h, name);
+    if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2) {
+        failf(error, size, "%s: device dequant needs a 2-D I8 weight", name);
+        return 0;
+    }
+    uint64_t rows = t->shape[0], cols = t->shape[1];
+    if (!rows || !cols || (cols % 256)) {
+        failf(error, size, "%s: invalid ConvRot shape %llux%llu", name,
+              (unsigned long long)rows, (unsigned long long)cols);
+        return 0;
+    }
+    char sname[512];
+    size_t nl = strlen(name);
+    if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+    snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+
+    uint8_t *q = NULL, *sc = NULL;
+    size_t qn = 0, sn = 0;
+    int ok = lcat_st_read_bytes(h, name, &q, &qn, local, sizeof(local)) &&
+             lcat_st_read_bytes(h, sname, &sc, &sn, local, sizeof(local));
+    if (!ok) {
+        failf(error, size, "%s: %s", name, local);
+        goto done;
+    }
+    ok = lcat_cuda_convrot_dequantize_bf16((const int8_t *)q,
+             (const float *)sc, rows, cols, 1, out);
+    if (!ok) {
+        failf(error, size, "%s: device dequant: %s", name, lcat_cuda_last_error());
+        goto done;
+    }
+done:
+    free(q); free(sc);
+    if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
+    return ok;
+}
+
+/* M8j: the 11 big ConvRot matrices consumed by the three device-resident
+ * chains (self q/k/v/o, cross q/k/v/o, ffn w1/w2/w3).  Built once per layer
+ * from raw I8+scales, reused by the noise stream and (where applicable) the
+ * cond stream, then freed before the next block. */
+typedef struct {
+    void *sq, *sk, *sv, *so;
+    void *cq, *ck, *cv, *co;
+    void *w1, *w2, *w3;
+} lcat_dev_weights;
+
+static void dev_weights_free(lcat_dev_weights *dw) {
+    void **slots[] = { &dw->sq, &dw->sk, &dw->sv, &dw->so,
+                       &dw->cq, &dw->ck, &dw->cv, &dw->co,
+                       &dw->w1, &dw->w2, &dw->w3 };
+    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+        if (*slots[i]) lcat_cuda_free_device((float *)*slots[i]);
+        *slots[i] = NULL;
+    }
+}
+
+static int dev_weights_load(const lcat_st_header *h, int layer,
+                            lcat_dev_weights *dw, char *error, size_t size) {
+    char prefix[64], name[256];
+    snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
+    memset(dw, 0, sizeof(*dw));
+    static const char *const names[] = {
+        "self_attn.q.weight", "self_attn.k.weight",
+        "self_attn.v.weight", "self_attn.o.weight",
+        "cross_attn.q.weight", "cross_attn.k.weight",
+        "cross_attn.v.weight", "cross_attn.o.weight",
+        "ffn.w1.weight", "ffn.w2.weight", "ffn.w3.weight"
+    };
+    void **slots[] = { &dw->sq, &dw->sk, &dw->sv, &dw->so,
+                       &dw->cq, &dw->ck, &dw->cv, &dw->co,
+                       &dw->w1, &dw->w2, &dw->w3 };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        snprintf(name, sizeof(name), "%s%s", prefix, names[i]);
+        if (!load_dev_weight_bf16(h, name, slots[i], error, size)) {
+            dev_weights_free(dw);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int linear_fwd(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
@@ -356,6 +456,7 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
                           const lcat_f32_tensor *cow, const lcat_f32_tensor *cob,
                           const lcat_f32_tensor *cqn, const lcat_f32_tensor *ckn,
                           const lcat_lora_ctx *lora, int layer,
+                          const lcat_dev_weights *devw,
                           char *error, size_t size) {
     const int64_t rows = x_noise->shape[0], ctx = context->shape[0];
     const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
@@ -389,10 +490,14 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
         failf(error, size, "cross dev: device OOM");
         goto done;
     }
-    wq = lcat_cuda_dev_weight_bf16(cqw->data, cqw->shape[0], cqw->shape[1]);
-    wk = lcat_cuda_dev_weight_bf16(ckw->data, ckw->shape[0], ckw->shape[1]);
-    wv = lcat_cuda_dev_weight_bf16(cvw->data, cvw->shape[0], cvw->shape[1]);
-    wo = lcat_cuda_dev_weight_bf16(cow->data, cow->shape[0], cow->shape[1]);
+    if (devw) {
+        wq = devw->cq; wk = devw->ck; wv = devw->cv; wo = devw->co;
+    } else {
+        wq = lcat_cuda_dev_weight_bf16(cqw->data, cqw->shape[0], cqw->shape[1]);
+        wk = lcat_cuda_dev_weight_bf16(ckw->data, ckw->shape[0], ckw->shape[1]);
+        wv = lcat_cuda_dev_weight_bf16(cvw->data, cvw->shape[0], cvw->shape[1]);
+        wo = lcat_cuda_dev_weight_bf16(cow->data, cow->shape[0], cow->shape[1]);
+    }
     if (!wq || !wk || !wv || !wo) {
         failf(error, size, "cross dev: weight upload failed");
         goto done;
@@ -458,8 +563,10 @@ done:
     lcat_cuda_dev_free(d_cv); lcat_cuda_dev_free(d_n3g); lcat_cuda_dev_free(d_n3b);
     lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
     lcat_cuda_dev_free((float *)scratch);
-    lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
-    lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    if (!devw) {  /* M8j: borrowed weights are owned by block_two_stream */
+        lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
+        lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    }
     return ok;
 }
 
@@ -480,6 +587,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                          const float *d_pe_noise,
                          const lcat_f32_tensor *kc, const lcat_f32_tensor *vc,
                          const lcat_lora_ctx *lora, int layer,
+                         const lcat_dev_weights *devw,
                          char *error, size_t size) {
     const int64_t rows = noise_len, D = LCAT_DIT_DIM;
     const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
@@ -522,10 +630,16 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         failf(error, size, "self dev: device OOM");
         goto done;
     }
-    wq = lcat_cuda_dev_weight_bf16(qw->data, qw->shape[0], qw->shape[1]);
-    wk = lcat_cuda_dev_weight_bf16(kw->data, kw->shape[0], kw->shape[1]);
-    wv = lcat_cuda_dev_weight_bf16(vw->data, vw->shape[0], vw->shape[1]);
-    wo = lcat_cuda_dev_weight_bf16(ow->data, ow->shape[0], ow->shape[1]);
+    if (devw) {
+        /* M8j: pre-dequantised on device from raw I8+scales; borrow the
+         * caller-owned pointers (freed in block_two_stream). */
+        wq = devw->sq; wk = devw->sk; wv = devw->sv; wo = devw->so;
+    } else {
+        wq = lcat_cuda_dev_weight_bf16(qw->data, qw->shape[0], qw->shape[1]);
+        wk = lcat_cuda_dev_weight_bf16(kw->data, kw->shape[0], kw->shape[1]);
+        wv = lcat_cuda_dev_weight_bf16(vw->data, vw->shape[0], vw->shape[1]);
+        wo = lcat_cuda_dev_weight_bf16(ow->data, ow->shape[0], ow->shape[1]);
+    }
     if (!wq || !wk || !wv || !wo) {
         failf(error, size, "self dev: weight upload failed");
         goto done;
@@ -606,8 +720,10 @@ done:
     lcat_cuda_dev_free(d_ob); lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
     lcat_cuda_dev_free(d_m0); lcat_cuda_dev_free(d_m1);
     lcat_cuda_dev_free((float *)scratch);
-    lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
-    lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    if (!devw) {  /* M8j: borrowed weights are owned by block_two_stream */
+        lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
+        lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    }
     return ok;
 }
 
@@ -637,6 +753,11 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         snprintf(name, sizeof(name), "%s%s", prefix, (suffix));             \
         if (!load_f32(h, name, &(var), error, size, (tr))) goto cleanup;    \
     } while (0)
+/* M8j: skip the host F32 materialisation of a big matrix when its device
+ * bf16 twin is already resident. */
+#define LOAD_OR_DEV(suffix, var, tr, need) do {                             \
+        if (need) LOAD(suffix, var, tr);                                    \
+    } while (0)
 
     lcat_f32_tensor modw = {0}, modb = {0}, mod = {0};
     lcat_f32_tensor qw = {0}, qb = {0}, kw = {0}, kb = {0}, vw = {0}, vb = {0}, ow = {0}, ob = {0};
@@ -662,6 +783,27 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     lcat_f32_tensor ev = {0}, attn_map = {0};
     float *rope_cos = NULL, *rope_sin = NULL;
     int ok = 0;
+
+    /* M8j: build the 11 big ConvRot matrices directly into device bf16.
+     * When active, the host F32 copies of those matrices are never materialised
+     * (no 620 ms butterfly dequant, no 1.07 GB F32 H2D).  Biases / RMSNorm
+     * gains / modulation stay on the host: they are BF16 or tiny and are
+     * uploaded by the device chains themselves.  A failure here is non-fatal:
+     * clear the error and fall back to the original host-weight path. */
+    lcat_dev_weights devw = {0};
+    int devw_ok = 0;
+    {
+        const char *we = getenv("LCAT_DIT_WDEQ");
+        int wdeq_off = we && (!strcmp(we, "0") || !strcmp(we, "off"));
+        if (dit_dev_enabled() && !wdeq_off) {
+            char werr[512] = {0};
+            if (!dev_weights_load(h, layer, &devw, werr, sizeof(werr))) {
+                (void)werr;  /* optional optimisation; host path remains valid */
+            } else {
+                devw_ok = 1;
+            }
+        }
+    }
 
 #define CALL(call, tag) do {                                                \
         if (!(call)) {                                                      \
@@ -699,18 +841,26 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         }
     }
 
-    LOAD("self_attn.q.weight", qw, 1);  LOAD("self_attn.q.bias", qb, 0);
-    LOAD("self_attn.k.weight", kw, 1);  LOAD("self_attn.k.bias", kb, 0);
-    LOAD("self_attn.v.weight", vw, 1);  LOAD("self_attn.v.bias", vb, 0);
+    /* Host F32 self-attn weights are needed only when the host cond stream
+     * actually runs (no cache) or when the device chain is unavailable.  On a
+     * cond-cache hit the noise stream consumes the device-resident weights. */
+    int cache_hit = cache && cache->filled && cache->k[layer].data;
+    int need_host_self = !devw_ok || !(cond_len > 0 && cache_hit);
+    LOAD_OR_DEV("self_attn.q.weight", qw, 1, need_host_self);
+    LOAD("self_attn.q.bias", qb, 0);
+    LOAD_OR_DEV("self_attn.k.weight", kw, 1, need_host_self);
+    LOAD("self_attn.k.bias", kb, 0);
+    LOAD_OR_DEV("self_attn.v.weight", vw, 1, need_host_self);
+    LOAD("self_attn.v.bias", vb, 0);
     dump_dit("v_wt", &vw); dump_dit("v_b", &vb);
-    LOAD("self_attn.o.weight", ow, 1);  LOAD("self_attn.o.bias", ob, 0);
+    LOAD_OR_DEV("self_attn.o.weight", ow, 1, need_host_self);
+    LOAD("self_attn.o.bias", ob, 0);
     LOAD("self_attn.norm_q.weight", qn, 0);
     LOAD("self_attn.norm_k.weight", kn, 0);
 
     /* ---- condition stream ------------------------------------------------
      * On a cache hit the clean frames are unchanged, so their K/V (computed
      * on the first step and stored post-RoPE) are reused verbatim. */
-    int cache_hit = cache && cache->filled && cache->k[layer].data;
     if (cond_len > 0 && !cache_hit) {
         CALL(lcat_cuda_layernorm_f32(x_cond, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 cond");
         dump_dit("c_norm", &normed);
@@ -797,9 +947,17 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         if (dit_dev_enabled() &&
             self_attn_dev(x_noise, noise_len, m_noise, &qw, &qb, &kw, &kb,
                           &vw, &vb, &ow, &ob, &qn, &kn, d_pe_noise, kc_d, vc_d,
-                          lora, layer, error, size)) {
+                          lora, layer, devw_ok ? &devw : NULL, error, size)) {
             dump_dit("noise_after_attn", x_noise);
             goto self_done;
+        }
+        if (devw_ok) {
+            /* M8j: device weights are authoritative (their host F32 twins were
+             * skipped); a device failure cannot fall back.  LCAT_DIT_WDEQ=0
+             * restores the original host-weight path. */
+            failf(error, size, "L%d self dev failed with device weights: %s",
+                  layer, lcat_cuda_last_error());
+            goto cleanup;
         }
     }
     {
@@ -956,10 +1114,17 @@ static int block_two_stream(const lcat_st_header *h, int layer,
 self_done:
         /* text cross-attention */
         LOAD("norm3.weight", n3g, 0);  LOAD("norm3.bias", n3b, 0);
-        LOAD("cross_attn.q.weight", cqw, 1);  LOAD("cross_attn.q.bias", cqb, 0);
-        LOAD("cross_attn.k.weight", ckw, 1);  LOAD("cross_attn.k.bias", ckb, 0);
-        LOAD("cross_attn.v.weight", cvw, 1);  LOAD("cross_attn.v.bias", cvb, 0);
-        LOAD("cross_attn.o.weight", cow, 1);  LOAD("cross_attn.o.bias", cob, 0);
+        /* M8j: on a cond-cache hit the host F32 cross weights are never used;
+         * the device chain consumes the pre-dequantised bf16 matrices. */
+        int need_host_cross = !devw_ok || !(cond_len > 0 && cache_hit);
+        LOAD_OR_DEV("cross_attn.q.weight", cqw, 1, need_host_cross);
+        LOAD("cross_attn.q.bias", cqb, 0);
+        LOAD_OR_DEV("cross_attn.k.weight", ckw, 1, need_host_cross);
+        LOAD("cross_attn.k.bias", ckb, 0);
+        LOAD_OR_DEV("cross_attn.v.weight", cvw, 1, need_host_cross);
+        LOAD("cross_attn.v.bias", cvb, 0);
+        LOAD_OR_DEV("cross_attn.o.weight", cow, 1, need_host_cross);
+        LOAD("cross_attn.o.bias", cob, 0);
         LOAD("cross_attn.norm_q.weight", cqn, 0);
         LOAD("cross_attn.norm_k.weight", ckn, 0);
         /* M8e: the whole chain fits on the device, so try it first and fall
@@ -967,9 +1132,14 @@ self_done:
         if (dit_dev_enabled() &&
             cross_attn_dev(x_noise, context, &n3g, &n3b, &cqw, &cqb, &ckw, &ckb,
                            &cvw, &cvb, &cow, &cob, &cqn, &ckn, lora, layer,
-                           error, size)) {
+                           devw_ok ? &devw : NULL, error, size)) {
             dump_dit("noise_after_cross", x_noise);
             goto cross_done;
+        }
+        if (devw_ok) {
+            failf(error, size, "L%d cross dev failed with device weights: %s",
+                  layer, lcat_cuda_last_error());
+            goto cleanup;
         }
         CALL(lcat_cuda_layernorm_f32(x_noise, n3g.data, n3b.data, LCAT_DIT_EPS, &fn), "norm3");
         if (!linear_lora_fwd(&fn, &cqw, &cqb, lora, layer,
@@ -1016,9 +1186,12 @@ cross_done:
         CALL(lcat_cuda_affine_f32(&normed, m_noise[4], m_noise[3], &ada), "adaLN2 noise");
     }
 
-    LOAD("ffn.w1.weight", w1, 1);  /* bias-free */
-    LOAD("ffn.w2.weight", w2, 1);
-    LOAD("ffn.w3.weight", w3, 1);
+    /* M8j: FFN weights are used only by the device chain / its host fallback;
+     * when the device matrices are resident the F32 copies are never needed. */
+    int need_host_ffn = !devw_ok;
+    LOAD_OR_DEV("ffn.w1.weight", w1, 1, need_host_ffn);  /* bias-free */
+    LOAD_OR_DEV("ffn.w2.weight", w2, 1, need_host_ffn);
+    LOAD_OR_DEV("ffn.w3.weight", w3, 1, need_host_ffn);
     /* M8f: the FFN is the densest op chain in a block, so run it device-resident
      * always.  The LoRA deltas are now applied on the device too (see
      * ffn_dev_run), so an active adapter no longer forces the host path.  This
@@ -1027,11 +1200,14 @@ cross_done:
      * success the two host loops below are skipped entirely. */
     {
         int use_dev = dit_dev_enabled();
-        if (use_dev && w1.ndim == 2 && w2.ndim == 2) {
-            const int64_t ffn_dim = w1.shape[1];
-            void *w1b = lcat_cuda_dev_weight_bf16(w1.data, w1.shape[0], w1.shape[1]);
-            void *w2b = lcat_cuda_dev_weight_bf16(w2.data, w2.shape[0], w2.shape[1]);
-            void *w3b = lcat_cuda_dev_weight_bf16(w3.data, w3.shape[0], w3.shape[1]);
+        if (use_dev && (devw_ok || (w1.ndim == 2 && w2.ndim == 2))) {
+            const int64_t ffn_dim = devw_ok ? LCAT_DIT_FFN : w1.shape[1];
+            void *w1b = devw_ok ? devw.w1
+                                : lcat_cuda_dev_weight_bf16(w1.data, w1.shape[0], w1.shape[1]);
+            void *w2b = devw_ok ? devw.w2
+                                : lcat_cuda_dev_weight_bf16(w2.data, w2.shape[0], w2.shape[1]);
+            void *w3b = devw_ok ? devw.w3
+                                : lcat_cuda_dev_weight_bf16(w3.data, w3.shape[0], w3.shape[1]);
             int dev_ok = w1b && w2b && w3b;
             if (dev_ok) {
                 int chunk = ffn_chunk > 0 ? ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
@@ -1050,13 +1226,20 @@ cross_done:
                     lcat_f32_free(&cfn); lcat_f32_free(&cada);
                 }
             }
-            lcat_cuda_dev_free((float *)w1b);
-            lcat_cuda_dev_free((float *)w2b);
-            lcat_cuda_dev_free((float *)w3b);
+            if (!devw_ok) {  /* M8j: borrowed weights are owned by dev_weights_free */
+                lcat_cuda_dev_free((float *)w1b);
+                lcat_cuda_dev_free((float *)w2b);
+                lcat_cuda_dev_free((float *)w3b);
+            }
             if (dev_ok) {
                 if (cond_len > 0) dump_dit("cond_final", x_cond);
                 goto ffn_done;
             }
+        }
+        if (devw_ok) {
+            failf(error, size, "L%d ffn dev failed with device weights: %s",
+                  layer, lcat_cuda_last_error());
+            goto cleanup;
         }
     }
     {
@@ -1115,6 +1298,7 @@ ffn_done:
 #undef LOAD
 #undef CALL
 cleanup:
+    dev_weights_free(&devw);
     for (size_t i = 0; i < sizeof(weights) / sizeof(weights[0]); ++i) lcat_f32_free(weights[i]);
     lcat_f32_free(&normed); lcat_f32_free(&ada); lcat_f32_free(&q); lcat_f32_free(&k);
     lcat_f32_free(&v); lcat_f32_free(&qn_out); lcat_f32_free(&kn_out);
@@ -1478,11 +1662,12 @@ int lcat_dit_forward(const char *model_path,
     {
         const char *prof = getenv("LCAT_DIT_PROF");
         g_dit_prof = prof && *prof && *prof != '0';
-        if (g_dit_prof) g_dit_load_ms = 0.0;
+        if (g_dit_prof) { g_dit_load_ms = 0.0; g_dit_wdeq_ms = 0.0; }
     }
     for (int layer = 0; layer < num_layers; ++layer) {
         double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
         double l0 = g_dit_load_ms;
+        double w0 = g_dit_wdeq_ms;
         double a0 = g_dit_attn_ms;
         if (!block_two_stream(&h, layer,
                               &x_cond, cond_len, pe_cond,
@@ -1499,12 +1684,14 @@ int lcat_dit_forward(const char *model_path,
                               opts ? opts->lora : NULL,
                               error, error_size)) goto cleanup;
         if (g_dit_prof) {
-            double total = dit_now_ms() - lt0, load = g_dit_load_ms - l0;
+            double total = dit_now_ms() - lt0;
+            double load = (g_dit_load_ms - l0) + (g_dit_wdeq_ms - w0);
             double attn = g_dit_attn_ms - a0;
             fprintf(stderr,
                     "dit-prof layer %2d  total %9.1f ms  weights %9.1f ms  "
-                    "attn %9.1f ms  rest %9.1f ms\n",
-                    layer, total, load, attn, total - load - attn);
+                    "(host %6.1f + devdeq %6.1f)  attn %9.1f ms  rest %9.1f ms\n",
+                    layer, total, load, g_dit_load_ms - l0, g_dit_wdeq_ms - w0,
+                    attn, total - load - attn);
             fflush(stderr);
         }
     }

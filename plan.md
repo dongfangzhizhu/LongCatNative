@@ -1060,7 +1060,8 @@
      或加大 tile / 减少每 tile 同步，预期降到 ~1.5 s；
   2. **权重常驻**：每层仍有约 1.07 GB 的 bf16 权重 H2D（bf16 全量 27 GB 放不下
      24 GB，需 int8 常驻 + 逐 matmul 反量化到 bf16 分块），外加 620 ms 读盘；
-  3. RoPE 的 cos/sin 每层重传 1 GB，应在 forward 层算一次、设备常驻；
+  3. ~~RoPE 的 cos/sin 每层重传 1 GB，应在 forward 层算一次、设备常驻~~
+     **已由 M8g 完成**；
   4. ~~LoRA delta 融合进 device 输出缓冲（现在 LoRA 生效时三条链都会回退到主机
      路径，采样阶段因此拿不到上述收益）~~ **已由 M8f 完成**；
   5. 收敛后重测单层，再对齐参考的 5.13 s/步（48 层）。
@@ -1105,6 +1106,22 @@
     0 warning/0 error。CPU-only：改动的 5 个 C 文件经 stub 语法检查全通过；
     完整 CPU 构建仍受本机 msvcrt gcc 缺 `timespec_get` 的既有工具链问题阻断
     （未改动行 36/54，非本次引入）。
+
+- [x] M8g **RoPE cos/sin 表设备常驻，去掉每层 1 GB 上传**（M8e 第 3 项）
+  `build_rope()` 在 `lcat_dit_forward` 里构建 pe_noise 后即一次性 H2D 到
+  `d_pe_noise`，经 `block_two_stream` 传给 `self_attn_dev`；后者不再为
+  每层各分配/上传 `d_cos`/`d_sin`，直接以常量指针别名
+  `d_pe_noise` / `d_pe_noise + rows*D`，`done` 不再释放（所有权归 forward，
+  两条 cleanup 路径都释放）。上传失败时 `d_pe_noise=NULL`，`self_attn_dev`
+  明确报错回退主机路径（仍持有 pe_noise），`LCAT_DIT_DEV=0` 同样回退。
+  定量证据（`native/tests/lcat_rope_bench.c`，参考几何 noise_len=32768、
+  dim=4096）：cos+sin 表 **1024 MiB/层**，单次 H2D `129.3 ms`，优化前
+  2×48 次/forward = **12 415 ms/forward**，优化后 1 次 = 258.7 ms
+  （48× 节省）。这在此前是纯 PCIe 开销。
+  数值：H6_LORA DMD `cosine=0.999987213`、OPSD `0.999983665`、无 LoRA
+  `0.999991743`，与优化前**逐位相同**。回归：ops/cuda/tokenizer/dev_ops/
+  j5/j1/j7/k4 全 PASS，K5 模式 1 真实出片（默认 LoRA）ALL PASS；
+  CMake 与两套构建脚本注册 `lcat_rope_bench`；CPU-only stub 语法检查通过。
 ---
 
 ## 里程碑依赖
@@ -1191,7 +1208,8 @@ M8d（真实分辨率 VAE 解码受主机内存限制，480×832/49 帧 344 s，
 按帧分块因需 12 帧上下文而更慢，正确解法是 feat_cache 流式解码）与
 M8e（三条主链已 device 常驻，单层 14.4 → 5.1 s；但离参考的 5.13 s/步还差
 约 47×，剩余项按序为：tc 注意力本身约 2.3 s/层（两遍扫 key 只有约 13 TFLOPS）、
-权重未常驻（每层 1.07 GB bf16 H2D + 620 ms 读盘）、RoPE 的 cos/sin 每层重传
-1 GB）。M8e 原第 4 项"LoRA 生效时三条链全部回退主机路径"已由 **M8f** 解决：
-LoRA delta 现在在 device 上注入，真实采样（默认开 LoRA）首次拿到 device
-常驻收益（8192 token 下 compute 部分约 1.6×）。
+权重未常驻（每层 1.07 GB bf16 H2D + 620 ms 读盘））。M8e 原第 4 项
+"LoRA 生效时三条链全部回退主机路径"已由 **M8f** 解决：LoRA delta 现在在
+device 上注入，真实采样（默认开 LoRA）首次拿到 device 常驻收益（8192 token
+下 compute 部分约 1.6×）；原第 3 项"RoPE cos/sin 每层重传 1 GB"已由
+**M8g** 解决：表一次 H2D 后全层复用，参考几何下每 forward 省 12.4 s。

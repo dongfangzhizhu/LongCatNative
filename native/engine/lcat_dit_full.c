@@ -477,7 +477,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                          const lcat_f32_tensor *vw, const lcat_f32_tensor *vb,
                          const lcat_f32_tensor *ow, const lcat_f32_tensor *ob,
                          const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
-                         const float *pe_noise,
+                         const float *d_pe_noise,
                          const lcat_f32_tensor *kc, const lcat_f32_tensor *vc,
                          const lcat_lora_ctx *lora, int layer,
                          char *error, size_t size) {
@@ -489,7 +489,8 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
 
     float *d_x = NULL, *d_nm = NULL, *d_q = NULL, *d_k = NULL, *d_v = NULL;
     float *d_att = NULL, *d_o = NULL, *d_kall = NULL, *d_vall = NULL;
-    float *d_cos = NULL, *d_sin = NULL, *d_gate = NULL;
+    float *d_gate = NULL;
+    const float *d_cos = NULL, *d_sin = NULL;  /* alias into d_pe_noise */
     float *d_qb = NULL, *d_kb = NULL, *d_vb = NULL, *d_ob = NULL;
     float *d_qnw = NULL, *d_knw = NULL, *d_m0 = NULL, *d_m1 = NULL;
     void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
@@ -505,8 +506,6 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     d_o = lcat_cuda_dev_alloc((size_t)rows * D);
     d_kall = lcat_cuda_dev_alloc((size_t)total_kv * D);
     d_vall = lcat_cuda_dev_alloc((size_t)total_kv * D);
-    d_cos = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_sin = lcat_cuda_dev_alloc((size_t)rows * D);
     d_gate = lcat_cuda_dev_alloc((size_t)D);
     d_qb = lcat_cuda_dev_alloc((size_t)D);
     d_kb = lcat_cuda_dev_alloc((size_t)D);
@@ -518,7 +517,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     d_m1 = lcat_cuda_dev_alloc((size_t)D);
     scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)D * 2);
     if (!d_x || !d_nm || !d_q || !d_k || !d_v || !d_att || !d_o || !d_kall ||
-        !d_vall || !d_cos || !d_sin || !d_gate || !d_qb || !d_kb || !d_vb ||
+        !d_vall || !d_gate || !d_qb || !d_kb || !d_vb ||
         !d_ob || !d_qnw || !d_knw || !d_m0 || !d_m1 || !scratch) {
         failf(error, size, "self dev: device OOM");
         goto done;
@@ -531,9 +530,16 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         failf(error, size, "self dev: weight upload failed");
         goto done;
     }
+    /* M8e: RoPE cos/sin are uploaded once per forward (see lcat_dit_forward)
+     * and stay device-resident; d_pe_noise holds [cos(rows,D),sin(rows,D)].
+     * Re-uploading them here cost ~1 GB per layer at realistic token counts. */
+    if (!d_pe_noise) {
+        failf(error, size, "self dev: no device RoPE table");
+        goto done;
+    }
+    d_cos = d_pe_noise;
+    d_sin = d_pe_noise + rows * D;
     if (!lcat_cuda_dev_upload(d_x, x_noise->data, (size_t)rows * D) ||
-        !lcat_cuda_dev_upload(d_cos, pe_noise, (size_t)rows * D) ||
-        !lcat_cuda_dev_upload(d_sin, pe_noise + rows * D, (size_t)rows * D) ||
         !lcat_cuda_dev_upload(d_gate, m_noise[2], (size_t)D) ||
         !lcat_cuda_dev_upload(d_m0, m_noise[0], (size_t)D) ||
         !lcat_cuda_dev_upload(d_m1, m_noise[1], (size_t)D) ||
@@ -594,7 +600,8 @@ done:
     lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_nm); lcat_cuda_dev_free(d_q);
     lcat_cuda_dev_free(d_k); lcat_cuda_dev_free(d_v); lcat_cuda_dev_free(d_att);
     lcat_cuda_dev_free(d_o); lcat_cuda_dev_free(d_kall); lcat_cuda_dev_free(d_vall);
-    lcat_cuda_dev_free(d_cos); lcat_cuda_dev_free(d_sin); lcat_cuda_dev_free(d_gate);
+    /* d_cos/d_sin alias d_pe_noise (owned by lcat_dit_forward) -- do not free. */
+    lcat_cuda_dev_free(d_gate);
     lcat_cuda_dev_free(d_qb); lcat_cuda_dev_free(d_kb); lcat_cuda_dev_free(d_vb);
     lcat_cuda_dev_free(d_ob); lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
     lcat_cuda_dev_free(d_m0); lcat_cuda_dev_free(d_m1);
@@ -610,7 +617,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             lcat_f32_tensor *x_cond, int cond_len,
                             const float *pe_cond,
                             lcat_f32_tensor *x_noise, int noise_len,
-                            const float *pe_noise,
+                            const float *pe_noise, const float *d_pe_noise,
                             const lcat_f32_tensor *context,
                             const float *e_cond, const float *e_noise,
                             int ref_len, int ref_mask_a, int ref_mask_b,
@@ -789,7 +796,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                               : (vc_local.data ? &vc_local : NULL);
         if (dit_dev_enabled() &&
             self_attn_dev(x_noise, noise_len, m_noise, &qw, &qb, &kw, &kb,
-                          &vw, &vb, &ow, &ob, &qn, &kn, pe_noise, kc_d, vc_d,
+                          &vw, &vb, &ow, &ob, &qn, &kn, d_pe_noise, kc_d, vc_d,
                           lora, layer, error, size)) {
             dump_dit("noise_after_attn", x_noise);
             goto self_done;
@@ -1373,6 +1380,7 @@ int lcat_dit_forward(const char *model_path,
     /* frame ids: [ref_index]*n_ref + range(T) */
     int32_t *pos_cond = NULL, *pos_noise = NULL;
     float *pe_cond = NULL, *pe_noise = NULL;
+    float *d_pe_noise = NULL;  /* M8e: cos/sin uploaded once for the whole forward */
     if (cond_len > 0) {
         pos_cond = (int32_t *)malloc((size_t)cond_len * 3 * sizeof(int32_t));
         if (!pos_cond) { failf(error, error_size, "OOM pos_cond"); goto cleanup; }
@@ -1411,6 +1419,17 @@ int lcat_dit_forward(const char *model_path,
         memcpy(pe_noise, c, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
         memcpy(pe_noise + noise_len * LCAT_DIT_DIM, s, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
         free(c); free(s);
+    }
+    /* M8e: upload the RoPE table to the device once per forward instead of
+     * twice per layer (48 layers x ~1 GB at 32k tokens).  Failure is benign:
+     * d_pe_noise stays NULL, self_attn_dev reports it and the host path (still
+     * holding pe_noise) takes over. */
+    d_pe_noise = lcat_cuda_dev_alloc((size_t)noise_len * 2 * LCAT_DIT_DIM);
+    if (!d_pe_noise ||
+        !lcat_cuda_dev_upload(d_pe_noise, pe_noise,
+                              (size_t)noise_len * 2 * LCAT_DIT_DIM)) {
+        lcat_cuda_dev_free(d_pe_noise);
+        d_pe_noise = NULL;
     }
 
     /* ---- time embedding: noise at sigma, cond at t=0 --------------------- */
@@ -1467,7 +1486,7 @@ int lcat_dit_forward(const char *model_path,
         double a0 = g_dit_attn_ms;
         if (!block_two_stream(&h, layer,
                               &x_cond, cond_len, pe_cond,
-                              &x_noise, noise_len, pe_noise,
+                              &x_noise, noise_len, pe_noise, d_pe_noise,
                               &t2, e_cond, e_noise,
                               ref_tokens, ref_mask_a, ref_mask_b,
                               cache, ffn_chunk, T_noise, hw,
@@ -1549,6 +1568,7 @@ int lcat_dit_forward(const char *model_path,
     lcat_f32_free(&projected); lcat_f32_free(&projected_null);
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
+    lcat_cuda_dev_free(d_pe_noise);
     lcat_st_close(&h);
     return 1;
 
@@ -1564,6 +1584,7 @@ cleanup:
     lcat_f32_free(&projected); lcat_f32_free(&projected_null);
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
+    lcat_cuda_dev_free(d_pe_noise);
     lcat_f32_free(out);
     lcat_st_close(&h);
     return 0;

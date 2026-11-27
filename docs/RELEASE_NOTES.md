@@ -159,7 +159,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
    8192 token 时约 0.17 TFLOPS 且仍随 token 二次增长：480×832 的 37 440 token
    按外推单层约 125 s、48 层 × 8 步 ≈ 13 h，仍需 K/V 共享内存复用、2D 分块
    与 FP16/tensor-core 路径，或改走模式 2 的 sol_attn 块稀疏路径。
-   有界冒烟（2 层/9 帧段）因权重加载提速从 226 s 降到 **76.6 s**。
+   有界冒烟（2 层/9 帧段）从 226 s 降到 **67.8 s**（权重加载 + 注意力两处提速）。
 5. **M8c Wan2.1 VAE 解码已 GPU 化**（原为纯 CPU）：conv3d（小层朴素 kernel、
    大层 im2col + SGEMM）、RMSNorm、逐帧空间注意力都接入了 device 实现，
    `LCAT_VAE_CPU=1` 仍固定走主机参考路径。`lcat_k2_test` 三个 device kernel

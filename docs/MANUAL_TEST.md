@@ -56,7 +56,7 @@ im2col + SGEMM、RMSNorm 与逐帧空间注意力都有 device 实现）。
 `lcat_k3_test` 在 GPU / 分块 / CPU 三条路径上对 ComfyUI 参考都是
 cosine **1.000000000**；64×64 解码 0.5 s（CPU 422.5 s，845×）；
 真实 480×832/49 帧整段 344 s。`LCAT_VAE_CPU=1` 可回退参考路径，
-`LCAT_VAE_PROF=1` 打印分段耗时。
+`LCAT_VAE_PROF=1` 打印分段耗时。端到端有界冒烟（2 层/9 帧段）从 226 s 降到 **67.8 s**。
 
 ## 2. 前置条件
 

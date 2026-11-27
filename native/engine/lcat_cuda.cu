@@ -545,10 +545,12 @@ __device__ static float block_reduce_sum(float value, float *scratch) {
     return scratch[0];
 }
 
-__global__ void lcat_attention_f32_kernel(const float *q, const float *k,
-                                          const float *v, float *out,
-                                          int heads, int dim, int kv_seq,
-                                          int seq, int causal) {
+/* Generic fallback for head_dim > blockDim.x: one dot per (query, key) is not
+ * expressible when a thread cannot own a single output dimension. */
+__global__ void lcat_attention_f32_kernel_generic(const float *q, const float *k,
+                                                  const float *v, float *out,
+                                                  int heads, int dim, int kv_seq,
+                                                  int seq, int causal) {
     __shared__ float scratch[128];
     int query = blockIdx.x;
     int head = blockIdx.y;
@@ -591,6 +593,73 @@ __global__ void lcat_attention_f32_kernel(const float *q, const float *k,
     }
 }
 
+/* Tiled online-softmax attention: one block per (query, head), thread tid
+ * owning output dimension tid.
+ *
+ * The previous version recomputed the q.k dot in all three phases, and its
+ * output phase swept every key once per output dimension, i.e. seq*dim dots
+ * per (query, head) instead of seq.  Measured cost: 10 s per DiT layer at
+ * 4096 tokens, ~0.03 TFLOPS, growing quadratically.  Now each key's score is
+ * computed once into a shared tile and reused for the max, the sum and the
+ * weighted sum, with the running max/sum rescaled between tiles (flash
+ * attention style), so shared memory stays at TILE floats regardless of seq. */
+#define LCAT_ATTN_TILE 2048
+
+__global__ void lcat_attention_f32_kernel(const float *q, const float *k,
+                                          const float *v, float *out,
+                                          int heads, int dim, int kv_seq,
+                                          int seq, int causal) {
+    __shared__ float scratch[128];
+    __shared__ float tile_s[LCAT_ATTN_TILE];
+    int query = blockIdx.x;
+    int head = blockIdx.y;
+    int tid = threadIdx.x;
+    float scale = rsqrtf((float)dim);
+    const int64_t stride = (int64_t)heads * dim;
+    const float *qv = q + ((int64_t)query * heads + head) * dim;
+    /* Causal masking only applies when q and k cover the same sequence. */
+    const int limit = (causal && kv_seq == seq) ? query + 1 : kv_seq;
+
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    for (int j0 = 0; j0 < limit; j0 += LCAT_ATTN_TILE) {
+        int count = limit - j0 < LCAT_ATTN_TILE ? limit - j0 : LCAT_ATTN_TILE;
+        for (int jj = tid; jj < count; jj += blockDim.x) {
+            const float *kv = k + (int64_t)(j0 + jj) * stride + (int64_t)head * dim;
+            float dot = 0.0f;
+            for (int d = 0; d < dim; ++d) dot += qv[d] * kv[d];
+            tile_s[jj] = dot * scale;
+        }
+        __syncthreads();
+        float lm = -INFINITY;
+        for (int jj = tid; jj < count; jj += blockDim.x) lm = fmaxf(lm, tile_s[jj]);
+        float tmax = block_reduce_max(lm, scratch);
+        float newm = fmaxf(m, tmax);
+        float corr = (m == -INFINITY) ? 0.0f : __expf(m - newm);
+        float ls = 0.0f;
+        for (int jj = tid; jj < count; jj += blockDim.x) {
+            float e = __expf(tile_s[jj] - newm);
+            tile_s[jj] = e;
+            ls += e;
+        }
+        __syncthreads();
+        float tsum = block_reduce_sum(ls, scratch);
+        if (tid < dim) {
+            float a = acc * corr;
+            const float *vb = v + (int64_t)j0 * stride + (int64_t)head * dim + tid;
+            for (int jj = 0; jj < count; ++jj)
+                a += tile_s[jj] * vb[(int64_t)jj * stride];
+            acc = a;
+        }
+        l = l * corr + tsum;
+        m = newm;
+        __syncthreads();
+    }
+    if (tid < dim) {
+        float *dst = out + ((int64_t)query * heads + head) * dim;
+        dst[tid] = l > 0.0f ? acc / l : 0.0f;
+    }
+}
+
 int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
                             const lcat_f32_tensor *v, int causal,
                             lcat_f32_tensor *out) {
@@ -615,8 +684,13 @@ int lcat_cuda_attention_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
     LCAT_CUDA_CHECK(cudaMalloc((void **)&d_o, elements * sizeof(float)));
 
     grid = dim3((int)seq, (int)heads);
-    lcat_attention_f32_kernel<<<grid, 128>>>(
-        d_q, d_k, d_v, d_o, (int)heads, (int)dim, (int)kv_seq, (int)seq, causal ? 1 : 0);
+    if (dim <= 128) {
+        lcat_attention_f32_kernel<<<grid, 128>>>(
+            d_q, d_k, d_v, d_o, (int)heads, (int)dim, (int)kv_seq, (int)seq, causal ? 1 : 0);
+    } else {
+        lcat_attention_f32_kernel_generic<<<grid, 128>>>(
+            d_q, d_k, d_v, d_o, (int)heads, (int)dim, (int)kv_seq, (int)seq, causal ? 1 : 0);
+    }
     if (!finish_kernel() || !download_output(d_o, out, elements)) goto fail;
 
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);

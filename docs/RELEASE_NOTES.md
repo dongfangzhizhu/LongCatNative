@@ -86,6 +86,7 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | M8a DiT + LoRA | 单层单步 noise pred cosine 0.999999988（DMD max 5.9e-03 / OPSD max 6.0e-03）；忽略 LoRA 只得 0.999803、max 9.95e-01 |
 | M8c VAE GPU | k2 device kernel max ≤ 5.96e-08；k3 在 GPU / 分块 / CPU 三条路径均 cos=1.000000000（max 2.03e-06 / 2.74e-06 / 2.74e-06）；64×64 解码 0.5 s vs CPU 422.5 s |
 | M8b 权重加载 | 分块+多线程转置后 DiT 每层 4.8 s → 0.99 s（权重 4.1 s → 0.55 s），输出 rms 逐位相同 |
+| M8b 注意力核 | 4096 token 单层 compute 10.0 s → 1.64 s（6.1×）；GPU/CPU 对齐 PASS，H6 cosine 0.999999988 不变 |
 
 ## 5. 平台与集成验证
 
@@ -148,12 +149,16 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
    逐位相同。按 48 层 × 8 步外推，权重部分从 ~26 min 降到 ~3.5 min。
    仍未做：DiT 每步每层仍重新反量化 + 上传，没有 int8 常驻显存（13 GB）或跨步
    缓存；cond 流 K/V 缓存已实现但生产路径未启用（`k5_predict` 未设
-   `opts.cond_cache`）。**真正的瓶颈是注意力**：把 latent 尺寸做成可配
-   （`DIT_T/DIT_H/DIT_W`）后实测单层 compute 随 token 数二次增长
-   （256→0.34 s、1024→0.94 s、4096→**10.0 s**），因为
-   `lcat_attention_f32_kernel` 每个 (query, head) 一个 block、为 max/sum/加权和
-   把点积重算三遍，等效仅 ~0.03 TFLOPS。480×832 的 37 440 token 下即使用
-   flash-attention 级核也要 1.5~8 h，当前核则要上千小时。
+   `opts.cond_cache`）。**真正的瓶颈是注意力，已修一轮**：把 latent 尺寸做成
+   可配（`DIT_T/DIT_H/DIT_W`）后实测单层 compute，256 token 0.34 s、
+   1024 token 0.94 s→**0.57 s**、4096 token 10.0 s→**1.64 s**、8192 token
+   6.0 s。旧核每个 (query, head) 一个 block，为 max/sum/加权和把 `q·k` 重算
+   三遍，且输出阶段每个维度重扫全部 key（`seq×dim` 次点积而非 `seq` 次）；
+   改为 tile（2048 key）+ online-softmax 后，分数只算一次并写进共享内存复用。
+   `lcat_cuda_test` 的 GPU/CPU 注意力对齐与 H6 的 cosine 0.999999988 均保持。
+   8192 token 时约 0.17 TFLOPS 且仍随 token 二次增长：480×832 的 37 440 token
+   按外推单层约 125 s、48 层 × 8 步 ≈ 13 h，仍需 K/V 共享内存复用、2D 分块
+   与 FP16/tensor-core 路径，或改走模式 2 的 sol_attn 块稀疏路径。
    有界冒烟（2 层/9 帧段）因权重加载提速从 226 s 降到 **76.6 s**。
 5. **M8c Wan2.1 VAE 解码已 GPU 化**（原为纯 CPU）：conv3d（小层朴素 kernel、
    大层 im2col + SGEMM）、RMSNorm、逐帧空间注意力都接入了 device 实现，

@@ -1426,8 +1426,9 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
   正确方向是把整个流式 resblock device 常驻（conv/norm/silu/add/cache 全在
   device，每 chunk 只在末尾下载一次），沿用 M8e DiT 三条链的经验。
   **该方向已在 M8m 实施并验收**。
-- int8/scales 权重跨采样步 device 常驻：15.8 GB 权重 + 激活超过 24 GB，
-  需配合激活流式调度或分段常驻。
+- ~~int8/scales 权重跨采样步 device 常驻~~ **已由 M8p 实施并 A/B**：
+  11 个大权重（12.94 GB I8）可全 48 层常驻，稳态权重 7.5 s → 0.9 s；
+  因一次性上传 ~33 s，仅长采样摊薄，默认 opt-in，详见 M8p。
 
 ## M8l. VAE 解码瓶颈重新定位（证伪"GEMM 是瓶颈"，保留诊断工具）
 
@@ -1536,3 +1537,33 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     max abs diff = 0，ALL PASS；未运行 host 回退 A/B（该几何下预计更慢）。
   - 证据日志：`work/dit_ref_geom.log`。下一步不再是 VAE 或 PCIe 往返，
     而是 GEMM 分块/调度与跨步权重常驻（见 M8p 评估）。
+
+## M8p. int8/scales 跨采样步 device 常驻（opt-in，已实施并 A/B）
+
+- [x] M8p **实现 48 层大权重 I8/scales 常驻，验证收益与显存可行性，默认保持 opt-in**。
+  - `lcat_dit_full.c` 新增 `lcat_dev_resident` / `dev_resident_init()`：
+    在 forward 前把 11 个大 ConvRot 矩阵（self/cross q,k,v,o + ffn w1/w2/w3）
+    的 I8 原始字节和 F32 scales 一次读盘并上传 device。每层
+    `dev_weights_load_into()` 改为直接调用 device butterfly kernel 写入共享
+    bf16 pool，不再做 safetensors 读盘、H2D 和 cudaMalloc。
+    上传失败（显存不足/模型不匹配）自动禁用常驻并回退 M8k staging 路径。
+  - 显存预算：模型全部 I8 权重 15.75 GB + scales 21 MB；11 个大矩阵
+    48 层为 **12.94 GB I8**（bf16 全量会到 25.87 GB，放不下）。常驻后
+    激活仍有约 11 GB 余量，参考几何 48 层实测未 OOM。
+  - **A/B**（`LCAT_DIT_WRESIDENT=1`，同 M8o 参考几何 / 48 层 / dmd LoRA）：
+    | | 基线 | 常驻 |
+    |---|---|---|
+    | harness 计时均值 | 128.5 s/步 | **120.0 s/步** |
+    | cache 稳态单步 | 103.5 s | **97.5 s** |
+    | 稳态 48 层权重 | 7.5 s | **0.9 s** |
+    | 稳态单层权重 | 152–157 ms | **约 19 ms** |
+    稳态主体 `rest` 仍约 1.95–2.05 s/层，说明常驻只消去权重段，
+    未触及 GEMM 计算瓶颈。
+  - 一次性上传约 33 s；短跑（2 层 K5）反而 36.9 → 41.8 s，长采样
+    8 步以上才能摊薄。因此**默认关闭**，`LCAT_DIT_WRESIDENT=1` 显式开启，
+    `=0/off` 明确关闭。K5 模式 1 常驻 MP4 与 host 基线逐字节一致。
+  - 验证：权重常驻确认日志 `dit-prof weight residency: 48 layers I8/scales on device`；
+    输出 rms 656.614216、cond cache diff 0、ALL PASS；默认 DiT 小几何
+    与 K5 回归 ALL PASS；证据日志 `work/dit_wresident.log`。
+  - 结论：跨步权重常驻能稳定省掉约 6.6 s/步，但不是 M8o 20× 差距的主因；
+    剩余优化必须转向 36 864 token 下的 GEMM 分块/调度。

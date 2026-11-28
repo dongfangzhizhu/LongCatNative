@@ -262,17 +262,113 @@ static int dev_weights_load(const lcat_st_header *h, int layer,
 /* M8k: one staging pool per DiT forward.  Sizes are the maximum across all
  * blocks, so every layer writes into the same 11 bf16 matrices and the same
  * I8/scales staging buffers; no cudaMalloc/cudaFree happens inside the loop. */
+/* M8p: optional all-layer I8/scales residency.  The 11 big ConvRot matrices
+ * are 12.94 GB in I8 for 48 layers, leaving ~11 GB of a 24 GB card for the
+ * bf16 pool and activations.  Keeping the raw payloads across sampling steps
+ * removes the per-layer safetensors read + H2D; only the butterfly dequant
+ * into the shared bf16 pool remains. */
+typedef struct {
+    void *q[LCAT_DIT_DEVW_COUNT];
+    float *sc[LCAT_DIT_DEVW_COUNT];
+    uint64_t rows[LCAT_DIT_DEVW_COUNT], cols[LCAT_DIT_DEVW_COUNT];
+} lcat_dev_res_layer;
+
+typedef struct {
+    lcat_dev_res_layer *layers;
+    int count;
+    int ready;
+} lcat_dev_resident;
+
 typedef struct {
     void *d_q;
     float *d_sc;
     size_t q_cap, sc_cap;
     lcat_dev_weights weights;
+    lcat_dev_resident resident;
     int ready;
 } lcat_dev_wpool;
+
+/* M8p: upload raw I8/scales for every block once.  A failure is non-fatal:
+ * the caller keeps the per-forward staging path and still produces the same
+ * output. */
+static void dev_resident_free(lcat_dev_resident *r) {
+    if (!r || !r->layers) return;
+    for (int i = 0; i < r->count; ++i) {
+        for (int k = 0; k < LCAT_DIT_DEVW_COUNT; ++k) {
+            lcat_cuda_dev_free((float *)r->layers[i].q[k]);
+            lcat_cuda_dev_free(r->layers[i].sc[k]);
+        }
+    }
+    free(r->layers);
+    memset(r, 0, sizeof(*r));
+}
+
+static int dev_resident_init(const lcat_st_header *h, int num_layers,
+                             lcat_dev_resident *r, char *error, size_t size) {
+    memset(r, 0, sizeof(*r));
+    const char *re = getenv("LCAT_DIT_WRESIDENT");
+    if (!re || (!strcmp(re, "0") || !strcmp(re, "off"))) return 1;
+    r->layers = (lcat_dev_res_layer *)calloc((size_t)num_layers,
+                                              sizeof(*r->layers));
+    if (!r->layers) { failf(error, size, "dit weight residency: host OOM"); return 0; }
+    r->count = num_layers;
+    char local[512];
+    for (int layer = 0; layer < num_layers; ++layer) {
+        char prefix[64], name[256], sname[512];
+        snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
+        for (int k = 0; k < LCAT_DIT_DEVW_COUNT; ++k) {
+            lcat_dev_res_layer *dst = &r->layers[layer];
+            snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[k]);
+            const lcat_st_tensor *t = lcat_st_find(h, name);
+            if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2 ||
+                !t->shape[0] || !t->shape[1] || (t->shape[1] % 256)) {
+                failf(error, size, "dit weight residency: %s is not ConvRot I8", name);
+                goto fail;
+            }
+            size_t nl = strlen(name);
+            if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+            snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+            const lcat_st_tensor *st = lcat_st_find(h, sname);
+            if (!st || st->dtype != LCAT_T_DTYPE_F32 ||
+                lcat_st_elements(st) != t->shape[0]) {
+                failf(error, size, "dit weight residency: %s has no scales", name);
+                goto fail;
+            }
+            uint8_t *q = NULL, *sc = NULL;
+            size_t qn = 0, sn = 0;
+            if (!lcat_st_read_bytes(h, name, &q, &qn, local, sizeof(local)) ||
+                !lcat_st_read_bytes(h, sname, &sc, &sn, local, sizeof(local))) {
+                failf(error, size, "dit weight residency: %s: %s", name, local);
+                free(q); free(sc); goto fail;
+            }
+            dst->q[k] = lcat_cuda_dev_alloc_bytes(qn);
+            dst->sc[k] = lcat_cuda_dev_alloc(sn / sizeof(float));
+            int ok = dst->q[k] && dst->sc[k] &&
+                     lcat_cuda_dev_upload((float *)dst->q[k], (const float *)q,
+                                          qn / sizeof(float)) &&
+                     lcat_cuda_dev_upload(dst->sc[k], (const float *)sc,
+                                          sn / sizeof(float));
+            free(q); free(sc);
+            if (!ok) {
+                failf(error, size, "dit weight residency: upload %s: %s",
+                      name, lcat_cuda_last_error());
+                goto fail;
+            }
+            dst->rows[k] = t->shape[0];
+            dst->cols[k] = t->shape[1];
+        }
+    }
+    r->ready = 1;
+    return 1;
+fail:
+    dev_resident_free(r);
+    return 0;
+}
 
 static void dev_wpool_free(lcat_dev_wpool *p) {
     if (!p) return;
     dev_weights_free(&p->weights);
+    dev_resident_free(&p->resident);
     lcat_cuda_dev_free((float *)p->d_q);
     lcat_cuda_dev_free(p->d_sc);
     memset(p, 0, sizeof(*p));
@@ -337,6 +433,19 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
         if (!*slots[i]) goto fail;
     }
     p->ready = 1;
+    {
+        char rerr[512] = {0};
+        if (!dev_resident_init(h, num_layers, &p->resident,
+                               rerr, sizeof(rerr))) {
+            /* VRAM or model mismatch: keep the per-forward staging path. */
+            if (g_dit_prof)
+                fprintf(stderr, "dit-prof weight residency disabled: %s\n", rerr);
+            dev_resident_free(&p->resident);
+        } else if (g_dit_prof) {
+            fprintf(stderr, "dit-prof weight residency: %d layers I8/scales on device\n",
+                    p->resident.ready ? p->resident.count : 0);
+        }
+    }
     return 1;
 fail:
     dev_wpool_free(p);
@@ -354,6 +463,24 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
     *dw = pool->weights;  /* borrowed pointers; the pool owns every buffer */
     void **slots[LCAT_DIT_DEVW_COUNT];
     dev_weights_slots(dw, slots);
+    if (pool->resident.ready && layer >= 0 && layer < pool->resident.count) {
+        /* M8p: no safetensors read, no H2D, no cudaMalloc in the step loop;
+         * only the device butterfly writes the shared bf16 pool. */
+        const lcat_dev_res_layer *r = &pool->resident.layers[layer];
+        double t0 = g_dit_prof ? dit_now_ms() : 0.0;
+        for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+            if (!lcat_cuda_convrot_dequantize_bf16_into(
+                    (const int8_t *)r->q[i], r->sc[i], r->rows[i], r->cols[i],
+                    1, *slots[i])) {
+                failf(error, size, "%s: resident dequant: %s",
+                      lcat_devw_names[i], lcat_cuda_last_error());
+                memset(dw, 0, sizeof(*dw));
+                return 0;
+            }
+        }
+        if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
+        return 1;
+    }
     for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
         snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
         if (!load_dev_weight_bf16_into(h, name, pool->d_q, pool->d_sc,

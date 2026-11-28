@@ -3181,6 +3181,58 @@ int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
     return finish_kernel();
 }
 
+/* M10: split the audio cross-attention's fused projection.
+ *
+ * `audio_cross_attn.kv_linear` emits k and v side by side as one [tokens, 2*half]
+ * row, and the reference then does `k, v = kv.chunk(2, dim=-1)`.  The attention
+ * kernel wants each operand contiguous per head, so the halves have to be
+ * gathered out; doing it here keeps the whole audio block on the device. */
+__global__ void lcat_split_kv_kernel(const float *__restrict__ src,
+                                     float *__restrict__ k,
+                                     float *__restrict__ v,
+                                     int rows, int half) {
+    int64_t total = (int64_t)rows * half;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        int64_t r = i / half;
+        int c = (int)(i - r * half);
+        const float *s = src + r * 2 * half;
+        k[i] = s[c];
+        v[i] = s[c + half];
+    }
+}
+
+int lcat_cuda_dev_split_kv(const float *kv, float *k, float *v,
+                           int64_t rows, int64_t half) {
+    if (!kv || !k || !v || rows <= 0 || half <= 0 || rows > INT_MAX ||
+        half > INT_MAX)
+        return set_error_msg("dev_split_kv: bad arguments");
+    int64_t total = rows * half;
+    int64_t blocks = (total + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    lcat_split_kv_kernel<<<(int)blocks, 256>>>(kv, k, v, (int)rows, (int)half);
+    return 1;
+}
+
+/* M10: dst += t * (src - dst), i.e. the reference's `y[1].lerp_(y[0], s)`.
+ * The audio block blends the null-audio branch into the real one with this,
+ * and it used to be a 25 MB host loop per frame. */
+__global__ void lcat_lerp_kernel(float *__restrict__ dst,
+                                 const float *__restrict__ src, float t,
+                                 int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x)
+        dst[i] += t * (src[i] - dst[i]);
+}
+
+int lcat_cuda_dev_lerp(float *dst, const float *src, float t, int64_t n) {
+    if (!dst || !src || n <= 0) return set_error_msg("dev_lerp: bad arguments");
+    int64_t blocks = (n + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    lcat_lerp_kernel<<<(int)blocks, 256>>>(dst, src, t, n);
+    return 1;
+}
+
 
 __global__ void lcat_conv2d_f32_kernel(const float *x, const float *w,
                                        const float *bias, float *out,
@@ -3411,6 +3463,20 @@ static void *dev_alloc_impl(size_t bytes, const char *tag) {
         if (!dev_pool_reserve(g_dev_pool_count + 1)) {
             fprintf(stderr, "alloc-pool: host table OOM, returning untracked %p\n", p);
             return p;
+        }
+        /* Self-healing: CUDA never hands out a live address twice, so any entry
+         * still holding `p` is a leftover from a caller that released a pooled
+         * buffer with a bare cudaFree.  Drop those entries, otherwise the pool
+         * would keep handing the same block to two owners at once. */
+        for (size_t i = 0; i < g_dev_pool_count; ++i) {
+            if (g_dev_pool_blocks[i].ptr != p) continue;
+            if (!g_dev_pool_blocks[i].in_use)
+                g_pool_idle_bytes -= g_dev_pool_blocks[i].bytes;
+            else
+                g_pool_unknown_frees++;
+            g_dev_pool_blocks[i].ptr = NULL;
+            g_dev_pool_blocks[i].bytes = 0;
+            g_dev_pool_blocks[i].in_use = 0;
         }
         g_dev_pool_blocks[g_dev_pool_count].ptr = p;
         g_dev_pool_blocks[g_dev_pool_count].bytes = bytes;

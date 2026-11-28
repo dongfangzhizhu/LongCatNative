@@ -47,6 +47,13 @@ ComfyUI 节点 `comfy_extras/nodes_wan.py` 的 `LongCatAvatarToVideo` /
 `lcat_dit_full_test`（F32 缓存 diff 0，int8 0.0016、int4 0.0067 相对 rms）全部
 `ALL PASS`；WebUI Release 构建 0 warning / 0 error。
 
+M10 把 audio block 整体搬到设备上（`lcat_dit_audio_block_dev`），参考侧的
+算术序列不变：仍是逐帧 `LayerNorm → q → q_norm → 1-D RoPE → cross →
+proj → LayerNorm(无 affine) → audio_modulation → gated_residual`，
+`y[1].lerp_(y[0], audio_strength)` 由 `lcat_cuda_dev_lerp` 等价实现。
+设备链与主机参考链逐元素对比 `cos 0.999999445`（max 2.6e-04），差异只来自
+bf16 权重与 F32 原语的累加顺序，属于实现精度选择而非语义差异。
+
 ## 3. 仍存在的差异（已评估，未在本次落地）
 
 | # | 差异 | 影响 | 现状与结论 |

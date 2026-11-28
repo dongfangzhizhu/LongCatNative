@@ -1788,3 +1788,75 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 `lcat_vae_encoder_test` ALL PASS（CUDA / CPU 双路径）；`lcat_dit_full_test`
 ALL PASS（F32 diff 0、int8 0.0016、int4 0.0067）；`lcat_k5_test` 模式 1 真实
 MP4 通过；`.NET` Release 0 warning / 0 error。
+
+## M10. audio block 设备化（把激活接力从两跳压到一跳）
+
+M8s 收尾时 `LCAT_DIT_FINE=1` 的单层分桶是 `self 18.3 / cross 14.1 / ffn 40 /
+audio 175 / cond 96 / mod 32`（合计 283 ms）。**audio 是最大单项**，而它几乎
+不花在算术上：每个 block、每个采样步都要把约 184 MB 的 ConvRot 权重
+（`q_linear` 4096×4096、`kv_linear` 8192×768、`proj` 4096×4096、
+`audio_modulation.1` 12288×512）从 safetensors 读出来，在 CPU 上反量化并转置，
+再走 F32 CUDA-core matmul 和 `lcat_cuda_attention_f32`。同时因为
+`act.keep = allow_handoff && !has_audio`，有音频时激活必须在 cross-attn 之后
+落回主机、FFN 再抬上去——每个 block 多两次 25 MB 级 PCIe 往返。
+
+### M10a. 设备端音频链
+
+- `lcat_dit_audio.c` 新增 `lcat_dit_audio_block_dev()`：逐帧
+  `LayerNorm → q_linear → q_norm(RMSNorm) → 1-D RoPE → 交叉注意力 →
+  proj → LayerNorm(无 affine) → audio_modulation 的 scale/shift →
+  gated_residual`，全部落在 `lcat_cuda_*_dev` 原语上，激活原地更新。
+- 四张 ConvRot 矩阵进权重常驻池（`LCAT_DIT_DEVW_BASE=11` →
+  `COUNT=15`，仅当本次前向带音频时计入预算与槽位），所以每层只剩一次
+  bf16 蝶形反量化，不再读盘、不再 H2D。
+- 新增两个内核：`lcat_cuda_dev_split_kv`（`kv_linear` 的
+  `chunk(2, -1)` 分块抽取）与 `lcat_cuda_dev_lerp`
+  （`y[1].lerp_(y[0], audio_strength)`）。
+- `act.keep` 改为 `allow_handoff && (!has_audio || audio_dev_ready)`：设备链
+  真的能跑时才把激活留在卡上，否则保持旧的落回行为。设备链一旦接手，中途失败
+  是**致命**而非静默回退——回退会在主机侧把 gated residual 叠加两次。
+- 顺带修掉一个**既有的 RoPE 缺陷**：主机侧 `apply_1d_rope` 把同一个交错数组
+  同时填进 cos 和 sin 表，正弦槽里装的是余弦，旋转退化成剪切。改成每个配对
+  位置重复自己的值后，独立探针的最大误差从 7.07e-01 降到 5.96e-08。
+
+### M10b. 顺带修掉的分配池所有权错配
+
+加 4 个常驻槽位后 `lcat_m3_test` / `lcat_k5_test` 在**第二个分段**开始报
+`illegal memory access`。`LCAT_DIT_WRESIDENT=0` 通过、`LCAT_DEV_POOL=0` 通过，
+`compute-sanitizer` 定位到 `lcat_convrot_dequant_bf16_kernel` 向一个
+16 777 216 字节的块写了 17 563 648 字节。
+
+根因不在 M10，而是 M8k 遗留：staging pool 的 15 个 bf16 槽位是用
+`lcat_cuda_dev_alloc_bytes()`（池化分配）拿的，`dev_wpool_free` 却用
+`lcat_cuda_free_device()`（裸 `cudaFree`）释放。池表因此留着一个
+`in_use=1` 的僵尸条目；`cudaMalloc` 随后把同一地址再分配一次，池里就有两条
+同指针记录。`dev_pool_enforce_cap` 把僵尸条目当空闲块 `cudaFree` 掉之后，
+真正的主人还在往里写。修法两处：
+
+- `dev_weights_free_ex(dw, pooled)` 区分所有权，`dev_wpool_free` 走池化释放；
+- `dev_alloc_impl` 在新建条目时丢弃同指针的陈旧记录（CUDA 不会把活地址分配
+  两次，所以这一定是错配留下的），池自愈。
+
+### M10c. 结果
+
+`lcat_k5_test` 模式 1、真实 48 层权重、2 层常驻（`LCAT_DIT_FINE=1`）：
+
+| 桶 | M9 | M10 |
+|---|---:|---:|
+| audio | 170.0 ms | **6.3 ms** |
+| 单层 total | 283 ms | **107 ms** |
+
+audio **约 27×**，单层 **2.6×**；激活接力由"cross→主机→FFN"两跳变为
+"cross→audio→FFN"一跳。
+
+### 回归
+
+`lcat_dit_full_test`（F32 diff 0、int8 0.0016、int4 0.0067）、
+`lcat_audio_test`（设备音频块 vs 主机参考链 `cos=0.999999445`、max 2.6e-04；
+设备 RoPE vs 主机表 max 5.96e-08）、`lcat_k5_test` 模式 1/2/3、
+`lcat_m3_test` 四模式真实出片、`lcat_l1_test` sol_attn、`lcat_i2/i3`、
+`lcat_j1..j7`、`lcat_k1..k4`、`lcat_l5_vae/l5b/l5c/l5c_mp4`、
+`lcat_vae_encoder_test`、`lcat_tokenizer/umt5`、`lcatrt_smoke` 全部 ALL PASS。
+
+既有的两处失败与本次改动无关（在 HEAD 上逐一复现）：`lcat_whisper_test` 末层
+`final` cos=0.17、`lcat_l4_test` 的 `mask_2_path` 校验顺序。

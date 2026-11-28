@@ -173,35 +173,60 @@ done:
 /* M8j: the 11 big ConvRot matrices consumed by the three device-resident
  * chains (self q/k/v/o, cross q/k/v/o, ffn w1/w2/w3).  The M8j path built them
  * once per layer and freed them before the next block; M8k keeps the same
- * shape but reuses one pool of device buffers for the whole forward. */
+ * shape but reuses one pool of device buffers for the whole forward.
+ *
+ * M10: four more slots hold the audio block's ConvRot matrices.  They are only
+ * filled when the forward actually has audio conditioning, so the video-only
+ * path keeps paying for 11. */
 typedef struct {
     void *sq, *sk, *sv, *so;
     void *cq, *ck, *cv, *co;
     void *w1, *w2, *w3;
+    void *aq, *akv, *ap, *am;
 } lcat_dev_weights;
 
-enum { LCAT_DIT_DEVW_COUNT = 11 };
+enum {
+    LCAT_DIT_DEVW_BASE  = 11,
+    LCAT_DIT_DEVW_AUDIO = 4,
+    LCAT_DIT_DEVW_COUNT = LCAT_DIT_DEVW_BASE + LCAT_DIT_DEVW_AUDIO
+};
 static const char *const lcat_devw_names[LCAT_DIT_DEVW_COUNT] = {
     "self_attn.q.weight", "self_attn.k.weight",
     "self_attn.v.weight", "self_attn.o.weight",
     "cross_attn.q.weight", "cross_attn.k.weight",
     "cross_attn.v.weight", "cross_attn.o.weight",
-    "ffn.w1.weight", "ffn.w2.weight", "ffn.w3.weight"
+    "ffn.w1.weight", "ffn.w2.weight", "ffn.w3.weight",
+    "audio_cross_attn.q_linear.weight", "audio_cross_attn.kv_linear.weight",
+    "audio_cross_attn.proj.weight", "audio_modulation.1.weight"
 };
 
 static void dev_weights_slots(lcat_dev_weights *dw, void **slots[LCAT_DIT_DEVW_COUNT]) {
     slots[0] = &dw->sq; slots[1] = &dw->sk; slots[2] = &dw->sv; slots[3] = &dw->so;
     slots[4] = &dw->cq; slots[5] = &dw->ck; slots[6] = &dw->cv; slots[7] = &dw->co;
     slots[8] = &dw->w1; slots[9] = &dw->w2; slots[10] = &dw->w3;
+    slots[11] = &dw->aq; slots[12] = &dw->akv;
+    slots[13] = &dw->ap; slots[14] = &dw->am;
 }
 
-static void dev_weights_free(lcat_dev_weights *dw) {
+/* Two ownership flavours: `load_dev_weight_bf16` hands back raw cudaMalloc
+ * buffers, while the M8k staging pool allocates its bf16 slots through
+ * lcat_cuda_dev_alloc_bytes() and must release them through the matching
+ * lcat_cuda_dev_free().  Mixing the two leaves a stale in-use entry in the
+ * device-memory pool pointing at memory CUDA has already reclaimed, so the
+ * pool later hands that address out twice. */
+static void dev_weights_free_ex(lcat_dev_weights *dw, int pooled) {
     void **slots[LCAT_DIT_DEVW_COUNT];
     dev_weights_slots(dw, slots);
     for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
-        if (*slots[i]) lcat_cuda_free_device((float *)*slots[i]);
+        if (!*slots[i]) continue;
+        if (pooled) lcat_cuda_dev_free((float *)*slots[i]);
+        else lcat_cuda_free_device((float *)*slots[i]);
         *slots[i] = NULL;
     }
+}
+
+static void dev_weights_free(lcat_dev_weights *dw) {
+    dev_weights_free_ex(dw, 0);
 }
 
 /* M8k: rewrite one weight into a caller-owned bf16 buffer.  The raw I8 and
@@ -257,15 +282,17 @@ done:
     return ok;
 }
 
-/* M8j: build all 11 big matrices into freshly allocated device buffers. */
-static int dev_weights_load(const lcat_st_header *h, int layer,
+/* M8j: build all 11 big matrices into freshly allocated device buffers.  M10
+ * adds the audio block's four when the forward has audio conditioning. */
+static int dev_weights_load(const lcat_st_header *h, int layer, int want_audio,
                             lcat_dev_weights *dw, char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
     memset(dw, 0, sizeof(*dw));
     void **slots[LCAT_DIT_DEVW_COUNT];
     dev_weights_slots(dw, slots);
-    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+    const int count = want_audio ? LCAT_DIT_DEVW_COUNT : LCAT_DIT_DEVW_BASE;
+    for (int i = 0; i < count; ++i) {
         snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
         if (!load_dev_weight_bf16(h, name, slots[i], error, size)) {
             dev_weights_free(dw);
@@ -311,7 +338,8 @@ static void dev_resident_free(lcat_dev_resident *r) {
     if (!r || !r->layers) return;
     for (int i = 0; i < r->count; ++i) {
         for (int k = 0; k < LCAT_DIT_DEVW_COUNT; ++k) {
-            lcat_cuda_dev_free((float *)r->layers[i].q[k]);
+            /* M10: the audio slots stay empty when the forward has no audio. */
+            if (r->layers[i].q[k]) lcat_cuda_dev_free((float *)r->layers[i].q[k]);
             lcat_cuda_dev_free(r->layers[i].sc[k]);
         }
     }
@@ -320,7 +348,8 @@ static void dev_resident_free(lcat_dev_resident *r) {
 }
 
 static int dev_resident_init(const lcat_st_header *h, int num_layers,
-                             lcat_dev_resident *r, char *error, size_t size) {
+                             int want_audio, lcat_dev_resident *r,
+                             char *error, size_t size) {
     memset(r, 0, sizeof(*r));
     const char *re = getenv("LCAT_DIT_WRESIDENT");
     if (re && (!strcmp(re, "0") || !strcmp(re, "off") || !strcmp(re, "false")))
@@ -335,14 +364,17 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
      * 8000), and keep as many whole layers as fit.  Unresided layers fall back
      * to the streaming path, so any count is correct.
      *
-     * LCAT_DIT_WRESIDENT=<n> pins the count, which is what the perf A/B uses. */
+     * LCAT_DIT_WRESIDENT=<n> pins the count, which is what the perf A/B uses.
+     * M10 adds the four audio matrices (2.2 GB of I8 across 48 layers) to the
+     * budget when the forward carries audio conditioning. */
+    const int count = want_audio ? LCAT_DIT_DEVW_COUNT : LCAT_DIT_DEVW_BASE;
     size_t *per_layer = (size_t *)calloc((size_t)num_layers, sizeof(size_t));
     if (!per_layer) { failf(error, size, "dit weight residency: host OOM"); return 0; }
     char local[512];
     for (int layer = 0; layer < num_layers; ++layer) {
         char prefix[64], name[256], sname[512];
         snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
-        for (int k = 0; k < LCAT_DIT_DEVW_COUNT; ++k) {
+        for (int k = 0; k < count; ++k) {
             snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[k]);
             const lcat_st_tensor *t = lcat_st_find(h, name);
             if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2 ||
@@ -404,7 +436,7 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
     for (int layer = 0; layer < r->count; ++layer) {
         char prefix[64], name[256], sname[512];
         snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
-        for (int k = 0; k < LCAT_DIT_DEVW_COUNT; ++k) {
+        for (int k = 0; k < count; ++k) {
             lcat_dev_res_layer *dst = &r->layers[layer];
             snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[k]);
             const lcat_st_tensor *t = lcat_st_find(h, name);
@@ -461,7 +493,9 @@ fail:
 
 static void dev_wpool_free(lcat_dev_wpool *p) {
     if (!p) return;
-    dev_weights_free(&p->weights);
+    /* The bf16 slots came from the device pool, so they must go back through
+     * it; a bare cudaFree here would strand the pool's bookkeeping. */
+    dev_weights_free_ex(&p->weights, 1);
     dev_resident_free(&p->resident);
     lcat_cuda_dev_free((float *)p->d_q);
     lcat_cuda_dev_free(p->d_sc);
@@ -469,7 +503,8 @@ static void dev_wpool_free(lcat_dev_wpool *p) {
 }
 
 static int dev_wpool_init(const lcat_st_header *h, int num_layers,
-                          lcat_dev_wpool *p, char *error, size_t size) {
+                          int want_audio, lcat_dev_wpool *p,
+                          char *error, size_t size) {
     memset(p, 0, sizeof(*p));
     const char *we = getenv("LCAT_DIT_WDEQ");
     if (we && (!strcmp(we, "0") || !strcmp(we, "off"))) return 1;
@@ -477,12 +512,13 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
     if (pe && (!strcmp(pe, "0") || !strcmp(pe, "off"))) return 1;
     if (!dit_dev_enabled()) return 1;
 
+    const int count = want_audio ? LCAT_DIT_DEVW_COUNT : LCAT_DIT_DEVW_BASE;
     uint64_t max_elems[LCAT_DIT_DEVW_COUNT] = {0};
     size_t max_q = 0, max_sc = 0;
     for (int layer = 0; layer < num_layers; ++layer) {
         char prefix[64], name[256], sname[512];
         snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
-        for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+        for (int i = 0; i < count; ++i) {
             snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
             const lcat_st_tensor *t = lcat_st_find(h, name);
             if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2 ||
@@ -520,7 +556,7 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
 
     void **slots[LCAT_DIT_DEVW_COUNT];
     dev_weights_slots(&p->weights, slots);
-    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+    for (int i = 0; i < count; ++i) {
         size_t bytes = (size_t)max_elems[i] * 2;  /* bf16 output */
         if (!bytes) goto fail;
         *slots[i] = lcat_cuda_dev_alloc_bytes(bytes);
@@ -529,7 +565,7 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
     p->ready = 1;
     {
         char rerr[512] = {0};
-        if (!dev_resident_init(h, num_layers, &p->resident,
+        if (!dev_resident_init(h, num_layers, want_audio, &p->resident,
                                rerr, sizeof(rerr))) {
             /* VRAM or model mismatch: keep the per-forward staging path. */
             if (g_dit_prof)
@@ -549,6 +585,7 @@ fail:
 }
 
 static int dev_weights_load_into(const lcat_st_header *h, int layer,
+                                 int want_audio,
                                  const lcat_dev_wpool *pool,
                                  lcat_dev_weights *dw,
                                  char *error, size_t size) {
@@ -557,12 +594,20 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
     *dw = pool->weights;  /* borrowed pointers; the pool owns every buffer */
     void **slots[LCAT_DIT_DEVW_COUNT];
     dev_weights_slots(dw, slots);
+    /* The pool always allocates the audio buffers, but they only hold valid
+     * weights when this forward loaded them.  Clear them otherwise so a
+     * caller cannot accidentally consume stale bytes. */
+    const int count = want_audio ? LCAT_DIT_DEVW_COUNT : LCAT_DIT_DEVW_BASE;
+    if (!want_audio) {
+        for (int i = LCAT_DIT_DEVW_BASE; i < LCAT_DIT_DEVW_COUNT; ++i)
+            *slots[i] = NULL;
+    }
     if (pool->resident.ready && layer >= 0 && layer < pool->resident.count) {
         /* M8p: no safetensors read, no H2D, no cudaMalloc in the step loop;
          * only the device butterfly writes the shared bf16 pool. */
         const lcat_dev_res_layer *r = &pool->resident.layers[layer];
         double t0 = g_dit_prof ? dit_now_ms() : 0.0;
-        for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+        for (int i = 0; i < count; ++i) {
             if (!lcat_cuda_convrot_dequantize_bf16_into(
                     (const int8_t *)r->q[i], r->sc[i], r->rows[i], r->cols[i],
                     1, *slots[i])) {
@@ -575,7 +620,7 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
         if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
         return 1;
     }
-    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+    for (int i = 0; i < count; ++i) {
         snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
         if (!load_dev_weight_bf16_into(h, name, pool->d_q, pool->d_sc,
                                        pool->q_cap, pool->sc_cap,
@@ -1439,6 +1484,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             const lcat_f32_tensor *audio,
                             const lcat_f32_tensor *audio_null,
                             float audio_strength,
+                            const float *d_audio, const float *d_audio_null,
                             const float *speaker_masks, int num_speakers,
                             int mask_speakers,
                             float sigma, const lcat_sol_attn_options *sol,
@@ -1447,6 +1493,11 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
+    /* M10: whether this block runs the audio chain at all.  Decided once here
+     * because it also gates whether the audio ConvRot matrices are brought to
+     * the device. */
+    const int has_audio = audio && audio->data && frames > 0 &&
+                          noise_len == frames * frame_tokens;
 #define LOAD(suffix, var, tr) do {                                          \
         snprintf(name, sizeof(name), "%s%s", prefix, (suffix));             \
         if (!load_f32(h, name, &(var), error, size, (tr))) goto cleanup;    \
@@ -1503,10 +1554,11 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             char werr[512] = {0};
             int loaded = 0;
             if (wpool && wpool->ready) {
-                loaded = dev_weights_load_into(h, layer, wpool, &devw,
+                loaded = dev_weights_load_into(h, layer, has_audio, wpool, &devw,
                                                werr, sizeof(werr));
             } else {
-                loaded = dev_weights_load(h, layer, &devw, werr, sizeof(werr));
+                loaded = dev_weights_load(h, layer, has_audio, &devw, werr,
+                                          sizeof(werr));
                 if (loaded) devw_owned = 1;
             }
             if (loaded) {
@@ -1861,11 +1913,15 @@ self_done:
         /* M8e: the whole chain fits on the device, so try it first and fall
          * through to the host path only if it reports failure. */
         double cross0 = g_dit_fine ? dit_now_ms() : 0.0;
-        /* M8s: only keep the activation resident past cross-attention when the
-         * audio block will not need it on the host. */
-        int has_audio = audio && audio->data && frames > 0 &&
-                        noise_len == frames * frame_tokens;
-        act.keep = allow_handoff && !has_audio;
+        /* M10: the audio block can now consume the resident activation, so the
+         * two PCIe hops that used to bracket it (D2H after cross-attention,
+         * H2D again for the FFN) are gone.  The handoff is only safe when the
+         * device audio chain will actually run -- otherwise the host block
+         * would read a stale x_noise. */
+        const int audio_dev_ready = has_audio && allow_handoff && d_audio &&
+            dit_dev_enabled() && devw_ok && devw.aq && devw.akv &&
+            devw.ap && devw.am;
+        act.keep = allow_handoff && (!has_audio || audio_dev_ready);
         int cross_ok = dit_dev_enabled() &&
             cross_attn_dev(x_noise, context, &n3g, &n3b, &cqw, &cqb, &ckw, &ckb,
                            &cvw, &cvb, &cow, &cob, &cqn, &ckn, lora, layer,
@@ -1917,16 +1973,80 @@ self_done:
         dump_dit("noise_after_cross", x_noise);
 
         /* H4: per-frame audio cross-attention + audio_modulation, applied
-         * after the text cross-attention residual and before the FFN. */
+         * after the text cross-attention residual and before the FFN.
+         *
+         * M10: this used to be the most expensive line item in the block.  It
+         * ran on the host, so cross-attention had to hand the activation back
+         * and the FFN had to take it up again, and inside it re-read ~184 MB
+         * of ConvRot weights per block per step.  With the audio matrices
+         * resident and the chain on the device it costs neither. */
 cross_done:
         if (1) {
             double t_audio0 = g_dit_fine ? dit_now_ms() : 0.0;
-            if (audio && audio->data && frames > 0 && noise_len == frames * frame_tokens) {
-                if (!lcat_dit_audio_block(h, layer, x_noise, audio, audio_null,
-                                          audio_strength,
-                                          attn_map.data ? &attn_map : NULL,
-                                          frames, num_speakers, e_noise,
-                                          error, size)) goto cleanup;
+            if (has_audio) {
+                int audio_done = 0;
+                if (audio_dev_ready && act.ptr) {
+                    lcat_dit_audio_dev_w aw = { devw.aq, devw.akv, devw.ap,
+                                                devw.am };
+                    const int ntok = (int)audio->shape[1];
+                    float *d_qpos = NULL, *d_kpos = NULL;
+                    /* The time embedding is still a host pointer here; the
+                     * audio chain needs it as the input of its first SiLU. */
+                    float *d_e = lcat_cuda_dev_alloc(LCAT_DIT_ADALN);
+                    int pos_ok = d_e &&
+                                 lcat_cuda_dev_upload(d_e, e_noise,
+                                                      LCAT_DIT_ADALN);
+                    if (!pos_ok)
+                        failf(error, size, "L%d audio e512 upload: %s", layer,
+                              lcat_cuda_last_error());
+                    if (pos_ok && attn_map.data) {
+                        float *q_pos = NULL, *k_pos = NULL;
+                        pos_ok = lcat_dit_speaker_positions(&attn_map, ntok,
+                                                            num_speakers,
+                                                            &q_pos, &k_pos,
+                                                            error, size);
+                        if (pos_ok) {
+                            d_qpos = lcat_cuda_dev_alloc((size_t)frames *
+                                                         frame_tokens);
+                            d_kpos = lcat_cuda_dev_alloc((size_t)ntok);
+                            pos_ok = d_qpos && d_kpos &&
+                                lcat_cuda_dev_upload(d_qpos, q_pos,
+                                        (size_t)frames * frame_tokens) &&
+                                lcat_cuda_dev_upload(d_kpos, k_pos, (size_t)ntok);
+                            if (!pos_ok)
+                                failf(error, size, "L%d audio rope upload: %s",
+                                      layer, lcat_cuda_last_error());
+                        }
+                        free(q_pos); free(k_pos);
+                    }
+                    if (pos_ok)
+                        audio_done = lcat_dit_audio_block_dev(
+                            h, layer, &aw, act.ptr, (int)noise_len, frames,
+                            frame_tokens, d_audio, d_audio_null, ntok,
+                            audio_strength, d_e, d_qpos, d_kpos,
+                            error, size);
+                    lcat_cuda_dev_free(d_qpos);
+                    lcat_cuda_dev_free(d_kpos);
+                    lcat_cuda_dev_free(d_e);
+                }
+                if (!audio_done) {
+                    /* The device chain is all-or-nothing: it either ran on the
+                     * resident activation or it did not touch it.  A partial
+                     * run cannot be replayed on the host without applying the
+                     * gated residual twice, so once the activation was kept
+                     * for it this is fatal rather than a silent fallback. */
+                    if (act.ptr && audio_dev_ready) {
+                        if (!error[0])
+                            failf(error, size, "L%d audio dev failed: %s", layer,
+                                  lcat_cuda_last_error());
+                        goto cleanup;
+                    }
+                    if (!lcat_dit_audio_block(h, layer, x_noise, audio,
+                                              audio_null, audio_strength,
+                                              attn_map.data ? &attn_map : NULL,
+                                              frames, num_speakers, e_noise,
+                                              error, size)) goto cleanup;
+                }
                 dump_dit("noise_after_audio", x_noise);
             }
             if (g_dit_fine) g_dit_audio_ms += dit_now_ms() - t_audio0;
@@ -2152,6 +2272,9 @@ int lcat_dit_forward(const char *model_path,
     float audio_strength = opts && opts->audio_strength > 0.0f ? opts->audio_strength : 1.0f;
     lcat_f32_tensor projected = {0}, projected_null = {0};
     lcat_f32_tensor audio = {0}, audio_null = {0};
+    /* M10: one device copy of the audio tokens, shared by all 48 blocks. */
+    float *audio_dev_buf = NULL, *audio_null_dev_buf = NULL;
+    const float *audio_dev = NULL, *audio_null_dev = NULL;
     lcat_st_header h;
     lcat_dev_wpool wpool = {0};
     memset(&h, 0, sizeof(h));
@@ -2255,11 +2378,33 @@ int lcat_dit_forward(const char *model_path,
 
     if (!lcat_st_open(model_path, &h, error, error_size)) goto cleanup;
 
+    /* M10: the audio tokens are constant across blocks, so they cross PCIe
+     * once per forward instead of once per block per frame. */
+    if (audio.data) {
+        size_t n = 1;
+        for (int d = 0; d < audio.ndim; ++d) n *= (size_t)audio.shape[d];
+        audio_dev_buf = lcat_cuda_dev_alloc(n);
+        if (audio_dev_buf && lcat_cuda_dev_upload(audio_dev_buf, audio.data, n))
+            audio_dev = audio_dev_buf;
+        else { lcat_cuda_dev_free(audio_dev_buf); audio_dev_buf = NULL; }
+        if (audio_null.data) {
+            audio_null_dev_buf = lcat_cuda_dev_alloc(n);
+            if (audio_null_dev_buf &&
+                lcat_cuda_dev_upload(audio_null_dev_buf, audio_null.data, n))
+                audio_null_dev = audio_null_dev_buf;
+            else {
+                lcat_cuda_dev_free(audio_null_dev_buf);
+                audio_null_dev_buf = NULL;
+            }
+        }
+    }
+
     /* M8k: allocate one staging pool for the whole forward.  A failure is
      * benign: the per-layer M8j path remains available. */
     {
         char wperr[512] = {0};
-        if (!dev_wpool_init(&h, num_layers, &wpool, wperr, sizeof(wperr))) {
+        if (!dev_wpool_init(&h, num_layers, audio.data != NULL, &wpool,
+                            wperr, sizeof(wperr))) {
             const char *prof = getenv("LCAT_DIT_PROF");
             if (prof && *prof && *prof != '0')
                 fprintf(stderr, "dit-prof weight pool disabled: %s\n", wperr);
@@ -2471,6 +2616,7 @@ int lcat_dit_forward(const char *model_path,
                               audio.data ? &audio : NULL,
                               audio_null.data ? &audio_null : NULL,
                               audio_strength,
+                              audio_dev, audio_null_dev,
                               opts && opts->speaker_masks ? opts->speaker_masks : NULL,
                               speakers, mask_speakers, timestep,
                               opts ? opts->sol_attn : NULL,
@@ -2564,6 +2710,7 @@ int lcat_dit_forward(const char *model_path,
     lcat_f32_free(&x_cond); lcat_f32_free(&x_noise);
     lcat_f32_free(&projected); lcat_f32_free(&projected_null);
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
+    lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
     dev_wpool_free(&wpool);
@@ -2581,6 +2728,7 @@ cleanup:
     lcat_f32_free(&hada); lcat_f32_free(&hout);
     lcat_f32_free(&projected); lcat_f32_free(&projected_null);
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
+    lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
     dev_wpool_free(&wpool);

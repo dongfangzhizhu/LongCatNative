@@ -182,6 +182,13 @@ int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
                           int dim) {
     (void)q; (void)pos; (void)rows; (void)heads; (void)dim; return 0;
 }
+int lcat_cuda_dev_split_kv(const float *kv, float *k, float *v,
+                           int64_t rows, int64_t half) {
+    (void)kv; (void)k; (void)v; (void)rows; (void)half; return 0;
+}
+int lcat_cuda_dev_lerp(float *dst, const float *src, float t, int64_t n) {
+    (void)dst; (void)src; (void)t; (void)n; return 0;
+}
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     (void)a; (void)b; (void)out; return 0;

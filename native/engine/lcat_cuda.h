@@ -175,6 +175,12 @@ int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
  * by the audio cross-attention (replaces a 25 MB/frame cos/sin upload). */
 int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
                           int dim);
+/* M10: gather the two halves of a fused [rows, 2*half] k|v projection into
+ * separate contiguous [rows, half] operands. */
+int lcat_cuda_dev_split_kv(const float *kv, float *k, float *v,
+                           int64_t rows, int64_t half);
+/* M10: dst += t * (src - dst), the reference's `y[1].lerp_(y[0], t)`. */
+int lcat_cuda_dev_lerp(float *dst, const float *src, float t, int64_t n);
 /* Elementwise gated GELU: out = gelu_tanh(a) * b. */
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out);

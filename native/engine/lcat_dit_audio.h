@@ -79,6 +79,44 @@ int lcat_dit_audio_block(const lcat_st_header *h, int layer,
                          const float *e512,
                          char *error, size_t error_size);
 
+/* M10: device-resident audio block.
+ *
+ * The host version above was the single largest cost in a real avatar
+ * segment -- 170 ms per block against 18 ms of self-attention -- because it
+ * re-read and CPU-dequantised ~184 MB of ConvRot weights per block per
+ * sampling step, ran its four linears through the F32 CUDA-core matmul and
+ * its cross-attention through the F32 attention kernel, and forced the noise
+ * activation off the device twice per block.  This entry point takes the same
+ * inputs with every operand already on the device and runs the whole chain
+ * there: the four linears go through the bf16 tensor-core GEMM, the attention
+ * through lcat_cuda_attention_tc_dev, and the RoPE through a position vector
+ * instead of uploaded cos/sin tables.
+ *
+ * Weights: `w` holds the four ConvRot matrices as device bf16 in the
+ * transposed [in,out] layout that lcat_cuda_dev_linear_wbf16 expects.  The
+ * small tensors (biases, RMSNorm gains, norm_x affine) are still read from
+ * `h` for `blocks.Layer` and uploaded once per call -- 148 KB, against the
+ * 184 MB of ConvRot payload the host path streamed.
+ *
+ * `d_audio`/`d_audio_null` are [frames,tokens,768]; `d_qpos` is [frames*hw] and
+ * `d_kpos` is [tokens]; both may be NULL.  `d_x` is [frames*hw,4096] and is
+ * updated in place. */
+typedef struct {
+    const void *q_w;     /* bf16 [4096,4096]   q_linear.weight   */
+    const void *kv_w;    /* bf16 [768,8192]    kv_linear.weight  */
+    const void *proj_w;  /* bf16 [4096,4096]   proj.weight       */
+    const void *mod_w;   /* bf16 [512,12288]   audio_modulation  */
+} lcat_dit_audio_dev_w;
+
+int lcat_dit_audio_block_dev(const lcat_st_header *h, int layer,
+                             const lcat_dit_audio_dev_w *w,
+                             float *d_x, int noise_len, int frames, int hw,
+                             const float *d_audio, const float *d_audio_null,
+                             int tokens, float strength,
+                             const float *d_e512,
+                             const float *d_qpos, const float *d_kpos,
+                             char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

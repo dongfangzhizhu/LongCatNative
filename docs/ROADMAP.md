@@ -105,6 +105,10 @@
 - [x] M9 对齐收口（真实 Wan2.1 `Encoder3d` 编码参考帧作 `cond_latents` /
       `LongCatCache` 等价缓存 + int8·int4 存储精度 / `video_frame_offset`
       音频窗口偏移；`lcat_vae_encoder_test` cos 1.000000000）
+- [x] M10 音频块设备化（四张 audio ConvRot 矩阵进常驻池 / 逐帧
+      `q→RoPE→cross→proj→modulated_norm→gate` 全设备化 / 激活接力两跳压成一跳；
+      audio 桶 170.0 ms → 6.3 ms，单层 283 ms → 107 ms；顺带修复 staging pool
+      槽位用裸 `cudaFree` 释放导致池表重复分配的既有缺陷）
 
 对应逐任务验证记录与剩余质量缺口见 `plan.md`；发布说明与验收清单见
 `docs/RELEASE_NOTES.md`。
@@ -123,11 +127,21 @@
 | norm（LN+adaLN） | 332.4 ms | 0.0 ms |
 | PCIe/层 | 4241 MB | 1200 MB |
 
-剩余数量级收益只有两条路，都需要新 kernel：手写 flash attention
-（self 仍占 77%，当前实现已触 HBM 带宽上限）、audio block 设备化
-（把激活接力从两跳压到一跳）。诊断开关：`LCAT_DIT_PROF=1`、
-`LCAT_DIT_FINE=1`（分桶）、`LCAT_XFER_STAT=1`（PCIe 字节/带宽）、
-`LCAT_DIT_WRES_MARGIN_MB`（常驻显存预留，默认 8000）。
+M10 之后 audio 桶不再是大头。下表是 `lcat_k5_test` 模式 1（真实 48 层权重、
+2 层常驻）的分桶，几何很小，因此音频块的算术几乎可以忽略——**它的耗时本来就
+是权重搬运**（每 block 每步约 184 MB ConvRot），所以这个收益与分辨率无关：
+
+| 桶 | M9 | M10 |
+|---|---:|---:|
+| audio | 170.0 ms | **6.3 ms** |
+| 单层 total | 283 ms | **107 ms** |
+
+剩余数量级收益只剩一条路：手写 flash attention（把 S 留在片上）。self-attn 在
+参考几何下仍占 77%，而 `lcat_attn_bench` 实测 `seq=8192/kseq=8256` 的
+27.9 ms 只有 4090 bf16 峰值的约 24%，说明瓶颈在 `S` 反复落 HBM 而非算力。
+诊断开关：`LCAT_DIT_PROF=1`、`LCAT_DIT_FINE=1`（分桶）、
+`LCAT_XFER_STAT=1`（PCIe 字节/带宽）、`LCAT_DIT_WRES_MARGIN_MB`
+（常驻显存预留，默认 8000）。
 
 ## M2 对齐现状（2026-11-27 收敛）
 

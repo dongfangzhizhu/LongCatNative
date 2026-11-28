@@ -89,6 +89,8 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | M8b 注意力核 | 4096 token 单层 compute 10.0 s → 1.64 s（6.1×）；GPU/CPU 对齐 PASS，H6 cosine 0.999999988 不变 |
 | M9 VAE encoder | 三例 golden（t=1 / t=13 / t=5，含非方形）max 3.4e-06、rms 4.4e-07、cos 1.000000000；CUDA 与 CPU 双路径均通过 |
 | M9 条件帧缓存 | F32 缓存跨步复用 max abs diff = 0；int8 存储相对 rms 0.0016、int4 0.0067 |
+| M10 设备音频块 | 设备链 vs 主机参考链 cos 0.999999445（max 2.6e-04、rms 1.5e-05）；设备 1-D RoPE vs 主机 cos/sin 表 max 5.96e-08 |
+| M10 音频块耗时 | audio 桶 170.0 ms → 6.3 ms（约 27×）；单层 283 ms → 107 ms（2.6×），激活接力两跳压成一跳 |
 
 ## 5. 平台与集成验证
 
@@ -154,6 +156,31 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 新增 ABI 字段（additive）：`video_frame_offset`、`longcat_cache`、
 `longcat_cache_dtype`，`.NET` 侧对应 `VideoFrameOffset` / `LongCatCache` /
 `LongCatCacheDtype`。
+
+### 5.3 音频块设备化（M10）
+
+M8s 分桶里 audio 是最大单项（单层 170 ms / 283 ms），但几乎不花在算术上：每个
+block、每个采样步都要重新读约 184 MB 的 ConvRot 权重并在 CPU 上反量化+转置，
+同时因为有音频时激活必须在 cross-attn 后落回主机、FFN 再抬上去，每 block 多
+两次 25 MB 级 PCIe 往返。
+
+1. **全设备音频链**。`lcat_dit_audio_block_dev()` 逐帧跑
+   `LayerNorm → q_linear → q_norm → 1-D RoPE → 交叉注意力 → proj →
+   LayerNorm(无 affine) → audio_modulation(scale/shift) → gated_residual`，
+   激活原地更新，不再离开显存。新增 `lcat_cuda_dev_split_kv`（`kv_linear` 的
+   `chunk(2,-1)`）与 `lcat_cuda_dev_lerp`（`y[1].lerp_(y[0], strength)`）。
+2. **四张 audio 矩阵进常驻池**。常驻槽位由 11 增至 15，仅在本次前向带音频时
+   计入预算，因此纯视频路径不多付显存。
+3. **激活接力两跳压成一跳**。`act.keep` 改为 `allow_handoff &&
+   (!has_audio || audio_dev_ready)`；设备链一旦接手，中途失败即为致命错误，
+   避免主机侧把 gated residual 叠加两次。
+4. **修掉既有 RoPE 缺陷**。主机侧 `apply_1d_rope` 把同一个交错数组同时填进
+   cos 与 sin 表，正弦槽里是余弦，旋转退化成剪切；修正后独立探针最大误差
+   7.07e-01 → 5.96e-08。
+5. **修掉 staging pool 所有权错配（M8k 遗留）**。池化分配的 15 个 bf16 槽位
+   原先用裸 `cudaFree` 释放，池表留下 `in_use=1` 的僵尸条目；`cudaMalloc` 把
+   同一地址再分配一次后，`dev_pool_enforce_cap` 会 `cudaFree` 掉仍在使用的块。
+   现按所有权区分释放路径，并让池在新建条目时丢弃同指针的陈旧记录。
 
 ## 6. 已知边界与未收敛项（非验收通过项）
 

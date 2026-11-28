@@ -127,6 +127,210 @@ int main(int argc, char **argv) {
     free(qpos_ref); free(kpos_ref); free(q_pos); free(k_pos);
     free(masks);
 
+    /* --- M10 probe: device 1-D RoPE vs the host cos/sin table ------------ */
+    {
+        const int rows = 8, heads = 32, dim = 128;
+        const size_t n = (size_t)rows * heads * dim;
+        float *q0 = (float *)malloc(n * sizeof(float));
+        float *pos = (float *)malloc(rows * sizeof(float));
+        for (size_t i = 0; i < n; ++i)
+            q0[i] = 0.5f * (float)((int)((i * 41) % 211) - 105) / 105.0f;
+        for (int r = 0; r < rows; ++r) pos[r] = (float)(r * 3) + 0.5f;
+        float *cs = (float *)malloc(n * sizeof(float));
+        float *sn = (float *)malloc(n * sizeof(float));
+        for (int r = 0; r < rows; ++r) {
+            float cv[128], sv[128];
+            for (int j = 0; j < dim / 2; ++j) {
+                double omega = 1.0 / pow(10000.0, (double)(2 * j) / (double)dim);
+                double angle = (double)pos[r] * omega;
+                cv[2 * j] = cv[2 * j + 1] = cosf((float)angle);
+                sv[2 * j] = sv[2 * j + 1] = sinf((float)angle);
+            }
+            for (int h = 0; h < heads; ++h) {
+                memcpy(cs + ((size_t)r * heads + h) * dim, cv,
+                       dim * sizeof(float));
+                memcpy(sn + ((size_t)r * heads + h) * dim, sv,
+                       dim * sizeof(float));
+            }
+        }
+        lcat_f32_tensor qh = {0};
+        qh.ndim = 3; qh.shape[0] = rows; qh.shape[1] = heads; qh.shape[2] = dim;
+        qh.data = (float *)malloc(n * sizeof(float));
+        memcpy(qh.data, q0, n * sizeof(float));
+        int okh = lcat_cuda_apply_rope_f32(&qh, NULL, cs, sn);
+        float *dq = lcat_cuda_dev_alloc(n);
+        float *dp = lcat_cuda_dev_alloc((size_t)rows);
+        float *qd = (float *)malloc(n * sizeof(float));
+        int okd = okh && dq && dp && qd &&
+            lcat_cuda_dev_upload(dq, q0, n) &&
+            lcat_cuda_dev_upload(dp, pos, (size_t)rows) &&
+            lcat_cuda_dev_rope_1d(dq, dp, rows, heads, dim) &&
+            lcat_cuda_dev_download(qd, dq, n);
+        if (!okd) {
+            printf("FAIL rope probe: %s\n", lcat_cuda_last_error()); pass = 0;
+        } else if (!compare("rope dev vs host", qd, qh.data, n, 1e-5)) {
+            pass = 0;
+            for (int j = 0; j < 6; ++j)
+                printf("    j=%d host=%.7f dev=%.7f\n", j, qh.data[2 * j],
+                       qd[2 * j]);
+        }
+        lcat_cuda_dev_free(dq); lcat_cuda_dev_free(dp);
+        free(q0); free(pos); free(cs); free(sn); free(qd);
+        lcat_f32_free(&qh);
+    }
+
+    /* --- M10: device audio block against the host reference chain -------- */
+    /* The device chain replaces the F32 CUDA-core GEMMs with the bf16
+     * tensor-core ones and the F32 attention kernel with the tiled tensor-core
+     * one, so the two are not bit-identical by construction.  What has to hold
+     * is that they compute the same function: this compares them on identical
+     * inputs, with speaker RoPE active, which is the branch the real pipeline
+     * takes. */
+    {
+        lcat_st_header sh;
+        memset(&sh, 0, sizeof(sh));
+        if (!lcat_st_open(model, &sh, error, sizeof(error))) {
+            printf("FAIL st_open: %s\n", error); pass = 0;
+        } else {
+            const int frames = 2, hw = 4, tokens = 64, speakers = 2;
+            const size_t D = 4096;
+            const char *wnames[4] = {
+                "blocks.0.audio_cross_attn.q_linear.weight",
+                "blocks.0.audio_cross_attn.kv_linear.weight",
+                "blocks.0.audio_cross_attn.proj.weight",
+                "blocks.0.audio_modulation.1.weight"
+            };
+            void *dw[4] = {NULL, NULL, NULL, NULL};
+            int wok = 1;
+            for (int i = 0; i < 4 && wok; ++i) {
+                const lcat_st_tensor *t = lcat_st_find(&sh, wnames[i]);
+                char sname[512], local[512];
+                size_t nl = strlen(wnames[i]);
+                if (nl > 7 && !strcmp(wnames[i] + nl - 7, ".weight")) nl -= 7;
+                snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl,
+                         wnames[i]);
+                uint8_t *q8 = NULL, *sc = NULL;
+                size_t qn = 0, sn = 0;
+                if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2 ||
+                    !lcat_st_read_bytes(&sh, wnames[i], &q8, &qn, local,
+                                        sizeof(local)) ||
+                    !lcat_st_read_bytes(&sh, sname, &sc, &sn, local,
+                                        sizeof(local))) {
+                    printf("FAIL %s: %s\n", wnames[i], local);
+                    wok = 0;
+                } else if (!lcat_cuda_convrot_dequantize_bf16(
+                               (const int8_t *)q8, (const float *)sc,
+                               t->shape[0], t->shape[1], 1, &dw[i])) {
+                    printf("FAIL %s: dequant: %s\n", wnames[i],
+                           lcat_cuda_last_error());
+                    wok = 0;
+                }
+                free(q8); free(sc);
+            }
+            if (wok) {
+                const size_t xrows = (size_t)frames * hw;
+                const size_t xn = xrows * D;
+                const size_t an = (size_t)frames * tokens * 768;
+                float *x_seed = (float *)malloc(xn * sizeof(float));
+                float *a_host = (float *)malloc(an * sizeof(float));
+                float *e512 = (float *)malloc(512 * sizeof(float));
+                float *amap = (float *)malloc(3 * xrows * sizeof(float));
+                int data_ok = x_seed && a_host && e512 && amap;
+                for (size_t i = 0; data_ok && i < xn; ++i)
+                    x_seed[i] = 0.02f * (float)((int)((i * 37) % 401) - 200) / 200.0f;
+                for (size_t i = 0; data_ok && i < an; ++i)
+                    a_host[i] = 0.3f * (float)((int)((i * 53) % 199) - 99) / 99.0f;
+                for (int i = 0; data_ok && i < 512; ++i)
+                    e512[i] = 0.1f * (float)((i * 29) % 31 - 15) / 15.0f;
+                /* A non-degenerate map so speaker_positions produces a mix of
+                 * the three RoPE position slots instead of one constant. */
+                for (size_t i = 0; data_ok && i < 3 * xrows; ++i)
+                    amap[i] = (float)((int)((i * 71) % 97)) / 97.0f;
+
+                lcat_f32_tensor amap_t = {0};
+                amap_t.ndim = 2; amap_t.shape[0] = 3;
+                amap_t.shape[1] = (int64_t)xrows; amap_t.data = amap;
+                float *qp = NULL, *kp = NULL;
+                if (!data_ok ||
+                    !lcat_dit_speaker_positions(&amap_t, tokens, speakers,
+                                                &qp, &kp, error, sizeof(error))) {
+                    printf("FAIL audio block fixture: %s\n", error); pass = 0;
+                } else {
+                    lcat_f32_tensor xt = {0}, at = {0};
+                    xt.ndim = 2; xt.shape[0] = (int64_t)xrows;
+                    xt.shape[1] = (int64_t)D;
+                    xt.data = (float *)malloc(xn * sizeof(float));
+                    at.ndim = 3; at.shape[0] = frames;
+                    at.shape[1] = tokens; at.shape[2] = 768;
+                    at.data = a_host;
+                    if (!xt.data) {
+                        printf("FAIL audio block OOM\n"); pass = 0;
+                    } else {
+                        memcpy(xt.data, x_seed, xn * sizeof(float));
+                        if (!lcat_dit_audio_block(&sh, 0, &xt, &at, NULL, 1.0f,
+                                                  &amap_t, frames, speakers, e512,
+                                                  error, sizeof(error))) {
+                            printf("FAIL host audio block: %s\n", error);
+                            pass = 0;
+                        } else {
+                            lcat_dit_audio_dev_w aw;
+                            aw.q_w = dw[0]; aw.kv_w = dw[1];
+                            aw.proj_w = dw[2]; aw.mod_w = dw[3];
+                            float *d_x = lcat_cuda_dev_alloc(xn);
+                            float *d_a = lcat_cuda_dev_alloc(an);
+                            float *d_e = lcat_cuda_dev_alloc(512);
+                            float *d_qp = lcat_cuda_dev_alloc(xrows);
+                            float *d_kp = lcat_cuda_dev_alloc((size_t)tokens);
+                            float *x_dev = (float *)malloc(xn * sizeof(float));
+                            int dok = d_x && d_a && d_e && d_qp && d_kp && x_dev &&
+                                lcat_cuda_dev_upload(d_x, x_seed, xn) &&
+                                lcat_cuda_dev_upload(d_a, a_host, an) &&
+                                lcat_cuda_dev_upload(d_e, e512, 512) &&
+                                lcat_cuda_dev_upload(d_qp, qp, xrows) &&
+                                lcat_cuda_dev_upload(d_kp, kp, (size_t)tokens) &&
+                                lcat_dit_audio_block_dev(&sh, 0, &aw, d_x,
+                                                         (int)xrows, frames, hw,
+                                                         d_a, NULL, tokens, 1.0f,
+                                                         d_e, d_qp, d_kp,
+                                                         error, sizeof(error)) &&
+                                lcat_cuda_dev_download(x_dev, d_x, xn);
+                            if (!dok) {
+                                printf("FAIL device audio block: %s\n",
+                                       error[0] ? error : lcat_cuda_last_error());
+                                pass = 0;
+                            } else {
+                                double dot = 0.0, na = 0.0, nb = 0.0;
+                                for (size_t i = 0; i < xn; ++i) {
+                                    dot += (double)x_dev[i] * xt.data[i];
+                                    na += (double)x_dev[i] * x_dev[i];
+                                    nb += (double)xt.data[i] * xt.data[i];
+                                }
+                                printf("  audio block cos=%.9f  dev_rms=%.5f "
+                                       "host_rms=%.5f\n",
+                                       dot / sqrt(na * nb), sqrt(na / xn),
+                                       sqrt(nb / xn));
+                                if (dot / sqrt(na * nb) < 0.99999) pass = 0;
+                                if (!compare("audio block dev", x_dev,
+                                             xt.data, xn, 1e-3)) {
+                                    pass = 0;
+                                }
+                            }
+                            free(x_dev);
+                            lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_a);
+                            lcat_cuda_dev_free(d_e); lcat_cuda_dev_free(d_qp);
+                            lcat_cuda_dev_free(d_kp);
+                        }
+                    }
+                    lcat_f32_free(&xt);
+                }
+                free(qp); free(kp);
+                free(x_seed); free(a_host); free(e512); free(amap);
+            }
+            for (int i = 0; i < 4; ++i) lcat_cuda_free_device((float *)dw[i]);
+            lcat_st_close(&sh);
+        }
+    }
+
     /* --- end-to-end DiT with audio + null guidance + speaker masks ------- */
     /* T=2 frames of 2x2, one cond frame + one noise frame -> hw=1, n=1. */
     lcat_f32_tensor x = {0}, cond = {0}, context = {0};

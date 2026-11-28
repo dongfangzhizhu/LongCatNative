@@ -140,6 +140,20 @@ int lcat_speaker_masks_build(const unsigned char *mask1,
                              const unsigned char *mask2,
                              int grid_w, int grid_h, float *out,
                              char *error, size_t error_size);
+/* L4b: same as above for 2..3 speakers. `masks[i]` is the binary mask of
+ * speaker i+1 and may be NULL, in which case ComfyUI's default region for that
+ * slot is synthesised (see lcat_speaker_masks_default). Row `n` is the
+ * background: every cell no speaker claims. */
+int lcat_speaker_masks_build_n(const unsigned char *const *masks, int n,
+                               int grid_w, int grid_h, float *out,
+                               char *error, size_t error_size);
+/* L4b: fill `out` (grid_w*grid_h bytes, 0 or 255) with the default region for
+ * speaker `index` of `n`. nodes_wan.py uses the left/right halves inset by 10%
+ * when no SAM3 boxes are supplied; the third slot (an extension of the
+ * reference graph, which requires an explicit mask there) uses the vertical
+ * thirds so all three speakers stay disjoint. */
+void lcat_speaker_masks_default(unsigned char *out, int grid_w, int grid_h,
+                                int index, int n);
 
 /* --- pipeline planner (lcat_pipeline.c) -------------------------------- */
 /* Build the deterministic stage plan for a request. Sets width/height on

@@ -91,13 +91,28 @@
       <div class="hint">模式 4 的人脸关键点、BiSeNet jaw 掩码与 SD-VAE 底片 latent 由外部预处理生成（work/reference_l5c.py）；原生引擎校验并消费该缓存，完成 Lanczos4 缩放与掩码粘贴。</div>
     </details>
 
+    <details class="accordion" open>
+      <summary>提示词（对齐 Gradio：留空则沿用工作流内置描述）</summary>
+      <label class="lbl" for="prompt">正向提示词 Positive Prompt</label>
+      <textarea id="prompt" rows="4" placeholder="描述画面内容、人物动作与场景，例如：一位女主播端坐在演播室，正对镜头播音，中近景固定机位…（留空使用当前工作流内置提示词）"></textarea>
+      <div class="hint">反向提示词不在此暴露：参考工作流以 cfg=1 采样，无条件分支根本不会被求值，负向提示词对结果没有任何影响。</div>
+    </details>
+
     <details class="accordion">
-      <summary>双人对话模式（仅模式 1/2/3 适用）</summary>
-      <label><input type="checkbox" id="dual" /> 启用双人模式（需两个音频和两张 SAM3 文本掩码）</label>
+      <summary>多人对话模式（仅模式 1/2/3 适用）</summary>
+      <label><input type="checkbox" id="dual" /> 启用多人模式（2~3 个音频 + 可选 SAM3 掩码）</label>
       <div class="drop small" id="dropAudio2"><input type="file" id="fileAudio2" accept="audio/*" hidden /><span id="audio2Name">点击上传第二人语音</span></div>
-      <div class="drop small" id="dropMask1"><input type="file" id="fileMask1" accept="image/*" hidden /><span id="mask1Name">点击上传说话人 1 掩码（SAM3 外部生成）</span></div>
-      <div class="drop small" id="dropMask2"><input type="file" id="fileMask2" accept="image/*" hidden /><span id="mask2Name">点击上传说话人 2 掩码（SAM3 外部生成）</span></div>
-      <div class="hint">SAM3 文本提示分割在外部 ComfyUI 预生成；原生引擎只读取、二值化并缩放到 (height/16, width/16) 后送入音频交叉注意力。</div>
+      <div class="drop small" id="dropAudio3"><input type="file" id="fileAudio3" accept="audio/*" hidden /><span id="audio3Name">点击上传第三人语音（可选）</span></div>
+      <div class="drop small" id="dropMask1"><input type="file" id="fileMask1" accept="image/*" hidden /><span id="mask1Name">点击上传说话人 1 掩码（SAM3 外部生成，可留空）</span></div>
+      <div class="drop small" id="dropMask2"><input type="file" id="fileMask2" accept="image/*" hidden /><span id="mask2Name">点击上传说话人 2 掩码（SAM3 外部生成，可留空）</span></div>
+      <div class="drop small" id="dropMask3"><input type="file" id="fileMask3" accept="image/*" hidden /><span id="mask3Name">点击上传说话人 3 掩码（SAM3 外部生成，可留空）</span></div>
+      <div class="row">
+        <div>
+          <label class="lbl" for="audioStrength">音频强度 audio_strength（1.0 = 训练行为，0 = 无声状态）</label>
+          <input type="number" id="audioStrength" value="1" min="0" max="10" step="0.05" />
+        </div>
+      </div>
+      <div class="hint">掩码留空时按参考实现 nodes_wan.py 的默认区域路由：两人取左右半幅各内缩 10%，三人取垂直三等分各内缩 10%。SAM3 文本提示分割在外部 ComfyUI 预生成，原生引擎只读取、二值化并缩放到 (height/16, width/16)。</div>
     </details>
 
     <div class="actions">

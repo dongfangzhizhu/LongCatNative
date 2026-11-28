@@ -9,8 +9,17 @@ public sealed class GenerateApiRequest
     public string? ImagePath { get; set; }
     public string? AudioPath { get; set; }
     public string? Audio2Path { get; set; }
+    public string? Audio3Path { get; set; }
     public string? Mask1Path { get; set; }
     public string? Mask2Path { get; set; }
+    public string? Mask3Path { get; set; }
+    /// <summary>Positive prompt. Empty keeps the checkpoint default.</summary>
+    public string? Prompt { get; set; }
+    /// <summary>1..3 speakers; audio3_path implies 3.</summary>
+    public int? Speakers { get; set; }
+    public double AudioStrength { get; set; } = 1.0;
+    public int RefFrameIndex { get; set; } = 10;
+    public int RefMaskFrameRange { get; set; }
     public string? BaseVideoPath { get; set; }
     public double BaseClipSec { get; set; } = 8.0;
     public int Width { get; set; } = 480;
@@ -32,7 +41,11 @@ public sealed class GenerateApiRequest
     public LcatGenerateRequest ToNative(string outputPath) => new()
     {
         Mode = Mode, ImagePath = ImagePath, AudioPath = AudioPath,
-        Audio2Path = Audio2Path, Mask1Path = Mask1Path, Mask2Path = Mask2Path,
+        Audio2Path = Audio2Path, Audio3Path = Audio3Path,
+        Mask1Path = Mask1Path, Mask2Path = Mask2Path, Mask3Path = Mask3Path,
+        Prompt = string.IsNullOrWhiteSpace(Prompt) ? null : Prompt.Trim(),
+        Speakers = Speakers, AudioStrength = AudioStrength,
+        RefFrameIndex = RefFrameIndex, RefMaskFrameRange = RefMaskFrameRange,
         BaseVideoPath = BaseVideoPath,
         BaseClipSec = BaseClipSec, Width = Width, Height = Height, Seed = Seed,
         Dual = Dual, UseBypassLora = UseBypassLora, EnableSrAfter = EnableSrAfter,

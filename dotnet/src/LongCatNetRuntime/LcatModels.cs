@@ -36,8 +36,21 @@ public sealed class LcatGenerateRequest
     public string? ImagePath { get; set; }
     public string? AudioPath { get; set; }
     public string? Audio2Path { get; set; }
+    public string? Audio3Path { get; set; }
     public string? Mask1Path { get; set; }
     public string? Mask2Path { get; set; }
+    public string? Mask3Path { get; set; }
+    /// <summary>Positive prompt for UMT5. Null keeps the checkpoint's built-in
+    /// description, exactly like webui_fast.py leaving the box empty.
+    /// The negative prompt of the Gradio UI is intentionally absent: the
+    /// reference workflow samples with cfg=1, so its unconditional branch is
+    /// never evaluated and a negative prompt cannot change the result.</summary>
+    public string? Prompt { get; set; }
+    /// <summary>1..3. Overrides <see cref="Dual"/>; audio3_path implies 3.</summary>
+    public int? Speakers { get; set; }
+    public double AudioStrength { get; set; } = 1.0;
+    public int RefFrameIndex { get; set; } = 10;
+    public int RefMaskFrameRange { get; set; }
     public string? BaseVideoPath { get; set; }
     /* L5c: external face preprocessing artifact (68pt + jaw mask + SD-VAE
      * base latents) produced by work/reference_l5c.py. */
@@ -78,13 +91,20 @@ public sealed class LcatGenerateRequest
             ["overlap_frames"] = OverlapFrames,
             ["sol_tau"] = SolTau,
             ["sol_start_percent"] = SolStartPercent,
+            ["audio_strength"] = AudioStrength,
+            ["ref_frame_index"] = RefFrameIndex,
+            ["ref_mask_frame_range"] = RefMaskFrameRange,
             ["dry_run"] = DryRun
         };
         if (ImagePath is not null) d["image_path"] = ImagePath;
         if (AudioPath is not null) d["audio_path"] = AudioPath;
         if (Audio2Path is not null) d["audio2_path"] = Audio2Path;
+        if (Audio3Path is not null) d["audio3_path"] = Audio3Path;
         if (Mask1Path is not null) d["mask_1_path"] = Mask1Path;
         if (Mask2Path is not null) d["mask_2_path"] = Mask2Path;
+        if (Mask3Path is not null) d["mask_3_path"] = Mask3Path;
+        if (Prompt is not null) d["prompt"] = Prompt;
+        if (Speakers is int sp) d["speakers"] = sp;
         if (BaseVideoPath is not null) d["base_video_path"] = BaseVideoPath;
         if (FaceCachePath is not null) d["face_cache_path"] = FaceCachePath;
         if (OutputPath is not null) d["output_path"] = OutputPath;

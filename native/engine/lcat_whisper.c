@@ -541,6 +541,179 @@ cleanup:
 /* I2: Whisper hidden states -> MultiTalk audio conditioning features        */
 /* ------------------------------------------------------------------------ */
 
+/* nodes_wan.py: four 8-layer means plus the last captured layer, resampled
+ * from 50 Hz to 25 Hz with F.interpolate(align_corners=True).  Writes 5 planes
+ * of `dst_frames` x WH_DIM into `dst` with an explicit plane stride so several
+ * windows can be concatenated along the time axis in one buffer. */
+static int planes_from_layers(const lcat_f32_tensor *all_layers, int layers,
+                              float *dst, int dst_offset, int dst_frames,
+                              char *error, size_t size) {
+    const int resampled = WH_TOKENS / 2;
+    if (dst_frames < resampled) {
+        failf(error, size, "planes: destination too small");
+        return 0;
+    }
+    size_t src_n = (size_t)WH_TOKENS * (size_t)WH_DIM;
+    float *src = (float *)malloc(src_n * sizeof(float));
+    if (!src) { failf(error, size, "planes: OOM"); return 0; }
+    double scale = (double)(WH_TOKENS - 1) / (double)(resampled - 1);
+    for (int f = 0; f < 5; ++f) {
+        if (f < 4) {
+            for (int t = 0; t < WH_TOKENS; ++t)
+                for (int d = 0; d < WH_DIM; ++d) {
+                    double s = 0.0;
+                    for (int k = 0; k < 8; ++k)
+                        s += (double)all_layers->data[
+                            (size_t)((f * 8 + k) * WH_TOKENS + t) * WH_DIM +
+                            (size_t)d];
+                    src[(size_t)t * WH_DIM + (size_t)d] = (float)(s / 8.0);
+                }
+        } else {
+            memcpy(src,
+                   all_layers->data +
+                       (size_t)(layers - 1) * WH_TOKENS * WH_DIM,
+                   src_n * sizeof(float));
+        }
+        for (int i = 0; i < resampled; ++i) {
+            double pos = (double)i * scale;
+            int i0 = (int)floor(pos);
+            if (i0 < 0) i0 = 0;
+            if (i0 >= WH_TOKENS - 1) i0 = WH_TOKENS - 2;
+            double w = pos - (double)i0;
+            if (w < 0.0) w = 0.0;
+            if (w > 1.0) w = 1.0;
+            const float *a = src + (size_t)i0 * WH_DIM;
+            const float *b = a + WH_DIM;
+            float *row = dst + ((size_t)f * (size_t)dst_frames +
+                                (size_t)(dst_offset + i)) * WH_DIM;
+            for (int d = 0; d < WH_DIM; ++d)
+                row[d] = (float)((1.0 - w) * (double)a[d] + w * (double)b[d]);
+        }
+    }
+    free(src);
+    return 1;
+}
+
+/* Encode an arbitrary-length waveform into 25 Hz conditioning planes.
+ *
+ * comfy/audio_encoders/whisper.py pads one zero sample and splits the waveform
+ * into 30 s windows, encoding each window independently and concatenating the
+ * per-layer outputs along time.  Reproducing that here removes the 30 s cap the
+ * runtime used to impose on modes 1/2/3 while keeping the per-window arithmetic
+ * bit-identical to the single-window path. */
+int lcat_whisper_encode_planes(const char *model_path, const float *pcm,
+                               int samples, lcat_f32_tensor *planes,
+                               int *out_frames,
+                               char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!model_path || !pcm || samples <= 0 || !planes) {
+        failf(error, error_size, "whisper_planes: bad arguments");
+        return 0;
+    }
+    memset(planes, 0, sizeof(*planes));
+    const int resampled = WH_TOKENS / 2;
+    /* pad(audio, (0, 1)).split(480000): the extra zero sample makes the last
+     * window always end in padding, exactly like the reference. */
+    int64_t windows = ((int64_t)samples + 1 + WH_SAMPLES - 1) / WH_SAMPLES;
+    if (windows < 1) windows = 1;
+    int64_t total = windows * resampled;
+    if (total > INT32_MAX) {
+        failf(error, error_size, "whisper_planes: audio too long");
+        return 0;
+    }
+    int64_t shape[3] = {5, total, WH_DIM};
+    if (!alloc_tensor(planes, 3, shape)) {
+        failf(error, error_size, "whisper_planes: OOM");
+        return 0;
+    }
+    float *window = (float *)calloc((size_t)WH_SAMPLES, sizeof(float));
+    if (!window) {
+        failf(error, error_size, "whisper_planes: OOM");
+        lcat_f32_free(planes);
+        return 0;
+    }
+    int ok = 0;
+    for (int64_t w = 0; w < windows; ++w) {
+        int64_t start = w * WH_SAMPLES;
+        int64_t n = (int64_t)samples - start;
+        if (n > WH_SAMPLES) n = WH_SAMPLES;
+        if (n < 0) n = 0;
+        if (n > 0) memcpy(window, pcm + start, (size_t)n * sizeof(float));
+        if (n < WH_SAMPLES)
+            memset(window + n, 0, (size_t)(WH_SAMPLES - n) * sizeof(float));
+        lcat_f32_tensor audio_in = {0}, out = {0}, all_layers = {0};
+        audio_in.ndim = 2;
+        audio_in.shape[0] = 1;
+        audio_in.shape[1] = WH_SAMPLES;
+        audio_in.data = window;
+        lcat_whisper_options options;
+        memset(&options, 0, sizeof(options));
+        if (!lcat_whisper_encode(model_path, &audio_in, 16000, &options, &out,
+                                 &all_layers, error, error_size)) {
+            lcat_f32_free(&out);
+            lcat_f32_free(&all_layers);
+            goto cleanup;
+        }
+        int layers = (int)all_layers.shape[0];
+        int rc = planes_from_layers(&all_layers, layers, planes->data,
+                                    (int)(w * resampled), (int)total,
+                                    error, error_size);
+        lcat_f32_free(&out);
+        lcat_f32_free(&all_layers);
+        if (!rc) goto cleanup;
+    }
+    if (out_frames) *out_frames = (int)total;
+    ok = 1;
+cleanup:
+    free(window);
+    if (!ok) lcat_f32_free(planes);
+    return ok;
+}
+
+/* Slice [5,total,1280] planes into the [frames,5,5,1280] window tensor the
+ * MultiTalk projection consumes (get_audio_embeds: +/-2 frames, clamped). */
+int lcat_whisper_planes_window(const lcat_f32_tensor *planes,
+                               int frame_start, int frame_end,
+                               lcat_f32_tensor *out,
+                               char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!planes || !planes->data || !out || planes->ndim != 3 ||
+        planes->shape[0] != 5 || planes->shape[2] != WH_DIM ||
+        frame_start < 0 || frame_end <= frame_start) {
+        failf(error, error_size, "audio_window: bad arguments");
+        return 0;
+    }
+    int total = (int)planes->shape[1];
+    if (frame_end > total) {
+        failf(error, error_size, "audio_window: frame_end %d > %d", frame_end,
+              total);
+        return 0;
+    }
+    int frames = frame_end - frame_start;
+    int64_t shape[4] = {frames, 5, 5, WH_DIM};
+    if (!alloc_tensor(out, 4, shape)) {
+        failf(error, error_size, "audio_window: OOM");
+        return 0;
+    }
+    const size_t plane_stride = (size_t)total * WH_DIM;
+    for (int fr = 0; fr < frames; ++fr) {
+        int center = frame_start + fr;
+        for (int w = 0; w < 5; ++w) {
+            int src = center + w - 2;
+            if (src < 0) src = 0;
+            if (src >= total) src = total - 1;
+            for (int l = 0; l < 5; ++l)
+                memcpy(out->data + (((size_t)fr * 5 + (size_t)w) * 5 + (size_t)l) * WH_DIM,
+                       planes->data + (size_t)l * plane_stride +
+                           (size_t)src * WH_DIM,
+                       (size_t)WH_DIM * sizeof(float));
+        }
+    }
+    return 1;
+}
+
+/* Single-window convenience wrapper kept for the I2 tests and callers that
+ * already hold one 30 s encoder pass. */
 int lcat_whisper_audio_features(const lcat_f32_tensor *all_layers,
                                 int frame_start, int frame_end,
                                 lcat_f32_tensor *out,
@@ -572,86 +745,18 @@ int lcat_whisper_audio_features(const lcat_f32_tensor *all_layers,
               layers, tokens, dim);
         return 0;
     }
-    int resampled_tokens = WH_TOKENS / 2;  /* 50 Hz -> 25 Hz */
-    if (frame_end > resampled_tokens) {
-        failf(error, error_size, "audio_features: frame_end %d > %d",
-              frame_end, resampled_tokens);
+    const int resampled = WH_TOKENS / 2;
+    lcat_f32_tensor planes = {0};
+    int64_t shape[3] = {5, resampled, WH_DIM};
+    if (!alloc_tensor(&planes, 3, shape)) {
+        failf(error, error_size, "audio_features: OOM");
         return 0;
     }
-    int frames = frame_end - frame_start;
-    size_t src_n = (size_t)WH_TOKENS * (size_t)WH_DIM;
-    size_t res_n = (size_t)resampled_tokens * (size_t)WH_DIM;
-    float *src_planes[5] = {0}, *res_planes[5] = {0};
-    for (int i = 0; i < 5; ++i) {
-        src_planes[i] = (float *)calloc(src_n, sizeof(float));
-        res_planes[i] = (float *)calloc(res_n, sizeof(float));
-        if (!src_planes[i] || !res_planes[i]) {
-            failf(error, error_size, "audio_features: OOM");
-            goto cleanup;
-        }
-    }
-
-    /* nodes_wan.py: four 8-layer means and the final LayerNorm output. */
-    for (int f = 0; f < 4; ++f)
-        for (int t = 0; t < WH_TOKENS; ++t)
-            for (int d = 0; d < WH_DIM; ++d) {
-                double s = 0.0;
-                for (int k = 0; k < 8; ++k)
-                    s += (double)all_layers->data[
-                        (size_t)((f * 8 + k) * WH_TOKENS + t) * WH_DIM + (size_t)d];
-                src_planes[f][(size_t)t * WH_DIM + (size_t)d] = (float)(s / 8.0);
-            }
-    memcpy(src_planes[4],
-           all_layers->data + (size_t)(layers - 1) * WH_TOKENS * WH_DIM,
-           src_n * sizeof(float));
-
-    /* F.interpolate(..., size=750, align_corners=True, mode="linear"). */
-    {
-        double scale = (double)(WH_TOKENS - 1) / (double)(resampled_tokens - 1);
-        for (int f = 0; f < 5; ++f)
-            for (int i = 0; i < resampled_tokens; ++i) {
-                double pos = (double)i * scale;
-                int i0 = (int)floor(pos);
-                if (i0 < 0) i0 = 0;
-                if (i0 >= WH_TOKENS - 1) i0 = WH_TOKENS - 2;
-                double w = pos - (double)i0;
-                if (w < 0.0) w = 0.0;
-                if (w > 1.0) w = 1.0;
-                const float *a = src_planes[f] + (size_t)i0 * WH_DIM;
-                const float *b = a + WH_DIM;
-                float *dst = res_planes[f] + (size_t)i * WH_DIM;
-                for (int d = 0; d < WH_DIM; ++d)
-                    dst[d] = (float)((1.0 - w) * (double)a[d] + w * (double)b[d]);
-            }
-    }
-
-    /* get_audio_embeds: +/-2 frame window, clamped at both ends. */
-    {
-        int64_t shape[4] = {frames, 5, 5, WH_DIM};
-        if (!alloc_tensor(out, 4, shape)) {
-            failf(error, error_size, "audio_features: output OOM");
-            goto cleanup;
-        }
-    }
-    for (int fr = 0; fr < frames; ++fr) {
-        int center = frame_start + fr;
-        for (int w = 0; w < 5; ++w) {
-            int src = center + w - 2;
-            if (src < 0) src = 0;
-            if (src >= resampled_tokens) src = resampled_tokens - 1;
-            for (int l = 0; l < 5; ++l)
-                memcpy(out->data + (((size_t)fr * 5 + (size_t)w) * 5 + (size_t)l) * WH_DIM,
-                       res_planes[l] + (size_t)src * WH_DIM,
-                       (size_t)WH_DIM * sizeof(float));
-        }
-    }
-
-    for (int i = 0; i < 5; ++i) { free(src_planes[i]); free(res_planes[i]); }
-    return 1;
-
-cleanup:
-    for (int i = 0; i < 5; ++i) { free(src_planes[i]); free(res_planes[i]); }
-    lcat_f32_free(out);
-    return 0;
+    int ok = planes_from_layers(all_layers, layers, planes.data, 0, resampled,
+                                error, error_size) &&
+             lcat_whisper_planes_window(&planes, frame_start, frame_end, out,
+                                        error, error_size);
+    lcat_f32_free(&planes);
+    return ok;
 }
 #endif /* LCAT_WHISPER_TINY_ONLY */

@@ -359,6 +359,8 @@ typedef struct {
     size_t speaker_masks_count;
     int layers;
     float audio_strength;
+    int ref_frame_index;                /* continuation identity slot */
+    int ref_mask_range;                 /* latent frames that skip the ref */
     const lcat_lora_ctx *lora;          /* M8a: NULL keeps the base weights */
 } k5_predict_ctx;
 
@@ -370,6 +372,11 @@ static int k5_predict(const lcat_f32_tensor *x, float sigma,
     memset(&opts, 0, sizeof(opts));
     opts.num_layers = p->layers;
     opts.ffn_chunk = 8192;
+    /* nodes_wan.py: ref_frame_index / ref_mask_frame_range control how the
+     * identity reference frame attends when a segment continues from the
+     * previous one.  Both are advanced knobs (defaults 10 / 0). */
+    opts.ref_frame_index = p->ref_frame_index;
+    opts.ref_mask_range = p->ref_mask_range;
     /* Single speaker stays [1,frames,32,768]; L4 dual audio is projected as
      * [2,frames,32,768] and carries the external SAM3 speaker masks. */
     opts.num_speakers = p->speakers;
@@ -383,29 +390,59 @@ static int k5_predict(const lcat_f32_tensor *x, float sigma,
                             &opts, out, error, error_size);
 }
 
-/* L4: dual-speaker generation needs two voices and two pre-generated masks.
- * SAM3 text-prompt detection is intentionally outside this Python-free build;
- * missing external artifacts must fail with an actionable error. */
-static int k5_validate_dual_request(gen_job *job, cJSON *req,
-                                    const char **audio2_path,
-                                    const char **mask1_path,
-                                    const char **mask2_path) {
-    *audio2_path = lcat_json_str(req, "audio2_path", "");
-    *mask1_path  = lcat_json_str(req, "mask_1_path", "");
-    *mask2_path  = lcat_json_str(req, "mask_2_path", "");
-    if (!lcat_json_bool(req, "dual", 0)) return LCATRT_OK;
-    if (!*audio2_path || !**audio2_path || !lcat_file_exists(*audio2_path))
+/* L4/L4b: multi-speaker generation needs one voice per speaker.  Speaker masks
+ * come from an external SAM3 detector, exactly as in the ComfyUI graph, but
+ * they are optional: nodes_wan.py falls back to the left/right halves of the
+ * frame when no boxes are supplied, so a request without masks is valid and
+ * gets the same default routing here (see lcat_speaker_masks_build_n). */
+typedef struct {
+    const char *audio[3];   /* audio1..3, [0] always present */
+    const char *mask[3];    /* optional SAM3 masks */
+    int speakers;
+} k5_speakers;
+
+static int k5_resolve_speakers(gen_job *job, cJSON *req, k5_speakers *sp) {
+    memset(sp, 0, sizeof(*sp));
+    sp->audio[0] = lcat_json_str(req, "audio_path", "");
+    sp->audio[1] = lcat_json_str(req, "audio2_path", "");
+    sp->audio[2] = lcat_json_str(req, "audio3_path", "");
+    sp->mask[0]  = lcat_json_str(req, "mask_1_path", "");
+    sp->mask[1]  = lcat_json_str(req, "mask_2_path", "");
+    sp->mask[2]  = lcat_json_str(req, "mask_3_path", "");
+
+    /* `dual` is the v1 field; `speakers` is additive and can be 1..3.  A
+     * present audio3_path implies three speakers even when the caller only
+     * set dual=true. */
+    int speakers = lcat_json_int(req, "speakers", 0);
+    if (speakers <= 0) {
+        if (lcat_json_bool(req, "dual", 0) ||
+            (sp->audio[1] && *sp->audio[1])) speakers = 2;
+        else speakers = 1;
+    }
+    if (sp->audio[2] && *sp->audio[2]) {
+        if (speakers < 3) speakers = 3;
+    }
+    if (speakers < 1 || speakers > 3)
         return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
-                       "dual=true requires an existing audio2_path; got '%s'",
-                       *audio2_path ? *audio2_path : "");
-    if (!*mask1_path || !**mask1_path || !lcat_file_exists(*mask1_path))
-        return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
-                       "dual=true requires an existing mask_1_path from external SAM3; got '%s'",
-                       *mask1_path ? *mask1_path : "");
-    if (!*mask2_path || !**mask2_path || !lcat_file_exists(*mask2_path))
-        return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
-                       "dual=true requires an existing mask_2_path from external SAM3; got '%s'",
-                       *mask2_path ? *mask2_path : "");
+                       "speakers must be 1..3, got %d", speakers);
+    for (int s = 1; s < speakers; ++s) {
+        if (!sp->audio[s] || !*sp->audio[s] || !lcat_file_exists(sp->audio[s]))
+            return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+                           "speakers=%d requires an existing audio%d_path; got '%s'",
+                           speakers, s + 1,
+                           sp->audio[s] ? sp->audio[s] : "");
+    }
+    /* A mask path that exists is consumed; a missing one falls back to the
+     * default region instead of failing the request.  A path that was given
+     * but does not exist is still an error: silently ignoring a typo would
+     * route the audio to the wrong part of the frame. */
+    for (int s = 0; s < speakers; ++s) {
+        if (sp->mask[s] && *sp->mask[s] && !lcat_file_exists(sp->mask[s]))
+            return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
+                           "mask_%d_path does not exist: '%s'", s + 1,
+                           sp->mask[s]);
+    }
+    sp->speakers = speakers;
     return LCATRT_OK;
 }
 
@@ -413,9 +450,6 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                        int width, int height, double *elapsed) {
     lcatrt_handle *h = job->handle;
     const char *image = lcat_json_str(req, "image_path", "");
-    const char *audio_path = lcat_json_str(req, "audio_path", "");
-    const char *audio2_path = NULL;
-    const char *mask1_path = NULL, *mask2_path = NULL;
     const char *prompt = lcat_json_str(req, "prompt", K5_DEFAULT_PROMPT);
     const char *out = lcat_json_str(req, "output_path", "");
     uint64_t seed = (uint64_t)lcat_json_int(req, "seed", 42);
@@ -425,24 +459,30 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     int seg_req = lcat_json_int(req, "segment_frames", 93);
     int overlap = lcat_json_int(req, "overlap_frames", 13);
     float strength = (float)lcat_json_double(req, "audio_strength", 1.0);
+    int ref_index = lcat_json_int(req, "ref_frame_index", 10);
+    int ref_range = lcat_json_int(req, "ref_mask_frame_range", 0);
     int status = LCATRT_ERR_GENERATE;
     int rc = 0, i = 0, segments_ready = 0, write_frames = 0;
     int lat_h = 0, lat_w = 0, seg_frames = 0;
-    int mask_w = 0, mask_h = 0, dual = 0;
-    int pcm_samples = 0, pcm2_samples = 0;
+    int mask_w = 0, mask_h = 0, speakers = 1;
+    int pcm_samples = 0, audio_frames_total = 0;
+    int pcm_samples_sp[3] = {0, 0, 0};
     double duration = 0.0, t0 = 0.0, now = 0.0;
     size_t plane = 0, latent_elems = 0, frame_elems = 0;
     int32_t *ids = NULL;
     uint8_t *mask = NULL;
-    unsigned char *mask1_bytes = NULL, *mask2_bytes = NULL;
+    unsigned char *mask_bytes[3] = {NULL, NULL, NULL};
     float *speaker_masks = NULL;
-    float *pcm = NULL, *pcm2 = NULL, *image_rgb = NULL, *image_lat = NULL;
+    float *pcm_sp[3] = {NULL, NULL, NULL};
+    float *pcm = NULL, *image_rgb = NULL, *image_lat = NULL;
     float *stitched = NULL;
     const float **segments = NULL;
-    lcat_f32_tensor ctx3 = {0}, ctx2 = {0}, whisper_out = {0}, all_layers = {0};
-    lcat_f32_tensor whisper_out2 = {0}, all_layers2 = {0}, audio_in2 = {0};
-    lcat_f32_tensor audio_in = {0}, raw_audio = {0}, raw_audio2 = {0};
-    lcat_f32_tensor raw_dual = {0}, audio_proj = {0};
+    k5_speakers spk;
+    lcat_f32_tensor ctx3 = {0}, ctx2 = {0};
+    lcat_f32_tensor all_layers_sp[3] = {{0}, {0}, {0}};
+    lcat_f32_tensor raw_audio = {0}, raw_multi = {0};
+    lcat_f32_tensor multi_feat[3] = {{0}, {0}, {0}};
+    lcat_f32_tensor audio_proj = {0};
     lcat_f32_tensor latent = {0}, noise = {0}, opsd = {0}, final = {0};
     float *seg_rgb = NULL, *trimmed = NULL;
     lcat_segment_options segopt;
@@ -460,7 +500,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     memset(&whisper_opts, 0, sizeof(whisper_opts));
     memset(&pctx, 0, sizeof(pctx));
     memset(&lora_ctx, 0, sizeof(lora_ctx));
-    dual = lcat_json_bool(req, "dual", 0);
+    memset(&spk, 0, sizeof(spk));
     /* L1: LongCatSolAttention node parameters (mode 2 only).  start_percent
      * is 0.15 in the WebUI; ComfyUI converts it to sigma(0.85)=0.975409836,
      * so only the first OPSD step (sigma=1.0) stays dense. */
@@ -477,12 +517,12 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     if (strcmp(mode, "sol") != 0) sol_opts.enabled = 0;
     t0 = (double)clock() / CLOCKS_PER_SEC;
 
-    if (!image || !*image || !audio_path || !*audio_path)
+    status = k5_resolve_speakers(job, req, &spk);
+    if (status != LCATRT_OK) return status;
+    speakers = spk.speakers;
+    if (!image || !*image || !spk.audio[0] || !*spk.audio[0])
         return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
                        "modes 1/2 require image_path and audio_path");
-    status = k5_validate_dual_request(job, req, &audio2_path,
-                                      &mask1_path, &mask2_path);
-    if (status != LCATRT_OK) return status;
     if (width <= 0 || height <= 0 || (width % 8) || (height % 8))
         return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
                        "width/height must be positive multiples of 8, got %dx%d", width, height);
@@ -524,42 +564,41 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                                  job->error, sizeof(job->error));
     if (rc != LCATRT_OK) { status = rc; goto cleanup; }
 
-    rc = lcat_media_decode_audio(h, audio_path, 16000, &pcm, &pcm_samples,
-                                 job->error, sizeof(job->error));
-    if (rc != LCATRT_OK) { status = rc; goto cleanup; }
-    if (pcm_samples <= 0) {
-        status = k5_fail(job, LCATRT_ERR_FFMPEG, "audio decoded to zero samples");
-        goto cleanup;
-    }
-    duration = (double)pcm_samples / 16000.0;
-    /* Whisper large-v3 native encoder handles one 30 s window; longer inputs
-     * are honestly truncated and noted in the result. */
-    if (duration > 30.0) { duration = 30.0; pcm_samples = 30 * 16000; }
-
-    if (dual) {
-        rc = lcat_media_decode_audio(h, audio2_path, 16000, &pcm2, &pcm2_samples,
-                                     job->error, sizeof(job->error));
+    /* One PCM buffer per speaker.  All of them are padded to the longest track
+     * so every speaker has the same number of 25 Hz audio frames, which is
+     * what the MultiTalk projection expects.  Audio is no longer truncated to
+     * 30 s: lcat_whisper_encode_planes concatenates 30 s windows. */
+    for (int s = 0; s < speakers; ++s) {
+        rc = lcat_media_decode_audio(h, spk.audio[s], 16000, &pcm_sp[s],
+                                     &pcm_samples_sp[s], job->error,
+                                     sizeof(job->error));
         if (rc != LCATRT_OK) { status = rc; goto cleanup; }
-        if (pcm2_samples <= 0) {
-            status = k5_fail(job, LCATRT_ERR_FFMPEG, "second audio decoded to zero samples");
+        if (pcm_samples_sp[s] <= 0) {
+            status = k5_fail(job, LCATRT_ERR_FFMPEG,
+                             "audio%d decoded to zero samples", s + 1);
             goto cleanup;
         }
-        if (pcm2_samples < pcm_samples) {
-            float *grown = (float *)realloc(pcm2, (size_t)pcm_samples * sizeof(float));
-            if (!grown) {
-                status = k5_fail(job, LCATRT_ERR_OUT_OF_MEMORY,
-                                 "second audio padding OOM");
-                goto cleanup;
-            }
-            pcm2 = grown;
-            memset(pcm2 + pcm2_samples, 0,
-                   (size_t)(pcm_samples - pcm2_samples) * sizeof(float));
-            pcm2_samples = pcm_samples;
-        } else {
-            pcm2_samples = pcm_samples;  /* extra samples are simply not encoded */
-        }
-        gen_progress(job, "decode_audio2", 100, 100);
     }
+    pcm_samples = pcm_samples_sp[0];
+    for (int s = 1; s < speakers; ++s)
+        if (pcm_samples_sp[s] > pcm_samples) pcm_samples = pcm_samples_sp[s];
+    for (int s = 0; s < speakers; ++s) {
+        if (pcm_samples_sp[s] >= pcm_samples) continue;
+        float *grown = (float *)realloc(pcm_sp[s],
+                                        (size_t)pcm_samples * sizeof(float));
+        if (!grown) {
+            status = k5_fail(job, LCATRT_ERR_OUT_OF_MEMORY,
+                             "audio%d padding OOM", s + 1);
+            goto cleanup;
+        }
+        pcm_sp[s] = grown;
+        memset(pcm_sp[s] + pcm_samples_sp[s], 0,
+               (size_t)(pcm_samples - pcm_samples_sp[s]) * sizeof(float));
+        pcm_samples_sp[s] = pcm_samples;
+    }
+    pcm = pcm_sp[0];
+    duration = (double)pcm_samples / 16000.0;
+    if (speakers > 1) gen_progress(job, "decode_audio2", 100, 100);
     gen_progress(job, "decode_inputs", 100, 100);
     k5_phase(job, "decode_inputs", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
 
@@ -587,28 +626,30 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     k5_phase(job, "text_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
 
     gen_progress(job, "whisper_encode", 0, 100);
-    audio_in.ndim = 2;
-    audio_in.shape[0] = 1;
-    audio_in.shape[1] = pcm_samples;
-    audio_in.data = pcm;
     whisper_opts.layers = 32;
-    if (!lcat_whisper_encode(h->models.audio_encoder.path, &audio_in, 16000,
-                             &whisper_opts, &whisper_out, &all_layers,
-                             job->error, sizeof(job->error))) {
-        status = LCATRT_ERR_GENERATE; goto cleanup;
-    }
-    lcat_f32_free(&whisper_out);
-    if (dual) {
-        audio_in2.ndim = 2;
-        audio_in2.shape[0] = 1;
-        audio_in2.shape[1] = pcm2_samples;
-        audio_in2.data = pcm2;
-        if (!lcat_whisper_encode(h->models.audio_encoder.path, &audio_in2, 16000,
-                                 &whisper_opts, &whisper_out2, &all_layers2,
-                                 job->error, sizeof(job->error))) {
+    /* One 30 s window per pass; lcat_whisper_encode_planes concatenates as many
+     * windows as the waveform needs, so long narration keeps its full length
+     * (comfy/audio_encoders/whisper.py does the same). */
+    for (int s = 0; s < speakers; ++s) {
+        int frames_out = 0;
+        if (!lcat_whisper_encode_planes(h->models.audio_encoder.path,
+                                        pcm_sp[s], pcm_samples_sp[s],
+                                        &all_layers_sp[s], &frames_out,
+                                        job->error, sizeof(job->error))) {
             status = LCATRT_ERR_GENERATE; goto cleanup;
         }
-        lcat_f32_free(&whisper_out2);
+        if (frames_out < 1) {
+            status = k5_fail(job, LCATRT_ERR_GENERATE,
+                             "audio%d produced no 25 Hz frames", s + 1);
+            goto cleanup;
+        }
+        if (s == 0) audio_frames_total = frames_out;
+        else if (frames_out != audio_frames_total) {
+            status = k5_fail(job, LCATRT_ERR_GENERATE,
+                             "audio%d frame count %d != audio1 %d", s + 1,
+                             frames_out, audio_frames_total);
+            goto cleanup;
+        }
     }
     gen_progress(job, "whisper_encode", 100, 100);
     k5_phase(job, "whisper_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
@@ -620,33 +661,35 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     if (!image_lat) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
     k5_make_image_latent(image_rgb, width, height, lat_h, lat_w, image_lat);
 
-    if (dual) {
+    if (speakers > 1) {
         mask_w = lat_w / 2;
         mask_h = lat_h / 2;
         if (mask_w <= 0 || mask_h <= 0) {
             status = k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
-                             "dual speaker masks need width/height >= 16, got %dx%d",
+                             "speaker masks need width/height >= 16, got %dx%d",
                              width, height);
             goto cleanup;
         }
         gen_progress(job, "dual_mask_decode", 0, 100);
-        mask1_bytes = (unsigned char *)malloc((size_t)mask_w * (size_t)mask_h);
-        mask2_bytes = (unsigned char *)malloc((size_t)mask_w * (size_t)mask_h);
-        speaker_masks = (float *)calloc(3 * (size_t)mask_w * (size_t)mask_h,
-                                        sizeof(float));
-        if (!mask1_bytes || !mask2_bytes || !speaker_masks) {
+        speaker_masks = (float *)calloc((size_t)(speakers + 1) * (size_t)mask_w *
+                                        (size_t)mask_h, sizeof(float));
+        if (!speaker_masks) {
             status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup;
         }
-        rc = lcat_media_decode_speaker_mask(h, mask1_path, width, height,
-                                             mask_w, mask_h, mask1_bytes,
-                                             job->error, sizeof(job->error));
-        if (rc != LCATRT_OK) { status = rc; goto cleanup; }
-        rc = lcat_media_decode_speaker_mask(h, mask2_path, width, height,
-                                             mask_w, mask_h, mask2_bytes,
-                                             job->error, sizeof(job->error));
-        if (rc != LCATRT_OK) { status = rc; goto cleanup; }
-        rc = lcat_speaker_masks_build(mask1_bytes, mask2_bytes, mask_w, mask_h,
-                                      speaker_masks, job->error, sizeof(job->error));
+        for (int s = 0; s < speakers; ++s) {
+            if (!spk.mask[s] || !*spk.mask[s]) continue;  /* default region */
+            mask_bytes[s] = (unsigned char *)malloc((size_t)mask_w * (size_t)mask_h);
+            if (!mask_bytes[s]) {
+                status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup;
+            }
+            rc = lcat_media_decode_speaker_mask(h, spk.mask[s], width, height,
+                                                mask_w, mask_h, mask_bytes[s],
+                                                job->error, sizeof(job->error));
+            if (rc != LCATRT_OK) { status = rc; goto cleanup; }
+        }
+        rc = lcat_speaker_masks_build_n((const unsigned char *const *)mask_bytes,
+                                        speakers, mask_w, mask_h, speaker_masks,
+                                        job->error, sizeof(job->error));
         if (rc != LCATRT_OK) { status = rc; goto cleanup; }
         gen_progress(job, "dual_mask_decode", 100, 100);
         k5_phase(job, "dual_mask_decode",
@@ -701,10 +744,12 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     pctx.layers = layers;
     pctx.audio_strength = strength;
     pctx.sol = &sol_opts;
-    pctx.speakers = dual ? 2 : 1;
-    pctx.speaker_masks = dual ? speaker_masks : NULL;
-    pctx.speaker_masks_count = dual
-        ? 3 * (size_t)mask_w * (size_t)mask_h : 0;
+    pctx.speakers = speakers;
+    pctx.speaker_masks = speakers > 1 ? speaker_masks : NULL;
+    pctx.speaker_masks_count = speakers > 1
+        ? (size_t)(speakers + 1) * (size_t)mask_w * (size_t)mask_h : 0;
+    pctx.ref_frame_index = ref_index;
+    pctx.ref_mask_range = ref_range;
 
     for (i = 0; i < sched.count; ++i) {
         int frames = sched.items[i].frames;
@@ -715,60 +760,65 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
             snprintf(job->error, sizeof(job->error), "generation cancelled");
             goto cleanup;
         }
-        if (start > 750 - frames) start = 750 - frames;
+        /* The 25 Hz audio axis is as long as the encoded audio; the reference
+         * graph clamps the window to the last available frame, so a segment
+         * past the end of the track repeats the final (silent) frame instead
+         * of failing. */
+        if (start > audio_frames_total - frames) start = audio_frames_total - frames;
         if (start < 0) start = 0;
 
-        memset(&raw_audio, 0, sizeof(raw_audio));
-        if (!lcat_whisper_audio_features(&all_layers, start, start + frames,
-                                         &raw_audio, job->error, sizeof(job->error))) {
-            status = LCATRT_ERR_GENERATE; goto cleanup;
-        }
-        /* audio_features allocates [frames,5,5,1280]; same bytes can be viewed
-         * as [1,frames,5,5*1280] for MultiTalk projection. */
-        raw_audio.shape[0] = 1;
-        raw_audio.shape[1] = frames;
-        raw_audio.shape[2] = 5;
-        raw_audio.shape[3] = 5 * 1280;
-
-        if (dual) {
-            memset(&raw_audio2, 0, sizeof(raw_audio2));
-            if (!lcat_whisper_audio_features(&all_layers2, start, start + frames,
-                                             &raw_audio2, job->error,
-                                             sizeof(job->error))) {
+        /* [frames,5,5,1280] per speaker, viewed as [1,frames,5,5*1280] for the
+         * MultiTalk projection. */
+        for (int s = 0; s < speakers; ++s) {
+            memset(&raw_multi, 0, sizeof(raw_multi));
+            if (!lcat_whisper_planes_window(&all_layers_sp[s], start,
+                                            start + frames, &raw_multi,
+                                            job->error, sizeof(job->error))) {
                 status = LCATRT_ERR_GENERATE; goto cleanup;
             }
-            raw_audio2.shape[0] = 1;
-            raw_audio2.shape[1] = frames;
-            raw_audio2.shape[2] = 5;
-            raw_audio2.shape[3] = 5 * 1280;
-
-            /* H4's audio projection takes [speakers,frames,5,5*1280]; the two
-             * Whisper feature planes are copied into one contiguous tensor. */
-            memset(&raw_dual, 0, sizeof(raw_dual));
-            raw_dual.ndim = 4;
-            raw_dual.shape[0] = 2;
-            raw_dual.shape[1] = frames;
-            raw_dual.shape[2] = 5;
-            raw_dual.shape[3] = 5 * 1280;
-            {
-                size_t per_speaker = (size_t)frames * 5 * 5 * 1280;
-                raw_dual.data = (float *)malloc(2 * per_speaker * sizeof(float));
-                if (!raw_dual.data) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
-                memcpy(raw_dual.data, raw_audio.data, per_speaker * sizeof(float));
-                memcpy(raw_dual.data + per_speaker, raw_audio2.data,
-                       per_speaker * sizeof(float));
+            if (speakers == 1) {
+                raw_audio = raw_multi;
+                memset(&raw_multi, 0, sizeof(raw_multi));
+            } else {
+                multi_feat[s] = raw_multi;
+                memset(&raw_multi, 0, sizeof(raw_multi));
             }
-            if (!lcat_dit_audio_project(pctx.model, &raw_dual, 2, &audio_proj,
+        }
+        if (speakers == 1) {
+            raw_audio.shape[0] = 1;
+            raw_audio.shape[1] = frames;
+            raw_audio.shape[2] = 5;
+            raw_audio.shape[3] = 5 * 1280;
+            if (!lcat_dit_audio_project(pctx.model, &raw_audio, 1, &audio_proj,
                                         job->error, sizeof(job->error))) {
                 status = LCATRT_ERR_GENERATE; goto cleanup;
             }
-        } else if (!lcat_dit_audio_project(pctx.model, &raw_audio, 1, &audio_proj,
-                                           job->error, sizeof(job->error))) {
-            status = LCATRT_ERR_GENERATE; goto cleanup;
+        } else {
+            /* H4's audio projection takes [speakers,frames,5,5*1280]; the
+             * per-speaker Whisper planes are copied into one contiguous
+             * tensor in speaker order. */
+            size_t per_speaker = (size_t)frames * 5 * 5 * 1280;
+            memset(&raw_multi, 0, sizeof(raw_multi));
+            raw_multi.ndim = 4;
+            raw_multi.shape[0] = speakers;
+            raw_multi.shape[1] = frames;
+            raw_multi.shape[2] = 5;
+            raw_multi.shape[3] = 5 * 1280;
+            raw_multi.data = (float *)malloc((size_t)speakers * per_speaker *
+                                             sizeof(float));
+            if (!raw_multi.data) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+            for (int s = 0; s < speakers; ++s)
+                memcpy(raw_multi.data + (size_t)s * per_speaker,
+                       multi_feat[s].data, per_speaker * sizeof(float));
+            for (int s = 0; s < speakers; ++s) lcat_f32_free(&multi_feat[s]);
+            if (!lcat_dit_audio_project(pctx.model, &raw_multi, speakers,
+                                        &audio_proj, job->error,
+                                        sizeof(job->error))) {
+                status = LCATRT_ERR_GENERATE; goto cleanup;
+            }
         }
         lcat_f32_free(&raw_audio);
-        lcat_f32_free(&raw_audio2);
-        lcat_f32_free(&raw_dual);
+        lcat_f32_free(&raw_multi);
         pctx.audio = &audio_proj;
         gen_progress(job, "audio_features_segment", 100, 100);
 
@@ -858,7 +908,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
 
     gen_progress(job, "write_mp4", 0, 100);
     rc = lcat_media_write_mp4(h, job->output_path, stitched, write_frames,
-                              width, height, fps, audio_path,
+                              width, height, fps, spk.audio[0],
                               job->error, sizeof(job->error));
     if (rc != LCATRT_OK) { status = rc; goto cleanup; }
     if (stat(job->output_path, &st) == 0) job->bytes = (int64_t)st.st_size;
@@ -877,10 +927,8 @@ cleanup:
     free(trimmed);
     free(image_rgb);
     free(image_lat);
-    free(pcm);
-    free(pcm2);
-    free(mask1_bytes);
-    free(mask2_bytes);
+    for (int s = 0; s < 3; ++s) free(pcm_sp[s]);
+    for (int s = 0; s < 3; ++s) free(mask_bytes[s]);
     free(speaker_masks);
     free(ids);
     free(mask);
@@ -889,13 +937,10 @@ cleanup:
     lcat_f32_free(&opsd);
     lcat_f32_free(&final);
     lcat_f32_free(&raw_audio);
-    lcat_f32_free(&raw_audio2);
-    lcat_f32_free(&raw_dual);
+    lcat_f32_free(&raw_multi);
+    for (int s = 0; s < 3; ++s) lcat_f32_free(&multi_feat[s]);
     lcat_f32_free(&audio_proj);
-    lcat_f32_free(&whisper_out);
-    lcat_f32_free(&whisper_out2);
-    lcat_f32_free(&all_layers);
-    lcat_f32_free(&all_layers2);
+    for (int s = 0; s < 3; ++s) lcat_f32_free(&all_layers_sp[s]);
     lcat_f32_free(&ctx3);
     lcat_segment_plan_free(&sched);
     lcat_wan21_vae_decoder_free(decoder);
@@ -1399,27 +1444,47 @@ static void gen_run(gen_job *job) {
                     "device-resident DiT chains (M8a/M8f)");
             }
         }
-        if (lcat_json_bool(req, "dual", 0) && strcmp(mode, "schema_a") != 0) {
-            cJSON *dual = cJSON_CreateObject();
-            cJSON_AddBoolToObject(dual, "enabled", 1);
-            cJSON_AddStringToObject(dual, "audio2_path",
-                                    lcat_json_str(req, "audio2_path", ""));
-            cJSON_AddStringToObject(dual, "mask_1_path",
-                                    lcat_json_str(req, "mask_1_path", ""));
-            cJSON_AddStringToObject(dual, "mask_2_path",
-                                    lcat_json_str(req, "mask_2_path", ""));
-            cJSON_AddNumberToObject(dual, "mask_grid_width", width / 16);
-            cJSON_AddNumberToObject(dual, "mask_grid_height", height / 16);
-            cJSON_AddStringToObject(dual, "mask_channel_order",
-                                    "speaker1,speaker2,background");
-            cJSON_AddStringToObject(dual, "sam3_boundary",
-                "SAM3 text-prompt detection runs outside LongCatNative; "
-                "native runtime decodes and consumes the supplied masks");
-            if (!job->dry_run)
-                cJSON_AddStringToObject(dual, "status", "consumed_by_dit_audio_attention");
-            else
-                cJSON_AddStringToObject(dual, "status", "planned_external_mask_boundary");
-            cJSON_AddItemToObject(result, "dual_speaker", dual);
+        {
+            int nsp = lcat_json_int(req, "speakers", 0);
+            if (nsp <= 0) {
+                if (lcat_json_bool(req, "dual", 0) ||
+                    (lcat_json_str(req, "audio2_path", "")[0] != '\0')) nsp = 2;
+                else nsp = 1;
+            }
+            if (lcat_json_str(req, "audio3_path", "")[0] != '\0') nsp = 3;
+            if (nsp > 1 && strcmp(mode, "schema_a") != 0) {
+                cJSON *multi = cJSON_CreateObject();
+                cJSON_AddNumberToObject(multi, "speakers", nsp);
+                cJSON_AddStringToObject(multi, "audio2_path",
+                                        lcat_json_str(req, "audio2_path", ""));
+                if (nsp > 2)
+                    cJSON_AddStringToObject(multi, "audio3_path",
+                                            lcat_json_str(req, "audio3_path", ""));
+                cJSON_AddStringToObject(multi, "mask_1_path",
+                                        lcat_json_str(req, "mask_1_path", ""));
+                cJSON_AddStringToObject(multi, "mask_2_path",
+                                        lcat_json_str(req, "mask_2_path", ""));
+                if (nsp > 2)
+                    cJSON_AddStringToObject(multi, "mask_3_path",
+                                            lcat_json_str(req, "mask_3_path", ""));
+                cJSON_AddNumberToObject(multi, "mask_grid_width", width / 16);
+                cJSON_AddNumberToObject(multi, "mask_grid_height", height / 16);
+                cJSON_AddStringToObject(multi, "mask_channel_order",
+                                        nsp > 2 ? "speaker1,speaker2,speaker3,background"
+                                                : "speaker1,speaker2,background");
+                cJSON_AddStringToObject(multi, "sam3_boundary",
+                    "SAM3 text-prompt detection runs outside LongCatNative; "
+                    "native runtime decodes and consumes the supplied masks, "
+                    "and falls back to nodes_wan.py's default regions when a "
+                    "mask is absent");
+                if (!job->dry_run)
+                    cJSON_AddStringToObject(multi, "status",
+                                            "consumed_by_dit_audio_attention");
+                else
+                    cJSON_AddStringToObject(multi, "status",
+                                            "planned_external_mask_boundary");
+                cJSON_AddItemToObject(result, "dual_speaker", multi);
+            }
         }
         cJSON_AddItemToObject(result, "stages", stages ? cJSON_Duplicate(stages, 1) : cJSON_CreateArray());
         cJSON_AddItemToObject(result, "phases", job->phases ? cJSON_Duplicate(job->phases, 1)

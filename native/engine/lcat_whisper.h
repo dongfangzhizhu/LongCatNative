@@ -51,6 +51,27 @@ int lcat_whisper_audio_features(const lcat_f32_tensor *all_layers,
                                 lcat_f32_tensor *out,
                                 char *error, size_t error_size);
 
+/* Encode an arbitrary-length 16 kHz waveform into 25 Hz conditioning planes.
+ *
+ * Mirrors comfy/audio_encoders/whisper.py, which pads one zero sample and
+ * splits the waveform into non-overlapping 30 s windows before encoding each
+ * one and concatenating the per-layer outputs along time.  The result is
+ * `planes` [5, 750*windows, 1280]: the four 8-layer means and the last captured
+ * layer, resampled from 50 Hz to 25 Hz.  `out_frames` receives 750*windows.
+ * This is what lets modes 1/2/3 run on 2-minute narration instead of being
+ * truncated to the first 30 s. */
+int lcat_whisper_encode_planes(const char *model_path, const float *pcm,
+                               int samples, lcat_f32_tensor *planes,
+                               int *out_frames,
+                               char *error, size_t error_size);
+
+/* Slice planes into the [frames,5,5*1280] tensor lcat_dit_audio_project takes.
+ * frame_start/frame_end are half-open on the 25 Hz axis and may span windows. */
+int lcat_whisper_planes_window(const lcat_f32_tensor *planes,
+                               int frame_start, int frame_end,
+                               lcat_f32_tensor *out,
+                               char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

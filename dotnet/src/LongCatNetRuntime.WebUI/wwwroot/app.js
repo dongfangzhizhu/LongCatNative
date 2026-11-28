@@ -11,7 +11,7 @@ const $ = (id) => document.getElementById(id);
 let cfg = null;
 let currentJobId = null;
 let pollTimer = null;
-let uploaded = { image: null, audio: null, audio2: null, mask1: null, mask2: null, base: null };
+let uploaded = { image: null, audio: null, audio2: null, audio3: null, mask1: null, mask2: null, mask3: null, base: null, faceCache: null };
 
 function toast(msg) {
   let t = $('toast');
@@ -121,7 +121,10 @@ function buildRequest() {
   return {
     mode: document.querySelector('input[name=mode]:checked').value,
     imagePath: uploaded.image, audioPath: uploaded.audio, audio2Path: uploaded.audio2,
-    mask1Path: uploaded.mask1, mask2Path: uploaded.mask2,
+    audio3Path: uploaded.audio3,
+    mask1Path: uploaded.mask1, mask2Path: uploaded.mask2, mask3Path: uploaded.mask3,
+    prompt: ($('prompt') && $('prompt').value.trim()) || null,
+    audioStrength: $('audioStrength') ? Number($('audioStrength').value) || 1 : 1,
     baseVideoPath: uploaded.base, faceCachePath: uploaded.faceCache,
     baseClipSec: Number($('baseClipSec').value) || 8,
     width: w, height: h, seed: Number($('seed').value) || 42,
@@ -296,5 +299,9 @@ $('dropMask1').addEventListener('click', () => $('fileMask1').click());
 $('fileMask1').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'mask1', 'mask1Name', false));
 $('dropMask2').addEventListener('click', () => $('fileMask2').click());
 $('fileMask2').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'mask2', 'mask2Name', false));
+$('dropAudio3').addEventListener('click', () => $('fileAudio3').click());
+$('fileAudio3').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'audio3', 'audio3Name', false));
+$('dropMask3').addEventListener('click', () => $('fileMask3').click());
+$('fileMask3').addEventListener('change', e => e.target.files[0] && uploadFile(e.target.files[0], 'mask3', 'mask3Name', false));
 
 document.addEventListener('DOMContentLoaded', () => { init().then(renderStagesFromPlan); });

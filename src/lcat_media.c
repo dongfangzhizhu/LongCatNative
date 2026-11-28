@@ -613,18 +613,82 @@ int lcat_speaker_masks_build(const unsigned char *mask1,
                              const unsigned char *mask2,
                              int grid_w, int grid_h, float *out,
                              char *error, size_t error_size) {
+    const unsigned char *masks[2];
+    masks[0] = mask1;
+    masks[1] = mask2;
+    return lcat_speaker_masks_build_n(masks, 2, grid_w, grid_h, out,
+                                      error, error_size);
+}
+
+/* L4b: nodes_wan.py's fallback when no SAM3 boxes exist.  With two speakers it
+ * is the left and right half of the frame inset by 10% on every side; the
+ * three-speaker slot is an extension that splits the frame into vertical
+ * thirds so the regions stay disjoint. */
+void lcat_speaker_masks_default(unsigned char *out, int grid_w, int grid_h,
+                                int index, int n) {
+    if (!out || grid_w <= 0 || grid_h <= 0 || index < 0 || n <= 0) return;
+    int y0 = (int)(grid_h * 0.1), y1 = grid_h - (int)(grid_h * 0.1);
+    int x0, x1;
+    if (n <= 2) {
+        int half = grid_w / 2;
+        int inset = (int)(half * 0.1);
+        x0 = index * half + inset;
+        x1 = (index + 1) * half - inset;
+    } else {
+        int third = grid_w / 3;
+        int inset = (int)(third * 0.1);
+        x0 = index * third + inset;
+        x1 = (index + 1) * third - inset;
+    }
+    if (y1 <= y0) { y0 = 0; y1 = grid_h; }
+    if (x1 <= x0) { x0 = 0; x1 = grid_w; }
+    memset(out, 0, (size_t)grid_w * (size_t)grid_h);
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+            out[(size_t)y * (size_t)grid_w + (size_t)x] = 255;
+}
+
+int lcat_speaker_masks_build_n(const unsigned char *const *masks, int n,
+                               int grid_w, int grid_h, float *out,
+                               char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
-    if (!mask1 || !mask2 || !out || grid_w <= 0 || grid_h <= 0) {
-        if (error && error_size) snprintf(error, error_size, "invalid speaker mask build arguments");
+    if (!masks || !out || grid_w <= 0 || grid_h <= 0 || n < 2 || n > 3) {
+        if (error && error_size)
+            snprintf(error, error_size, "invalid speaker mask build arguments");
         return LCATRT_ERR_INVALID_ARGUMENT;
     }
     size_t plane = (size_t)grid_w * (size_t)grid_h;
-    for (size_t i = 0; i < plane; ++i) {
-        float p1 = mask1[i] > 0 ? 1.0f : 0.0f;
-        float p2 = mask2[i] > 0 ? 1.0f : 0.0f;
-        out[i] = p1;
-        out[plane + i] = p2;
-        out[2 * plane + i] = (p1 == 0.0f && p2 == 0.0f) ? 1.0f : 0.0f;
+    /* Row `n` is the background.  ComfyUI builds it as the complement of the
+     * union of the speaker masks, in the order speaker1..N then background. */
+    unsigned char *scratch = (unsigned char *)malloc(plane);
+    if (!scratch) {
+        if (error && error_size) snprintf(error, error_size, "speaker mask OOM");
+        return LCATRT_ERR_OUT_OF_MEMORY;
     }
+    memset(out, 0, (size_t)(n + 1) * plane * sizeof(float));
+    memset(scratch, 0, plane);
+    for (int s = 0; s < n; ++s) {
+        float *row = out + (size_t)s * plane;
+        if (masks[s]) {
+            for (size_t i = 0; i < plane; ++i) {
+                if (masks[s][i]) { row[i] = 1.0f; scratch[i] = 1; }
+            }
+        } else {
+            /* Missing mask: synthesise the default region directly into the
+             * float row so a partially specified request still routes audio. */
+            unsigned char *tmp = (unsigned char *)malloc(plane);
+            if (!tmp) { free(scratch); return LCATRT_ERR_OUT_OF_MEMORY; }
+            lcat_speaker_masks_default(tmp, grid_w, grid_h, s, n);
+            for (size_t i = 0; i < plane; ++i) {
+                if (tmp[i]) { row[i] = 1.0f; scratch[i] = 1; }
+            }
+            free(tmp);
+        }
+    }
+    {
+        float *bg = out + (size_t)n * plane;
+        for (size_t i = 0; i < plane; ++i) bg[i] = scratch[i] ? 0.0f : 1.0f;
+    }
+    free(scratch);
     return LCATRT_OK;
 }

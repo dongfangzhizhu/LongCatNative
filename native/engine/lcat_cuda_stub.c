@@ -247,6 +247,18 @@ int lcat_cuda_vae_upload(const void *host, size_t bytes, void *dev) {
 int lcat_cuda_vae_download(const void *dev, void *host, size_t bytes) {
     (void)dev; (void)host; (void)bytes; return 0;
 }
+int lcat_cuda_vae_upload_frames_strided(const float *host, float *dev,
+                                        int channels, int frames, int offset,
+                                        int n, size_t plane) {
+    (void)host; (void)dev; (void)channels; (void)frames; (void)offset;
+    (void)n; (void)plane; return 0;
+}
+int lcat_cuda_vae_download_frames_strided(const float *dev, float *host,
+                                          int channels, int frames, int offset,
+                                          int n, size_t plane) {
+    (void)dev; (void)host; (void)channels; (void)frames; (void)offset;
+    (void)n; (void)plane; return 0;
+}
 int lcat_cuda_vae_conv3d_dev(const lcat_conv3d_desc *desc,
                              int in_t, int in_h, int in_w,
                              const float *d_x, const float *d_w,
@@ -278,3 +290,11 @@ int lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n) {
     (void)d_dst; (void)d_src; (void)n; return 0;
 }
 int lcat_cuda_vae_zero_dev(float *d_x, size_t n) { (void)d_x; (void)n; return 0; }
+int lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
+                                  int channels, int src_frames, int dst_frames,
+                                  int src_off, int dst_off, int n,
+                                  size_t plane) {
+    (void)d_src; (void)d_dst; (void)channels; (void)src_frames;
+    (void)dst_frames; (void)src_off; (void)dst_off; (void)n; (void)plane;
+    return 0;
+}

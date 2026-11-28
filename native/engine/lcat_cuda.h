@@ -226,6 +226,11 @@ void *lcat_cuda_vae_dev_alloc(size_t bytes);
 void  lcat_cuda_vae_dev_free(void *p);
 int   lcat_cuda_vae_upload(const void *host, size_t bytes, void *dev);
 int   lcat_cuda_vae_download(const void *dev, void *host, size_t bytes);
+/* Chunk-wise strided [C,frames,H,W] <-> compact [C,n,H,W] transfers. */
+int   lcat_cuda_vae_upload_frames_strided(const float *host, float *dev,
+          int channels, int frames, int offset, int n, size_t plane);
+int   lcat_cuda_vae_download_frames_strided(const float *dev, float *host,
+          int channels, int frames, int offset, int n, size_t plane);
 int   lcat_cuda_vae_conv3d_dev(const lcat_conv3d_desc *desc,
                                int in_t, int in_h, int in_w,
                                const float *d_x, const float *d_w,
@@ -241,6 +246,12 @@ int   lcat_cuda_vae_silu_dev(float *d_x, size_t n);
 int   lcat_cuda_vae_add_dev(float *d_x, const float *d_y, size_t n);
 int   lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n);
 int   lcat_cuda_vae_zero_dev(float *d_x, size_t n);
+/* M8m: channel-major frame shuffle shared by the device streaming decoder:
+ * dst[ch*dst_frames + dst_off + f] = src[ch*src_frames + src_off + f]. */
+int   lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
+                                    int channels, int src_frames, int dst_frames,
+                                    int src_off, int dst_off, int n,
+                                    size_t plane);
 
 #ifdef __cplusplus
 }

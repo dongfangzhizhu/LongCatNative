@@ -1425,6 +1425,7 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
   GEMM 仅占 0.2 s，不是瓶颈；真正瓶颈是 host 逐元素算子与 host↔device 往返。
   正确方向是把整个流式 resblock device 常驻（conv/norm/silu/add/cache 全在
   device，每 chunk 只在末尾下载一次），沿用 M8e DiT 三条链的经验。
+  **该方向已在 M8m 实施并验收**。
 - int8/scales 权重跨采样步 device 常驻：15.8 GB 权重 + 激活超过 24 GB，
   需配合激活流式调度或分段常驻。
 
@@ -1454,3 +1455,40 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     搬 device（conv/norm/silu/add/cache2/frame_slice/tail 全 device 常驻，
     权重 load 时一次上传，每 chunk 末尾只下载一次），而不是换 GEMM 精度
     或并行 host 算子。这是一个独立的大改造，未在 M8l 实施。
+
+## M8m. VAE 流式 resblock 全 device 化（M8l 结论落地）
+
+- [x] M8m **把 up2/up3 的整个流式 resblock 留在 device，真实分辨率解码 4× 加速且输出一致**。
+  - `lcat_vae_decoder.c`：
+    - `vae_conv` / `vae_resblock` / `vae_attn` / decoder 增加 `d_*` 权重指针；
+      `decoder_upload_weights()` 在 load 时一次性上传约 484 MB F32 权重，
+      任一上传失败即关闭 device 路径并继续走已验证的 host path。
+    - 新增 `upblock_run_stream_dev()`：feat_cache 常驻 VRAM，norm/silu/add/
+      conv3d/nearest2x/frame shuffle 全部 device 端执行；ping-pong 激活避免
+      每个 resblock 重新上传。
+    - **布局修正**：扩展 causal 输入按 `[C,2+n,H,W]` 步长，而 norm/silu/cache
+      更新要求紧凑 `[C,n,H,W]`。新增 `hidden/main/main2` 紧凑中间缓冲，并显式
+      用 `lcat_cuda_vae_frames_copy_dev()` 完成 cache build/update 与
+      `frame_tail`，解决了 K3 首轮 cos 0.7478 的错位。
+    - **显存修正**：49 帧 up3 若把整段输入/输出常驻 device，仅两块就约 15 GB，
+      加扩展缓冲和 6 个 cache 超过 24 GB，实测触发分页并退化到 504 s。
+      改为每 chunk 用 `cudaMemcpy2D` 从 host 按通道 gathered 上传/下载，
+      device 只保留 chunk 级 scratch，端到端回到 41 s。
+    - 默认启用 device 路径；`LCAT_VAE_STREAM_DEV=0` / `off` 可回退到 M8d
+      host streaming。单个 stage 的 device 分配失败会静默回退，不改变输出。
+  - `lcat_cuda.cu` / `lcat_cuda.h` / `lcat_cuda_stub.c`：新增
+    `lcat_cuda_vae_frames_copy_dev()` 和
+    `lcat_cuda_vae_upload_frames_strided()` /
+    `lcat_cuda_vae_download_frames_strided()`；CPU stub 同步补齐。
+  - **数值验证**：
+    - K3（`LCAT_VAE_STREAM_DEV` 默认 / `=1`）：max 2.62e-06、rms 3.63e-07、
+      cos 1.000000000，ALL PASS；`=0` host path 仍为 2.74e-06 / ALL PASS；
+      K2 卷积/_norm_/attention 全项 ALL PASS。
+    - K5 模式 1：host 41.9 s、device 36.9 s，两版 MP4 **逐字节一致**
+      （SHA256 `bc39522812e953fbfe6853a0712d77a5d75811b48256147d000e0f027aa781ce`）。
+  - **真实分辨率 A/B**（480×832 / 49 帧，`lcat_vae_bench`）：
+    host streaming 166.7 s → device 41.2 s（约 **4.0×**）；
+    up2 47.4 s → 6.4 s，up3 93.6 s → 8.5 s；
+    HOST 累计 silu 39.9 s → 6.8 s、add 4.0 s → 0.36 s。
+    head 仍为 11.4 s，是下一阶段可继续 device 化的目标。
+  - CUDA 增量构建 0 error；临时 `stream_dev` 诊断输出已清理。

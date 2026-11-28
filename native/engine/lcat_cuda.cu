@@ -2637,6 +2637,39 @@ int lcat_cuda_vae_download(const void *dev, void *host, size_t bytes) {
                           cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost));
 }
 
+/* M8m: copy one chunk between a host [C,frames,H,W] tensor and a compact
+ * device [C,n,H,W] buffer.  The whole-clip activation is too large to keep in
+ * VRAM at 480x832/49 frames (~7.5 GB each for input and output), so the
+ * streaming decoder uploads/downloads one chunk at a time.  cudaMemcpy2D
+ * gathers the per-channel frame offset without a host staging buffer. */
+int lcat_cuda_vae_upload_frames_strided(const float *host, float *dev,
+                                        int channels, int frames, int offset,
+                                        int n, size_t plane) {
+    if (!host || !dev || channels < 1 || frames < 1 || n < 1 || !plane ||
+        offset < 0 || offset + n > frames)
+        return set_error_msg("vae_upload_frames: bad arguments");
+    size_t width = (size_t)n * plane * sizeof(float);
+    return set_cuda_error("cudaMemcpy2D(vae upload frames)",
+        cudaMemcpy2D(dev, width,
+                     host + (size_t)offset * plane,
+                     (size_t)frames * plane * sizeof(float),
+                     width, (size_t)channels, cudaMemcpyHostToDevice));
+}
+
+int lcat_cuda_vae_download_frames_strided(const float *dev, float *host,
+                                          int channels, int frames, int offset,
+                                          int n, size_t plane) {
+    if (!host || !dev || channels < 1 || frames < 1 || n < 1 || !plane ||
+        offset < 0 || offset + n > frames)
+        return set_error_msg("vae_download_frames: bad arguments");
+    size_t width = (size_t)n * plane * sizeof(float);
+    return set_cuda_error("cudaMemcpy2D(vae download frames)",
+        cudaMemcpy2D(host + (size_t)offset * plane,
+                     (size_t)frames * plane * sizeof(float),
+                     dev, width, width, (size_t)channels,
+                     cudaMemcpyDeviceToHost));
+}
+
 int lcat_cuda_vae_rms_norm_dev(const float *d_x, const float *d_gamma,
                                int channels, int frames, int height, int width,
                                float eps, float *d_out) {
@@ -2715,6 +2748,44 @@ int lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n) {
     return set_cuda_error("cudaMemcpy(vae copy)",
                           cudaMemcpy(d_dst, d_src, n * sizeof(float),
                                      cudaMemcpyDeviceToDevice));
+}
+
+/* M8m: one channel-major frame-copy kernel serves every layout shuffle in the
+ * device-resident streaming decoder:
+ *   dst[ch*dst_f + dst_off + f] = src[ch*src_f + src_off + f], f in [0,n).
+ * Used for frame_slice, cache2 build/update and frame_tail. */
+__global__ void lcat_vae_frames_copy_kernel(const float *__restrict__ src,
+                                            float *__restrict__ dst,
+                                            int channels, int src_f, int dst_f,
+                                            int src_off, int dst_off, int n,
+                                            long plane) {
+    long total = (long)channels * n * plane;
+    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (long)gridDim.x * blockDim.x) {
+        long ch = idx / (n * plane);
+        long rem = idx % (n * plane);
+        int f = (int)(rem / plane);
+        long p = rem % plane;
+        dst[(ch * dst_f + dst_off + f) * plane + p] =
+            src[(ch * src_f + src_off + f) * plane + p];
+    }
+}
+
+int lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
+                                  int channels, int src_frames, int dst_frames,
+                                  int src_off, int dst_off, int n,
+                                  size_t plane) {
+    if (!d_src || !d_dst || channels < 1 || n < 1 || !plane ||
+        src_off < 0 || dst_off < 0 || src_off + n > src_frames ||
+        dst_off + n > dst_frames)
+        return set_error_msg("vae_frames_copy: bad arguments");
+    long total = (long)channels * n * (long)plane;
+    int blocks = (int)((total + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_vae_frames_copy_kernel<<<blocks, 256>>>(
+        d_src, d_dst, channels, src_frames, dst_frames, src_off, dst_off, n,
+        (long)plane);
+    return finish_kernel();
 }
 
 int lcat_cuda_vae_zero_dev(float *d_x, size_t n) {

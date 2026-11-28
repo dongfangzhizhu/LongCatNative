@@ -1039,11 +1039,14 @@
     K3 在 GPU 空闲下复测 OFF/ON 均 ALL PASS（on max 2.74e-06、
     cos 1.000000000），K2 全 PASS。按本项验收条件（up3/head 从
     242/13 s 降下来）已满足，标 `[x]`。
-  - **仍未完成（不阻塞本项）**：180 s 仍高于 FLOPs 相称的 30–60 s，
-    因为 up2/up3 resblock 的卷积仍走 F32 SGEMM（约 0.5–1 TFLOPS，
-    GEMM 本身不是瓶颈）；把 im2col GEMM 换成 bf16 tensor core
-    （沿用 `lcat_cuda_matmul_bf16` 的 cublasGemmEx 路线）是下一个独立
-    优化点，需在 K3 容差内验证数值后再启用。
+  - **仍未完成（不阻塞本项）**：180 s 仍高于 FLOPs 相称的 30–60 s。
+    **M8l 已证伪原假设**：卷积 GEMM 不是瓶颈——新增 `LCAT_VAE_CONV_PROF`
+    逐卷积分段计时显示，237 个卷积的 im2col+gemm+scatter 合计仅
+    7.7 s（其中 GEMM 仅 0.2 s）；真正的瓶颈是 host 逐元素算子
+    （`LCAT_VAE_PROF` 显示 silu 41 s、add 6 s）与 host↔device 往返。
+    bf16 tensor core GEMM 实测无端到端收益（GEMM 本就 0.2 s）且把 K3
+    max 误差从 2.7e-06 抬到 4.8e-03，已改回默认 F32 精确路径。
+    详见 M8l 记录。
 - [x] M8e **激活值每算子往返 PCIe 已消除：三条链 device 常驻，单层 14.4 s → 410 ms（35×）**
   M8b 的逐层拆解（4096 token）显示注意力降到 113 ms 后，单层剩下
   `weights` 486–577 ms + `rest` 1267–1498 ms。按参考实现的真实配置
@@ -1418,7 +1421,36 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
 - 真实分辨率（768×512、36 864 token）下的 DiT 单步时间重测：本机 32×32
   小几何端到端约 53.6 s/步，与参考 5.13 s/步的输入 token 数差约 9×，
   不是同一测量，需在参考几何下量化实际差距。
-- VAE up2/up3 卷积的 F32 SGEMM → bf16 tensor core（沿用 `lcat_cuda_matmul_bf16`
-  的 cublasGemmEx 路线），目标把 480×832 解码从 180 s 压到 30–60 s，需过 K3 容差。
+- ~~VAE up2/up3 卷积 F32 SGEMM → bf16 tensor core~~ **已由 M8l 证伪**：
+  GEMM 仅占 0.2 s，不是瓶颈；真正瓶颈是 host 逐元素算子与 host↔device 往返。
+  正确方向是把整个流式 resblock device 常驻（conv/norm/silu/add/cache 全在
+  device，每 chunk 只在末尾下载一次），沿用 M8e DiT 三条链的经验。
 - int8/scales 权重跨采样步 device 常驻：15.8 GB 权重 + 激活超过 24 GB，
   需配合激活流式调度或分段常驻。
+
+## M8l. VAE 解码瓶颈重新定位（证伪"GEMM 是瓶颈"，保留诊断工具）
+
+- [x] M8l **用分段计时重新定位 VAE 真实分辨率解码瓶颈，纠正过时的优化方向**。
+  M8d 交付后 remaining 课题假设 up3 的 102 s 来自 F32 SGEMM，本轮实测证伪：
+  - 新增 `LCAT_VAE_CONV_PROF`（`lcat_cuda.cu` 的 `vae_conv3d_sgemm_dev`）：
+    逐卷积分出 im2col / gemm / scatter 三段。480×832/49 帧下 237 个卷积
+    合计 im2col 4.5 s + gemm **0.2 s** + scatter 3.0 s = 7.7 s。
+    **GEMM 根本不是瓶颈**（单个 up3 conv 的 gemm 仅 2.3 ms）。
+  - 新增 `LCAT_VAE_PROF` 的 HOST 累计行：silu 41 s、add 6 s（单线程 host
+    逐元素循环，作用于 96×n×480×832 的张量）。这些算子与 GPU conv/norm
+    分处两端，数据每步 host↔device 往返。
+  - **bf16 tensor core GEMM 实验**：新增 `LCAT_VAE_CONV_BF16=1`（默认关闭），
+    im2col 直接输出 bf16、权重一次转 bf16、cublasGemmEx F32 累加。实测
+    端到端无收益（183 s vs F32 180 s，因 GEMM 本就 0.2 s），且 K3 max
+    从 2.74e-06 抬到 4.84e-03（逼近 5e-3 阈值）。已改回默认 F32 精确路径，
+    bf16 仅作显式 opt-in 保留供 GEMM-bound 形状将来使用。
+  - **host silu/add 并行化实验（已回退）**：16 线程把 silu 41→4.9 s、
+    add 6→2.2 s，但端到端反而 181 s vs 单线程 174 s——host 逐元素循环与
+    GPU 计算在流水线中重叠，多线程抢 CPU/带宽且每 chunk 建线程，得不偿失。
+    已回退为串行循环（保留计时）。
+  - 验证：K3 默认 F32 max 2.74e-06/cos 1.0、K2、K5 模式 1 真实出片全 PASS；
+    CUDA 增量构建 0 error；CPU stub 语法检查通过。
+  - **结论 / 下一步**：VAE 真实分辨率解码的正确优化是把整个流式 resblock
+    搬 device（conv/norm/silu/add/cache2/frame_slice/tail 全 device 常驻，
+    权重 load 时一次上传，每 chunk 末尾只下载一次），而不是换 GEMM 精度
+    或并行 host 算子。这是一个独立的大改造，未在 M8l 实施。

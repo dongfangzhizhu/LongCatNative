@@ -2110,6 +2110,40 @@ __global__ void lcat_vae_im2col_kernel(
     }
 }
 
+/* M8l: bf16 im2col.  The VAE checkpoint stores its weights as BF16 and the
+ * F32 im2col values are rounded on the way into the column matrix, so the
+ * tensor-core GEMM reads bf16 operands and accumulates in F32.  Kept as a
+ * separate kernel so the F32 reference path stays bit-for-bit unchanged. */
+__global__ void lcat_vae_im2col_bf16_kernel(
+    const float *__restrict__ x, __nv_bfloat16 *__restrict__ col,
+    int c_in, int in_t, int in_h, int in_w,
+    int kt, int kh, int kw, int st, int sh, int sw, int pad_t, int pad_s,
+    int out_t, int out_h, int out_w, long k_total,
+    int n_begin, int n_count) {
+    long total = k_total * (long)n_count;
+    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long)gridDim.x * blockDim.x) {
+        long k = idx / n_count;
+        int n = (int)(idx % n_count);
+        int n_global = n_begin + n;
+        int rem = (int)k;
+        int dx = rem % kw; rem /= kw;
+        int dy = rem % kh; rem /= kh;
+        int dt = rem % kt; rem /= kt;
+        int ic = rem;
+        int ox = n_global % out_w; n_global /= out_w;
+        int oy = n_global % out_h;
+        int ot = n_global / out_h;
+        int it = ot * st + dt - pad_t;
+        int iy = oy * sh + dy - pad_s;
+        int ix = ox * sw + dx - pad_s;
+        float v = 0.0f;
+        if (it >= 0 && it < in_t && iy >= 0 && iy < in_h && ix >= 0 && ix < in_w)
+            v = x[((long)ic * in_t + it) * in_h * in_w + (long)iy * in_w + ix];
+        col[idx] = __float2bfloat16(v);
+    }
+}
+
 /* Fold the bias and scatter the [O, n_count] GEMM result back into the
  * [O, n_total] output, which is not contiguous along n once chunked. */
 __global__ void lcat_vae_conv_scatter_kernel(
@@ -2143,16 +2177,30 @@ static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
                          desc->kernel_h * desc->kernel_w;
     const long n_total = (long)out_t * out_h * out_w;
     const long out_c = desc->out_channels;
-    long n_chunk = (long)(LCAT_VAE_COL_BYTES / (sizeof(float) * (size_t)k_total));
+    /* M8l: bf16 tensor-core GEMM was measured but gives NO end-to-end win
+     * (GEMM is only ~0.2 s of a 180 s decode) while raising K3 max error from
+     * 2.7e-06 to 4.8e-03.  Default to the exact F32 path; keep bf16 behind an
+     * explicit opt-in for future GEMM-bound shapes. */
+    const char *be = getenv("LCAT_VAE_CONV_BF16");
+    int use_bf16 = be && ((!strcmp(be, "1") || !strcmp(be, "on")));
+
+    /* bf16 halves the im2col footprint, so twice as many positions fit in a
+     * chunk; the GEMM itself moves onto the tensor cores.  F32 path is kept
+     * bit-for-bit for A/B and for the exact Kuae/ComfyUI reference. */
+    long n_chunk = (long)(LCAT_VAE_COL_BYTES /
+                    ((use_bf16 ? sizeof(__nv_bfloat16) : sizeof(float)) *
+                     (size_t)k_total));
     if (n_chunk < 1) n_chunk = 1;
     if (n_chunk > n_total) n_chunk = n_total;
 
-    float *dcol = NULL, *dtmp = NULL;
+    void *dcol = NULL;      /* float* (F32 path) or bfloat16* (bf16 path) */
+    float *dtmp = NULL;
+    __nv_bfloat16 *d_wb = NULL;
     int ok = 0;
     if (!set_cuda_error("cudaMalloc(conv3d col)",
-                        cudaMalloc((void **)&dcol,
-                                   (size_t)k_total * (size_t)n_chunk *
-                                   sizeof(float)))) goto cleanup;
+                        cudaMalloc(&dcol, (size_t)k_total * (size_t)n_chunk *
+                                   (use_bf16 ? sizeof(__nv_bfloat16)
+                                             : sizeof(float))))) goto cleanup;
     if (!set_cuda_error("cudaMalloc(conv3d tmp)",
                         cudaMalloc((void **)&dtmp,
                                    (size_t)out_c * (size_t)n_chunk *
@@ -2160,26 +2208,68 @@ static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
     if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
         goto cleanup;
 
+    if (use_bf16) {
+        /* The checkpoint stores VAE weights as BF16; the decoder uploaded them
+         * as F32, so round once here (out_c*k_total elements) and reuse for
+         * every chunk.  F32 accumulation keeps the result at bf16 rounding. */
+        size_t wb = (size_t)out_c * (size_t)k_total;
+        if (!set_cuda_error("cudaMalloc(conv3d wb)",
+                            cudaMalloc((void **)&d_wb,
+                                       wb * sizeof(*d_wb)))) goto cleanup;
+        int wb_blocks = (int)((wb + 255) / 256);
+        if (wb_blocks > 65535) wb_blocks = 65535;
+        lcat_f32_to_bf16_kernel<<<wb_blocks, 256>>>(d_weight, d_wb, (int64_t)wb);
+        if (!finish_kernel()) goto cleanup;
+    }
+
     const float alpha = 1.0f, beta = 0.0f;
+    const int conv_prof = getenv("LCAT_VAE_CONV_PROF") != NULL;
+    double t_im = 0, t_gemm = 0, t_sc = 0, t_mark = conv_prof ? lcat_now_ms() : 0;
+#define CONV_MARK(acc) do { if (conv_prof) { double n_ = lcat_now_ms(); acc += n_ - t_mark; t_mark = n_; } } while (0)
     for (long begin = 0; begin < n_total; begin += n_chunk) {
         long count = n_total - begin < n_chunk ? n_total - begin : n_chunk;
         int n_count = (int)count;
         long col_elems = k_total * count;
         int blocks = (int)((col_elems + 255) / 256);
         if (blocks > 65535) blocks = 65535;
-        lcat_vae_im2col_kernel<<<blocks, 256>>>(
-            d_x, dcol, desc->in_channels, in_t, in_h, in_w,
-            desc->kernel_t, desc->kernel_h, desc->kernel_w,
-            desc->stride_t, desc->stride_h, desc->stride_w,
-            desc->pad_front, desc->pad_spatial,
-            out_t, out_h, out_w, k_total, (int)begin, n_count);
+        if (use_bf16)
+            lcat_vae_im2col_bf16_kernel<<<blocks, 256>>>(
+                d_x, (__nv_bfloat16 *)dcol, desc->in_channels, in_t, in_h, in_w,
+                desc->kernel_t, desc->kernel_h, desc->kernel_w,
+                desc->stride_t, desc->stride_h, desc->stride_w,
+                desc->pad_front, desc->pad_spatial,
+                out_t, out_h, out_w, k_total, (int)begin, n_count);
+        else
+            lcat_vae_im2col_kernel<<<blocks, 256>>>(
+                d_x, (float *)dcol, desc->in_channels, in_t, in_h, in_w,
+                desc->kernel_t, desc->kernel_h, desc->kernel_w,
+                desc->stride_t, desc->stride_h, desc->stride_w,
+                desc->pad_front, desc->pad_spatial,
+                out_t, out_h, out_w, k_total, (int)begin, n_count);
         if (!finish_kernel()) goto cleanup;
+        CONV_MARK(t_im);
 
-        if (!set_cublas_error("cublasSgemm(vae conv3d)",
-                cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                            n_count, (int)out_c, (int)k_total,
-                            &alpha, dcol, n_count, d_weight, (int)k_total,
-                            &beta, dtmp, n_count))) goto cleanup;
+        if (use_bf16) {
+            /* Same column-major mapping as the F32 cublasSgemm below: row-major
+             * col[K,n] = column-major col^T[n,K] (lda=n), row-major w[O,K] =
+             * column-major w^T[K,O] (ldb=k), C row-major [O,n] = column-major
+             * [n,O] (ldc=n). */
+            if (!set_cublas_error("cublasGemmEx(vae conv3d bf16)",
+                    cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                 n_count, (int)out_c, (int)k_total, &alpha,
+                                 dcol, CUDA_R_16BF, n_count,
+                                 d_wb, CUDA_R_16BF, (int)k_total,
+                                 &beta, dtmp, CUDA_R_32F, n_count,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+                goto cleanup;
+        } else {
+            if (!set_cublas_error("cublasSgemm(vae conv3d)",
+                    cublasSgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                n_count, (int)out_c, (int)k_total,
+                                &alpha, (float *)dcol, n_count, d_weight,
+                                (int)k_total, &beta, dtmp, n_count))) goto cleanup;
+        }
+        CONV_MARK(t_gemm);
 
         long out_elems = out_c * count;
         blocks = (int)((out_elems + 255) / 256);
@@ -2187,10 +2277,20 @@ static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
         lcat_vae_conv_scatter_kernel<<<blocks, 256>>>(
             dtmp, d_bias, d_out, (int)out_c, n_total, (int)begin, n_count);
         if (!finish_kernel()) goto cleanup;
+        CONV_MARK(t_sc);
     }
+    if (conv_prof) {
+        fprintf(stderr, "conv-prof %s kt*kh*kw=%d in=%d out=%d K=%ld  "
+                "im2col %8.1f  gemm %8.1f  scatter %8.1f ms  chunks=%ld\n",
+                use_bf16 ? "bf16" : "f32", desc->kernel_t * desc->kernel_h * desc->kernel_w,
+                desc->in_channels, (int)out_c, k_total,
+                t_im, t_gemm, t_sc, (n_total + n_chunk - 1) / n_chunk);
+        fflush(stderr);
+    }
+#undef CONV_MARK
     ok = 1;
 cleanup:
-    cudaFree(dcol); cudaFree(dtmp);
+    cudaFree(dcol); cudaFree(dtmp); cudaFree(d_wb);
     return ok;
 }
 

@@ -374,15 +374,29 @@ static void dump_stage(const char *dir, const char *name,
     fclose(f);
 }
 
+/* M8l diag: cumulative host-side elementwise time (the streaming path runs
+ * these on the CPU while conv/norm are on the GPU, forcing PCIe round trips). */
+static double g_silu_ms = 0.0, g_add_ms = 0.0;
+
+/* M8l diag: host silu/add measured 41 s / 6 s at 480x832 and are the largest
+ * single host cost.  A 16-thread experiment cut silu to 4.9 s but total wall
+ * got slightly WORSE (181 s vs 174 s): the host loops overlap with GPU work
+ * in the pipeline, and spawning threads per chunk steals CPU/bandwidth from
+ * the H2D upload path.  Keep the simple serial loops; the real fix is to run
+ * the whole streaming resblock on device (M8l device chain). */
 static void silu_inplace(float *x, size_t n) {
+    double t0 = g_vae_prof ? vae_now_ms() : 0.0;
     for (size_t i = 0; i < n; ++i) {
         float v = x[i];
         x[i] = v / (1.0f + expf(-v));
     }
+    if (g_vae_prof) g_silu_ms += vae_now_ms() - t0;
 }
 
 static void add_inplace(float *x, const float *y, size_t n) {
+    double t0 = g_vae_prof ? vae_now_ms() : 0.0;
     for (size_t i = 0; i < n; ++i) x[i] += y[i];
+    if (g_vae_prof) g_add_ms += vae_now_ms() - t0;
 }
 
 static int resblock_run(const vae_resblock *rb, const float *x,
@@ -1090,6 +1104,9 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
         free(head_out);
     }
     free(act);
+    if (g_vae_prof)
+        fprintf(stderr, "vae-prof HOST silu %8.1f ms  add %8.1f ms\n",
+                g_silu_ms, g_add_ms);
     return ok;
 }
 

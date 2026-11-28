@@ -99,9 +99,32 @@
 - [x] M5 采样（OPSD4 + DMD4 + sigma 逐步日志 + rank128 LoRA 模块表）
 - [x] M6 Wan2.1 VAE + FFmpeg 出片 + 24GB 显存调度（模式 1/2 真实 MP4）
 - [x] M7 增量模式（sol_attn / RealESRGAN x2 / MuseTalk 1.5，四模式真实出片）
+- [x] M8 DiT 性能（权重设备端反量化 / staging pool / scratch 池化 /
+      融合归一化 / 预算化权重常驻 / 设备内激活接力 / 单遍 softmax；
+      参考几何单层 1680.7 ms → 778.2 ms，2.16×，数值逐位不变）
 
 对应逐任务验证记录与剩余质量缺口见 `plan.md`；发布说明与验收清单见
 `docs/RELEASE_NOTES.md`。
+
+## 性能现状（M8s 收敛，RTX 4090 / CUDA 13.3）
+
+参考几何 24×64×96（36 864 token）、2 层稳态、48 层权重预算化常驻：
+
+| 桶 | 基线 | M8s |
+|---|---:|---:|
+| 单层 total | 1680.7 ms | **778.2 ms** |
+| weights | 156.6 ms | 18.4 ms |
+| self-attn | 774.2 ms | 597.7 ms |
+| cross-attn | 132.2 ms | 28.4 ms |
+| FFN | 243.5 ms | 125.5 ms |
+| norm（LN+adaLN） | 332.4 ms | 0.0 ms |
+| PCIe/层 | 4241 MB | 1200 MB |
+
+剩余数量级收益只有两条路，都需要新 kernel：手写 flash attention
+（self 仍占 77%，当前实现已触 HBM 带宽上限）、audio block 设备化
+（把激活接力从两跳压到一跳）。诊断开关：`LCAT_DIT_PROF=1`、
+`LCAT_DIT_FINE=1`（分桶）、`LCAT_XFER_STAT=1`（PCIe 字节/带宽）、
+`LCAT_DIT_WRES_MARGIN_MB`（常驻显存预留，默认 8000）。
 
 ## M2 对齐现状（2026-11-27 收敛）
 

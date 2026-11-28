@@ -106,6 +106,32 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 - .NET / WebUI 侧新增的 additive 字段：`FaceCachePath` / `face_cache_path`、
   双人 `mask_1_path` / `mask_2_path`，模式 4 上传控件与校验已接入。
 
+### 5.1 DiT 性能（M8s）
+
+参考几何 24×64×96（36 864 token）、2 层稳态，单层 **1680.7 ms → 778.2 ms
+（2.16×）**，输出 `rms=16184.724521`、`cond cache diff = 0` 与优化前逐位一致。
+
+| 桶 | 基线 | M8s |
+|---|---:|---:|
+| total | 1680.7 ms | **778.2 ms** |
+| weights（设备端反量化） | 156.6 ms | 18.4 ms |
+| self-attn | 774.2 ms | 597.7 ms |
+| cross-attn | 132.2 ms | 28.4 ms |
+| FFN | 243.5 ms | 125.5 ms |
+| norm（LayerNorm + adaLN） | 332.4 ms | 0.0 ms |
+| PCIe 流量/层 | 4241 MB | 1200 MB |
+
+改动要点：LayerNorm + adaLN 融合进设备端 FFN 链；I8 权重常驻改为按可用
+显存预算化并默认开启；self / cross / FFN 三条设备链之间传递设备端激活
+（只上传/下载各一次）；两遍 online-softmax 合并为一遍。
+
+新增诊断开关（默认关闭，不影响行为）：
+`LCAT_XFER_STAT=1` 打印每层 PCIe 字节与达成带宽；
+`LCAT_DIT_FINE=1` 现在额外打印 `self/cross/ffn/audio/cond` 与
+`mod/norm/kv/other` 两行互斥分桶。
+新增调优开关：`LCAT_DIT_WRES_MARGIN_MB`（常驻权重时给激活预留的显存，
+默认 8000 MB）、`LCAT_DIT_WRESIDENT=<n>`（钉死常驻层数，`0`/`off` 关闭）。
+
 ## 6. 已知边界与未收敛项（非验收通过项）
 
 1. **G6b / F9（已收敛，不再是边界项）**：UMT5 完整 24 层自由传播对 ComfyUI 的

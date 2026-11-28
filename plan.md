@@ -1653,3 +1653,66 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     加速必须来自算法级改造（完整 warp-level flash attention 或非
     O(N²) 注意力），不应为有限收益引入高风险 kernel。常用诊断开关：
     `LCAT_ALLOC_STAT=1`、`LCAT_DEV_POOL_CAP_MB`、`LCAT_DIT_FINE=1`。
+
+## M8s. 分桶测量 → 融合归一化 / 权重常驻预算化 / 激活接力 / 单遍 softmax
+
+- [x] M8s **把 `rest` 从"最大未知项"拆成可归因的分桶，再逐项消除；参考几何
+  单层 1680.7 ms → 778.2 ms（2.16×），输出 rms 16184.724521 与 cond cache
+  diff 0 逐位不变。**
+  - **先测后改**：M8q/M8r 把 `rest`（total − weights − attn − self − cross −
+    ffn）当作一个黑箱，参考几何下它是 1518 ms，比任何单条链都大。新增
+    `g_dit_mod_ms / cond / norm / kv / audio` 五个互斥分桶（`LCAT_DIT_FINE=1`
+    打印两行），一次实测就定位到 `norm` 单桶 **332 ms**——那只是 1 次
+    `lcat_cuda_layernorm_f32` + 1 次 `lcat_cuda_affine_f32`。
+  - **`LCAT_XFER_STAT=1`（新增）**：在 `lcat_cuda_dev_upload/download` 内累计
+    字节与墙钟，直接打印每层 PCIe 流量与达成带宽。基线实测
+    **4241 MB / 458 ms / 8.7 GB/s**（pageable 同步 `cudaMemcpy`）。
+    这条数据把"带宽不足"和"流量冗余"两个不同病因分开：当时两者同时成立。
+  - **融合 norm2 + adaLN2 进 FFN（`ffn_dev_run_normed`）**：原路径把归一化激活
+    物化到 host 再交给 `ffn_dev_run` 二次上传。融合后 `d_x` 全程留在设备内，
+    一条链内完成 LayerNorm → adaLN → SwiGLU → gated residual。该链
+    **573 ms → 176 ms**，`norm` 桶归零。数值等价（同一组设备 kernel，
+    只是去掉 host 往返）。
+  - **权重常驻改为预算驱动且默认开启**：M8p 的 `LCAT_DIT_WRESIDENT` 是
+    all-or-nothing 开关，默认关闭，profile 恒为 "0 layers resident"。
+    改为先校验并汇总每层 I8+scales 字节数，再用 `cudaMemGetInfo` 减去
+    `LCAT_DIT_WRES_MARGIN_MB`（默认 8000）得到预算，**能放几层放几层**；
+    未常驻的层自动回落流式路径，因此任意层数都正确；分配失败时保留已
+    常驻的前缀层而不是全放弃。48 层 I8 载荷约 12.94 GB，24 GB 卡放得下。
+    `weights` 桶 **154 ms → 18 ms**。
+  - **设备内激活接力（`lcat_dev_act`）**：self-attn / cross-attn / FFN 读写同一个
+    noise 激活，却各自 upload+download 一次。改为链间传设备指针：self 交棒给
+    cross，cross 交棒给 FFN，只在入口上传、出口下载。带音频时 cross 之后必须
+    回落到 host（audio block 是 host 实现），因此退化为两跳。
+    `LCAT_DIT_XFER` 实测 **3432 MB → 1200 MB**。所有权约定：接收方接管缓冲并
+    负责释放，交棒时清空来源槽位——首版漏了这一步，导致 FFN 释放后
+    `cleanup` 二次释放，第二次 forward 在 head 报 `invalid argument`。
+    `LCAT_DIT_DUMP` 存在时自动关闭接力，保证对齐测试仍能看到每个中间张量。
+  - **单遍 online-softmax 融合**：`ml_onepass` 与 `exp_onepass` 两个 kernel 各读
+    一遍 S 分块。合并为 `lcat_attn_ml_exp_onepass_kernel`（块内先归约 tile max、
+    按 corr 缩放 acc、再算 exp 并写 P，一次读 S）。数学完全等价；
+    `lcat_attn_bench`（36 864 / 36 928）**593.8 ms → 483.2 ms**，
+    checksum rms 0.005584 不变。该链已处于 HBM 带宽上限
+    （S/P 流量约 523 GB @ ~1 TB/s），剩余收益只能来自真正的 flash attention。
+  - **参考几何分层实测**（24×64×96 = 36 864 token，2 层，稳态）：
+
+    | 桶 | 基线 | M8s | 说明 |
+    |---|---:|---:|---|
+    | total | 1680.7 | **778.2** | 2.16× |
+    | weights | 156.6 | 18.4 | 预算化常驻 |
+    | self | 774.2 | 597.7 | 单遍 softmax + 免往返 |
+    | cross | 132.2 | 28.4 | 激活接力 |
+    | ffn | 243.5 | 125.5 | 融合归一化 + 免往返 |
+    | norm | 332.4 | 0.0 | 融合进 FFN |
+    | mod | 25.0 | 24.1 | — |
+    | PCIe | 4241 MB | 1200 MB | 4241→1200 |
+
+  - **回归**：`lcat_dit_full_test` ALL PASS（rms 16184.724521、cond cache
+    diff 0）；`lcat_dit_align_test` cosine 0.999990849；`lcat_i2_test`、
+    `lcat_k1`–`k5`、`lcat_m3_test` 四模式真实出片全部 ALL PASS；
+    `lcat_dev_ops_test` / `lcat_cuda_test` / `lcat_ops_test` ALL PASS；
+    `lcat_attn_bench` checksum 不变。
+  - **结论**：分桶测量把优化从"猜最大项"变成"按实测排序"。下一步的
+    数量级收益只剩两条路：真正的手写 flash attention（self 仍占 77%），
+    以及把 audio block 设备化以把激活接力从两跳压到一跳。两者都需要新的
+    kernel，不建议在没有分桶数据的前提下动手。

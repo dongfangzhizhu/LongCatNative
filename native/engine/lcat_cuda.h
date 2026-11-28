@@ -54,6 +54,13 @@ int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n);
 int lcat_cuda_dev_copy(float *dst, const float *src, size_t n);
 int lcat_cuda_dev_sync(void);
+/* M8s: LCAT_XFER_STAT=1 accumulates every dev_upload/dev_download byte and
+ * wall time so a block can report its real PCIe cost and achieved bandwidth. */
+void lcat_cuda_xfer_stat_reset(void);
+void lcat_cuda_xfer_stat_dump(const char *tag);
+/* M8s: free/total device bytes, used to budget how many layers of I8 weights
+ * can stay resident without starving the activation working set. */
+int lcat_cuda_mem_info(uint64_t *free_bytes, uint64_t *total_bytes);
 /* out[m,n] = x[m,k] * w[k,n] + bias (device pointers, row-major). */
 int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k,
                          const float *w, int64_t n, const float *bias,
@@ -156,6 +163,16 @@ int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
                            const lcat_f32_tensor *v, float tau, int token_aug,
                            int sink0, int sink1, int sink_q0, int sink_q1,
                            lcat_f32_tensor *out);
+/* M9: same kernel with device-resident operands, so the DiT device chain can
+ * run mode 2's block-sparse attention without a PCIe round trip. */
+int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
+                           int T, int H, float tau, int token_aug,
+                           int sink0, int sink1, int sink_q0, int sink_q1,
+                           float *dout);
+/* M9: interleaved 1-D RoPE driven by a device-resident position vector, used
+ * by the audio cross-attention (replaces a 25 MB/frame cos/sin upload). */
+int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
+                          int dim);
 /* Elementwise gated GELU: out = gelu_tanh(a) * b. */
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out);

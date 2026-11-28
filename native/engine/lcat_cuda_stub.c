@@ -42,6 +42,11 @@ int lcat_cuda_dev_copy(float *d, const float *s, size_t n) {
     (void)d; (void)s; (void)n; return 0;
 }
 int lcat_cuda_dev_sync(void) { return 0; }
+void lcat_cuda_xfer_stat_reset(void) {}
+void lcat_cuda_xfer_stat_dump(const char *tag) { (void)tag; }
+int lcat_cuda_mem_info(uint64_t *f, uint64_t *t) {
+    (void)f; (void)t; return 0;
+}
 int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k, const float *w,
                          int64_t n, const float *b, float *o) {
     (void)x; (void)m; (void)k; (void)w; (void)n; (void)b; (void)o; return 0;
@@ -164,6 +169,17 @@ int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
                            lcat_f32_tensor *out) {
     (void)q; (void)k; (void)v; (void)tau; (void)token_aug;
     (void)sink0; (void)sink1; (void)sink_q0; (void)sink_q1; (void)out; return 0;
+}
+int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
+                           int T, int H, float tau, int token_aug,
+                           int sink0, int sink1, int sink_q0, int sink_q1,
+                           float *dout) {
+    (void)dq; (void)dk; (void)dv; (void)T; (void)H; (void)tau; (void)token_aug;
+    (void)sink0; (void)sink1; (void)sink_q0; (void)sink_q1; (void)dout; return 0;
+}
+int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
+                          int dim) {
+    (void)q; (void)pos; (void)rows; (void)heads; (void)dim; return 0;
 }
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {

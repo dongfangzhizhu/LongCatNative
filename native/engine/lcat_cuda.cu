@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static char g_last_error[512] = "no CUDA operation has failed";
 static char g_device_name[256] = "";
@@ -1001,68 +1002,10 @@ __global__ void lcat_attn_init_ml_kernel(float *m, float *l, int rows) {
     if (i < rows) { m[i] = -INFINITY; l[i] = 0.0f; }
 }
 
-/* Flash-style variant: fold (m, l) and rescale this row's F32 PV accumulator
- * in the same launch.  Every thread obtains the identical block-reduced
- * correction c, so the accumulator can be rescaled without publishing c to
- * global memory or launching a separate elementwise kernel.  Only tid 0 writes
- * the shared row state (same race fix as the two-sweep kernel). */
-__global__ void lcat_attn_ml_onepass_kernel(const float *__restrict__ s,
-                                            int rows, int cols, int q0, int k0,
-                                            int causal, int seq,
-                                            float *__restrict__ m,
-                                            float *__restrict__ l,
-                                            float *__restrict__ acc, int dim) {
-    __shared__ float scratch[128];
-    int row = blockIdx.x;
-    if (row >= rows) return;
-    int tid = threadIdx.x;
-    int q = q0 + row;
-    const float *srow = s + (int64_t)row * cols;
-
-    float lm = -INFINITY;
-    for (int c = tid; c < cols; c += blockDim.x) {
-        if (causal && k0 + c > q) continue;
-        lm = fmaxf(lm, srow[c]);
-    }
-    float tmax = block_reduce_max(lm, scratch);
-    float prev = m[row];
-    float newm = fmaxf(prev, tmax);
-    float c = (prev == -INFINITY) ? 0.0f : __expf(prev - newm);
-    float ls = 0.0f;
-    for (int col = tid; col < cols; col += blockDim.x) {
-        if (causal && k0 + col > q) continue;
-        ls += __expf(srow[col] - newm);
-    }
-    float tsum = block_reduce_sum(ls, scratch);
-    if (tid == 0) {
-        l[row] = l[row] * c + tsum;
-        m[row] = newm;
-    }
-    for (int d = tid; d < dim; d += blockDim.x)
-        acc[(int64_t)row * dim + d] *= c;
-}
-
-/* P for the one-pass path is exp(S - new_m), not normalised by the final l;
- * normalisation happens once when the accumulator is scattered to out. */
-__global__ void lcat_attn_exp_onepass_kernel(const float *__restrict__ s,
-                                             __nv_bfloat16 *__restrict__ p,
-                                             int rows, int cols, int q0, int k0,
-                                             int causal, int seq,
-                                             const float *__restrict__ m) {
-    int64_t total = (int64_t)rows * cols;
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (int64_t)gridDim.x * blockDim.x) {
-        int row = (int)(i / cols);
-        int c = (int)(i % cols);
-        float val = 0.0f;
-        if (!(causal && k0 + c > q0 + row))
-            val = __expf(s[i] - m[row]);
-        p[i] = __float2bfloat16(val);
-    }
-}
-
-/* Fold one score tile [rows, cols] into the running max / exponent sum of each
- * query row.  Sequential across key tiles, so it is launched once per tile. */
+/* Two-sweep running-max update used by the legacy (LCAT_ATTN_TC_ONEPASS=0)
+ * path.  Only one thread may fold the tile into the running (m, l): the pair
+ * lives in global memory, so `l[row] = l[row] * corr + tsum` executed by all
+ * 128 threads is a read-modify-write race. */
 __global__ void lcat_attn_ml_kernel(const float *__restrict__ s,
                                     int rows, int cols, int q0, int k0,
                                     int causal, int seq,
@@ -1089,13 +1032,6 @@ __global__ void lcat_attn_ml_kernel(const float *__restrict__ s,
         ls += __expf(srow[c] - newm);
     }
     float tsum = block_reduce_sum(ls, scratch);
-    /* Only one thread may fold the tile into the running (m, l): the pair lives
-     * in global memory, so `l[row] = l[row] * corr + tsum` executed by all 128
-     * threads is a read-modify-write race.  It happened to be harmless on the
-     * first tile (corr == 0 makes the update idempotent), which is why single
-     * tile sequences looked correct while any kseq > LCAT_ATTN_TC_TILE produced
-     * a different answer on every run.  The next kernel launch is stream
-     * ordered, so no trailing __syncthreads() is needed here. */
     if (threadIdx.x == 0) {
         l[row] = l[row] * corr + tsum;
         m[row] = newm;
@@ -1123,6 +1059,62 @@ __global__ void lcat_attn_exp_kernel(const float *__restrict__ s,
 __global__ void lcat_attn_inv_kernel(const float *l, float *inv, int rows) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows) inv[i] = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
+}
+
+/* M8s: fused online-softmax update and exponentiation for the one-pass path.
+ *
+ * The two-kernel version (ml_onepass then exp_onepass) read the score tile from
+ * HBM twice and launched twice per (head, q-tile, k-tile).  Attention is now
+ * HBM-bandwidth bound on that score tile, so folding the passes together drops
+ * one full read of S per tile -- 25% of the algorithm's traffic -- with an
+ * identical result: p = exp(s - m_new) with the same running max and rescale
+ * of the accumulator.
+ *
+ * One block per query row; `scratch` is reused by both reductions, and the
+ * explicit barrier keeps the second reduction from racing the first one's
+ * final read of scratch[0]. */
+__global__ void lcat_attn_ml_exp_onepass_kernel(
+        const float *__restrict__ s, __nv_bfloat16 *__restrict__ p,
+        int rows, int cols, int q0, int k0, int causal, int seq,
+        float *__restrict__ m, float *__restrict__ l,
+        float *__restrict__ acc, int dim) {
+    __shared__ float scratch[128];
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int tid = threadIdx.x;
+    int q = q0 + row;
+    const float *srow = s + (int64_t)row * cols;
+    __nv_bfloat16 *prow = p + (int64_t)row * cols;
+
+    float lm = -INFINITY;
+    for (int c = tid; c < cols; c += blockDim.x) {
+        if (causal && k0 + c > q) continue;
+        lm = fmaxf(lm, srow[c]);
+    }
+    float tmax = block_reduce_max(lm, scratch);
+    float prev = m[row];
+    float newm = fmaxf(prev, tmax);
+    float corr = (prev == -INFINITY) ? 0.0f : __expf(prev - newm);
+
+    /* fold the accumulator into the new max frame before adding this tile */
+    for (int d = tid; d < dim; d += blockDim.x)
+        acc[(int64_t)row * dim + d] *= corr;
+
+    float ls = 0.0f;
+    for (int c = tid; c < cols; c += blockDim.x) {
+        float val = 0.0f;
+        if (!(causal && k0 + c > q)) {
+            val = __expf(srow[c] - newm);
+            ls += val;
+        }
+        prow[c] = __float2bfloat16(val);
+    }
+    __syncthreads();
+    float tsum = block_reduce_sum(ls, scratch);
+    if (tid == 0) {
+        l[row] = l[row] * corr + tsum;
+        m[row] = newm;
+    }
 }
 
 /* One score tile: S[rows, cols] = (Q[q0..] * K[k0..]^T) * scale, row-major.
@@ -1300,17 +1292,9 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
                     if (!attn_tc_scores(h, (int)seq, (int)kseq, (int)dim, q0,
                                         rows, k0, cols, scale, d_q, d_k, d_s))
                         goto cleanup;
-                    lcat_attn_ml_onepass_kernel<<<rows, 128>>>(
-                        d_s, rows, cols, q0, k0, causal, (int)kseq,
+                    lcat_attn_ml_exp_onepass_kernel<<<rows, 128>>>(
+                        d_s, d_p, rows, cols, q0, k0, causal, (int)kseq,
                         d_m, d_l, d_acc, (int)dim);
-                    {
-                        int64_t total = (int64_t)rows * cols;
-                        int blocks = (int)((total + 255) / 256);
-                        if (blocks > 65535) blocks = 65535;
-                        lcat_attn_exp_onepass_kernel<<<blocks, 256>>>(
-                            d_s, d_p, rows, cols, q0, k0, causal,
-                            (int)kseq, d_m);
-                    }
                     {
                         const float one = 1.0f;
                         const __nv_bfloat16 *vb =
@@ -3118,9 +3102,86 @@ fail:
     return 0;
 }
 
-/* ------------------------------------------------------------------------ */
-/* L2: RealESRGAN 3x3 conv2d (zero pad, stride 1).                           */
-/* ------------------------------------------------------------------------ */
+/* M9: device-resident entry point for the block-sparse self-attention.
+ * The kernels above already take device pointers; only the operand
+ * marshalling and the output allocation differ, so the same code serves both
+ * the host-facing wrapper and the DiT device chain. */
+int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
+                           int T, int H, float tau, int token_aug,
+                           int sink0, int sink1, int sink_q0, int sink_q1,
+                           float *dout) {
+    if (!dq || !dk || !dv || !dout || T <= 0 || H <= 0) {
+        return set_error_msg("sol_attn_dev: bad arguments");
+    }
+    if (token_aug < 0 || token_aug > 256 || token_aug % 64)
+        return set_error_msg("sol_attn_dev: token_aug must be 0/64/128/256");
+    int N = (T + 63) / 64;
+    size_t blocks = (size_t)N * H * SOL_D;
+    size_t route = (size_t)N * H * N;
+    float *kc = NULL, *vc = NULL, *qc = NULL;
+    float *kmean = NULL, *kvar = NULL, *colmean = NULL, *thr = NULL;
+    uint8_t *exact = NULL;
+    if (cudaMalloc((void **)&kc, blocks * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&vc, blocks * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&qc, blocks * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&kmean, (size_t)H * SOL_D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&kvar, (size_t)H * SOL_D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&colmean, route * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&thr, (size_t)N * H * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&exact, route) != cudaSuccess) {
+        set_cuda_error("sol_attn_dev cudaMalloc", cudaGetLastError());
+        cudaFree(kc); cudaFree(vc); cudaFree(qc); cudaFree(kmean);
+        cudaFree(kvar); cudaFree(colmean); cudaFree(thr); cudaFree(exact);
+        return 0;
+    }
+    sol_pool_kernel<<<dim3(N, H), SOL_D>>>((float *)dq, (float *)dk, (float *)dv,
+                                           kc, vc, qc, T, H);
+    sol_stats_kernel<<<H, SOL_D>>>(kc, kmean, kvar, H, N);
+    sol_route_kernel<<<dim3(N, H), SOL_D>>>(qc, kc, kmean, kvar, colmean, thr,
+        exact, H, N, tau, token_aug, sink0, sink1, sink_q0, sink_q1);
+    sol_out_kernel<<<dim3(T, H), 128>>>((float *)dq, (float *)dk, (float *)dv,
+                                        vc, kmean, colmean, exact, dout, T, H, N);
+    int ok = finish_kernel();
+    cudaFree(kc); cudaFree(vc); cudaFree(qc); cudaFree(kmean);
+    cudaFree(kvar); cudaFree(colmean); cudaFree(thr); cudaFree(exact);
+    if (!ok) set_error_msg("sol_attn_dev: kernel failed");
+    return ok;
+}
+
+/* M9: interleaved 1-D RoPE for the audio cross-attention, with the position
+ * vector staying on the device.  The host path builds [rows,heads,dim]
+ * cos/sin tables (25 MB per frame at 1536x4096) and uploads them; this kernel
+ * derives the same angles from `pos` (6 KB) instead. */
+__global__ void lcat_rope_1d_pos_kernel(float *q, const float *pos, int rows,
+                                        int heads, int dim) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t half = (int64_t)rows * heads * (dim / 2);
+    if (idx >= half) return;
+    int j = (int)(idx % (dim / 2));
+    int64_t rest = idx / (dim / 2);
+    int h = (int)(rest % heads);
+    int r = (int)(rest / heads);
+    double omega = 1.0 / pow(10000.0, (double)(2 * j) / (double)dim);
+    double angle = (double)pos[r] * omega;
+    float c = cosf((float)angle), s = sinf((float)angle);
+    float *p = q + ((int64_t)r * heads + h) * dim;
+    float x0 = p[2 * j], x1 = p[2 * j + 1];
+    p[2 * j] = x0 * c - x1 * s;
+    p[2 * j + 1] = x0 * s + x1 * c;
+}
+
+int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
+                          int dim) {
+    if (!q || !pos || rows <= 0 || heads <= 0 || dim <= 0 || (dim & 1))
+        return set_error_msg("dev_rope_1d: bad arguments");
+    int64_t half = rows * (int64_t)heads * (dim / 2);
+    int64_t blocks = (half + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    lcat_rope_1d_pos_kernel<<<(int)blocks, 256>>>(q, pos, (int)rows, heads, dim);
+    return finish_kernel();
+}
+
+
 __global__ void lcat_conv2d_f32_kernel(const float *x, const float *w,
                                        const float *bias, float *out,
                                        int in_ch, int H, int W, int out_ch,
@@ -3414,18 +3475,74 @@ void lcat_cuda_alloc_stat_dump(void) {
             (unsigned long long)(g_pool_idle_bytes / (1024ULL * 1024ULL)));
 }
 
+/* M8s: PCIe transfer accounting.
+ *
+ * Every device sub-chain in a DiT block round-trips its activation through
+ * these two calls, and at realistic token counts (36k x 4096 F32 = 604 MB per
+ * pass) the traffic dominates the block.  Measuring bytes and wall time here
+ * is the only way to tell a bandwidth problem apart from a redundant-traffic
+ * problem, and those two need opposite fixes. */
+static int g_xfer_stat = -1;
+static double g_xfer_ms = 0.0;
+static long long g_xfer_bytes = 0;
+static long long g_xfer_calls = 0;
+
+static double xfer_now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static void xfer_account(size_t bytes, double ms) {
+    if (g_xfer_stat < 0) g_xfer_stat = getenv("LCAT_XFER_STAT") ? 1 : 0;
+    if (!g_xfer_stat) return;
+    g_xfer_bytes += (long long)bytes;
+    g_xfer_ms += ms;
+    g_xfer_calls += 1;
+}
+
+void lcat_cuda_xfer_stat_reset(void) {
+    g_xfer_ms = 0.0; g_xfer_bytes = 0; g_xfer_calls = 0;
+}
+
+int lcat_cuda_mem_info(uint64_t *free_bytes, uint64_t *total_bytes) {
+    size_t f = 0, t = 0;
+    cudaError_t err = cudaMemGetInfo(&f, &t);
+    if (err != cudaSuccess) return set_cuda_error("cudaMemGetInfo", err);
+    if (free_bytes) *free_bytes = (uint64_t)f;
+    if (total_bytes) *total_bytes = (uint64_t)t;
+    return 1;
+}
+
+void lcat_cuda_xfer_stat_dump(const char *tag) {
+    if (g_xfer_stat <= 0 || g_xfer_calls == 0) return;
+    double gbps = g_xfer_ms > 0.0
+        ? (double)g_xfer_bytes / (g_xfer_ms / 1000.0) / 1e9 : 0.0;
+    fprintf(stderr,
+            "xfer-stat %-12s %8.1f ms  %8.1f MB  %6lld calls  %6.1f GB/s\n",
+            tag ? tag : "", g_xfer_ms, (double)g_xfer_bytes / (1024.0 * 1024.0),
+            g_xfer_calls, gbps);
+    fflush(stderr);
+}
+
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n) {
     if (!dev || !host || !n) return set_error_msg("dev_upload: bad arguments");
-    return set_cuda_error("cudaMemcpy(dev_upload)",
-                          cudaMemcpy(dev, host, n * sizeof(float),
-                                     cudaMemcpyHostToDevice));
+    double t0 = xfer_now_ms();
+    int rc = set_cuda_error("cudaMemcpy(dev_upload)",
+                            cudaMemcpy(dev, host, n * sizeof(float),
+                                       cudaMemcpyHostToDevice));
+    xfer_account(n * sizeof(float), xfer_now_ms() - t0);
+    return rc;
 }
 
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n) {
     if (!host || !dev || !n) return set_error_msg("dev_download: bad arguments");
-    return set_cuda_error("cudaMemcpy(dev_download)",
-                          cudaMemcpy(host, dev, n * sizeof(float),
-                                     cudaMemcpyDeviceToHost));
+    double t0 = xfer_now_ms();
+    int rc = set_cuda_error("cudaMemcpy(dev_download)",
+                            cudaMemcpy(host, dev, n * sizeof(float),
+                                       cudaMemcpyDeviceToHost));
+    xfer_account(n * sizeof(float), xfer_now_ms() - t0);
+    return rc;
 }
 
 int lcat_cuda_dev_copy(float *dst, const float *src, size_t n) {

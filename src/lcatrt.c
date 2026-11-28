@@ -184,11 +184,27 @@ typedef struct {
     char *result_json;
     char error[1024];
     char output_path[1400];
+    char base_audio_path[1400]; /* schema_a: trimmed audio for short base clip */
+    char base_video_path[1400]; /* schema_a: generated or upscaled base clip */
     int64_t bytes;
     int sr_frames;       /* L2: frames written by the mode-3 SR stage */
     cJSON *phases;
     cJSON *vram_plan;     /* K6 residency budget, also emitted in result JSON */
 } gen_job;
+
+static double lcat_wall_sec(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
 
 static void gen_progress(gen_job *job, const char *phase, int done, int total) {
     if (job->cb.on_progress) {
@@ -293,38 +309,81 @@ static void k5_fill_noise(float *dst, size_t n, uint64_t seed) {
     for (size_t i = 0; i < n; ++i) dst[i] = k5_normal(&seed);
 }
 
-/* M9: the reference seeds every segment with `cond_latents`, the real
- * Wan2.1 VAE encoding of the start image (nodes_wan.py: `cond =
- * encode_ref_cached(start_image)`).  `lcat_media_decode_image` hands back
- * interleaved RGB already in [-1,1] -- which is exactly VAE.process_input
- * applied to [0,1] pixels -- so it only has to be de-interleaved into the
- * channel-major [3,t,h,w] the encoder wants. */
-static int k5_encode_ref_image(lcat_wan21_vae_encoder *enc, const float *rgb,
-                               int width, int height, int lat_h, int lat_w,
-                               float *out, char *error, size_t error_size) {
-    const size_t frame = (size_t)width * (size_t)height;
-    float *plane = (float *)malloc(3 * frame * sizeof(float));
+/* Encode `n_frames` interleaved [-1,1] RGB F32 frames [n_frames, H, W, 3]
+ * with the Wan2.1 VAE encoder into [16, (n_frames-1)/4+1, lat_h, lat_w].
+ * Used for both start_image (n_frames=1) and previous_frames[-trim_image:]
+ * during multi-segment continuation (nodes_wan.py:1767). */
+static int k5_encode_video_frames(lcat_wan21_vae_encoder *enc,
+                                  const float *rgb_interleaved,
+                                  int n_frames, int width, int height,
+                                  int lat_h, int lat_w,
+                                  float **out_lat, int *out_t_ptr,
+                                  char *error, size_t error_size) {
+    const size_t frame_px = (size_t)width * (size_t)height;
+    float *plane = (float *)malloc((size_t)3 * (size_t)n_frames * frame_px * sizeof(float));
     int out_t = 0, out_h = 0, out_w = 0;
-    int ok;
     if (!plane) {
-        snprintf(error, error_size, "reference latent OOM");
+        snprintf(error, error_size, "VAE encode plane OOM");
         return 0;
     }
-    for (int c = 0; c < 3; ++c)
-        for (size_t i = 0; i < frame; ++i)
-            plane[(size_t)c * frame + i] = rgb[i * 3 + (size_t)c];
-    lcat_wan21_vae_encode_shape(1, height, width, &out_t, &out_h, &out_w);
-    if (out_t != 1 || out_h != lat_h || out_w != lat_w) {
+    for (int f = 0; f < n_frames; ++f) {
+        const float *src = rgb_interleaved + (size_t)f * frame_px * 3;
+        for (int c = 0; c < 3; ++c) {
+            float *dst = plane + ((size_t)c * (size_t)n_frames + (size_t)f) * frame_px;
+            for (size_t i = 0; i < frame_px; ++i)
+                dst[i] = src[i * 3 + (size_t)c];
+        }
+    }
+    lcat_wan21_vae_encode_shape(n_frames, height, width, &out_t, &out_h, &out_w);
+    if (out_t < 1 || out_h != lat_h || out_w != lat_w) {
         snprintf(error, error_size,
                  "VAE encoder grid %dx%dx%d != latent %dx%d",
                  out_t, out_h, out_w, lat_h, lat_w);
         free(plane);
         return 0;
     }
-    ok = lcat_wan21_vae_encode(enc, plane, 1, height, width, out,
-                               error, error_size);
+    float *lat = (float *)malloc((size_t)16 * (size_t)out_t * (size_t)lat_h * (size_t)lat_w * sizeof(float));
+    if (!lat) {
+        snprintf(error, error_size, "VAE encode latent OOM");
+        free(plane);
+        return 0;
+    }
+    int ok = lcat_wan21_vae_encode(enc, plane, n_frames, height, width, lat,
+                                   error, error_size);
     free(plane);
-    return ok;
+    if (!ok) { free(lat); return 0; }
+    *out_lat = lat;
+    if (out_t_ptr) *out_t_ptr = out_t;
+    return 1;
+}
+
+/* Parse ComfyUI LongCatSolAttention dense_blocks string (e.g. "0,1,46,47" or
+ * "0-2,45-47") into a 64-bit layer bitmask. */
+static uint64_t k5_parse_dense_blocks(const char *spec) {
+    if (!spec || !*spec)
+        return (1ULL << 0) | (1ULL << 1) | (1ULL << 46) | (1ULL << 47);
+    uint64_t mask = 0;
+    const char *p = spec;
+    while (*p) {
+        while (*p && !isdigit((unsigned char)*p)) ++p;
+        if (!*p) break;
+        char *end = NULL;
+        long a = strtol(p, &end, 10);
+        p = end;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '-') {
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            long b = strtol(p, &end, 10);
+            p = end;
+            if (a > b) { long t = a; a = b; b = t; }
+            for (long i = a; i <= b; ++i)
+                if (i >= 0 && i < 64) mask |= (1ULL << (unsigned)i);
+        } else {
+            if (a >= 0 && a < 64) mask |= (1ULL << (unsigned)a);
+        }
+    }
+    return mask;
 }
 
 /* ComfyUI ModelSamplingFLOW.percent_to_sigma with LongCat's shift=7:
@@ -349,6 +408,7 @@ typedef struct {
     int ref_frame_index;                /* continuation identity slot */
     int ref_mask_range;                 /* latent frames that skip the ref */
     const lcat_f32_tensor *cond;        /* M9: [16,Tc,H,W] clean cond latents */
+    const lcat_f32_tensor *ref;         /* continuation: [16,H,W] identity ref */
     lcat_dit_cond_cache *cond_cache;    /* M9: LongCatCache equivalent */
     const lcat_lora_ctx *lora;          /* M8a: NULL keeps the base weights */
 } k5_predict_ctx;
@@ -361,25 +421,20 @@ static int k5_predict(const lcat_f32_tensor *x, float sigma,
     memset(&opts, 0, sizeof(opts));
     opts.num_layers = p->layers;
     opts.ffn_chunk = 8192;
-    /* nodes_wan.py: ref_frame_index / ref_mask_frame_range control how the
-     * identity reference frame attends when a segment continues from the
-     * previous one.  Both are advanced knobs (defaults 10 / 0). */
+    opts.ref_len = (p->ref && p->ref->data) ? 1 : 0;
     opts.ref_frame_index = p->ref_frame_index;
+    opts.has_ref_frame_index = 1;
     opts.ref_mask_range = p->ref_mask_range;
-    /* Single speaker stays [1,frames,32,768]; L4 dual audio is projected as
-     * [2,frames,32,768] and carries the external SAM3 speaker masks. */
     opts.num_speakers = p->speakers;
     opts.audio_embed = p->audio;
     opts.audio_strength = p->audio_strength;
+    opts.has_audio_strength = 1;
     opts.sol_attn = p->sol;
     opts.speaker_masks = p->speaker_masks;
     opts.speaker_masks_count = p->speaker_masks_count;
     opts.lora = p->lora;
-    /* M9: cond_latents replace the leading frames of x and stay clean, so the
-     * DiT only predicts T - Tc frames (model_longcat.py: `x =
-     * cat([cond_latents, x[:, :, num_cond_latents:]])`). */
     opts.cond_cache = p->cond_cache;
-    return lcat_dit_forward(p->model, x, sigma, p->context, p->cond, NULL,
+    return lcat_dit_forward(p->model, x, sigma, p->context, p->cond, p->ref,
                             &opts, out, error, error_size);
 }
 
@@ -440,11 +495,14 @@ static int k5_resolve_speakers(gen_job *job, cJSON *req, k5_speakers *sp) {
 }
 
 static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
-                       int width, int height, double *elapsed) {
+                       int width, int height,
+                       const char *audio_override, const char *out_override,
+                       double *elapsed) {
     lcatrt_handle *h = job->handle;
     const char *image = lcat_json_str(req, "image_path", "");
     const char *prompt = lcat_json_str(req, "prompt", K5_DEFAULT_PROMPT);
-    const char *out = lcat_json_str(req, "output_path", "");
+    const char *out = (out_override && *out_override) ? out_override
+                                                      : lcat_json_str(req, "output_path", "");
     uint64_t seed = (uint64_t)lcat_json_int(req, "seed", 42);
     int max_len = lcat_json_int(req, "text_max_len", 512);
     int layers = lcat_json_int(req, "dit_layers", 48);
@@ -457,6 +515,9 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     /* M9: nodes_wan.py's video_frame_offset picks the audio window of the full
      * video; each segment adds its own stride to it. */
     int video_frame_offset = lcat_json_int(req, "video_frame_offset", 0);
+    int dual_audio_concat = lcat_json_bool(req, "dual_audio_concat", 0);
+    float dmd_strength = (float)lcat_json_double(req, "dmd_lora_strength", 1.0);
+    float opsd_strength = (float)lcat_json_double(req, "opsd_lora_strength", 1.0);
     int status = LCATRT_ERR_GENERATE;
     int rc = 0, i = 0, segments_ready = 0, write_frames = 0;
     int lat_h = 0, lat_w = 0, seg_frames = 0;
@@ -471,18 +532,22 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     float *speaker_masks = NULL;
     float *pcm_sp[3] = {NULL, NULL, NULL};
     float *pcm = NULL, *image_rgb = NULL, *image_lat = NULL;
+    float *prev_cond_lat = NULL;
     float *stitched = NULL;
     const float **segments = NULL;
     k5_speakers spk;
+    char combined_audio_path[1400] = {0};
+    const char *soundtrack_path = NULL;
     lcat_f32_tensor ctx3 = {0}, ctx2 = {0};
     lcat_f32_tensor all_layers_sp[3] = {{0}, {0}, {0}};
     lcat_f32_tensor raw_audio = {0}, raw_multi = {0};
     lcat_f32_tensor multi_feat[3] = {{0}, {0}, {0}};
     lcat_f32_tensor audio_proj = {0};
     lcat_f32_tensor latent = {0}, noise = {0}, opsd = {0}, final = {0};
-    lcat_f32_tensor cond = {0};   /* M9: borrows image_lat, never freed here */
+    lcat_f32_tensor cond = {0}, ref_t = {0};
     lcat_dit_cond_cache cond_cache;
-    int cond_cache_on = 0;
+    int cond_cache_want = 0, cond_cache_dtype = LCAT_DIT_CACHE_F32;
+    int cond_cache_inited = 0;
     float *seg_rgb = NULL, *trimmed = NULL;
     lcat_segment_options segopt;
     lcat_segment_schedule sched;
@@ -504,7 +569,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     memset(&spk, 0, sizeof(spk));
     /* L1: LongCatSolAttention node parameters (mode 2 only).  start_percent
      * is 0.15 in the WebUI; ComfyUI converts it to sigma(0.85)=0.975409836,
-     * so only the first OPSD step (sigma=1.0) stays dense. */
+     * so only the first step (sigma=1.0) stays dense. */
     lcat_sol_attn_defaults(&sol_opts);
     sol_opts.tau = (float)lcat_json_double(req, "sol_tau", 1.3);
     sol_opts.token_aug = lcat_json_int(req, "sol_token_aug", 256);
@@ -513,13 +578,19 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     sol_opts.sigma_end = k5_percent_to_sigma(
         (float)lcat_json_double(req, "sol_end_percent", 1.0));
     sol_opts.min_tokens = lcat_json_int(req, "sol_min_tokens", 12288);
-    sol_opts.dense_blocks = (1ULL << 0) | (1ULL << 1) |
-                            (1ULL << 46) | (1ULL << 47);
+    sol_opts.dense_blocks = k5_parse_dense_blocks(
+        lcat_json_str(req, "sol_dense_blocks", "0,1,46,47"));
     if (strcmp(mode, "sol") != 0) sol_opts.enabled = 0;
-    t0 = (double)clock() / CLOCKS_PER_SEC;
+    t0 = lcat_wall_sec();
 
-    status = k5_resolve_speakers(job, req, &spk);
-    if (status != LCATRT_OK) return status;
+    if (audio_override && *audio_override) {
+        /* Mode 4 base-clip generation uses the single trimmed audio track. */
+        spk.audio[0] = audio_override;
+        spk.speakers = 1;
+    } else {
+        status = k5_resolve_speakers(job, req, &spk);
+        if (status != LCATRT_OK) return status;
+    }
     speakers = spk.speakers;
     if (!image || !*image || !spk.audio[0] || !*spk.audio[0])
         return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
@@ -533,7 +604,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                        "modes 1/2 need diffusion/text/audio/VAE weights; run model_info first");
     job->vram_plan = k6_vram_plan(h, job->error, sizeof(job->error));
     if (!job->vram_plan) return LCATRT_ERR_OUT_OF_MEMORY;
-    k5_phase(job, "vram_plan", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "vram_plan", (lcat_wall_sec() - t0) * 1000.0);
 
     /* The default prompt tokenises to 154 ids; SentencePiece Viterbi needs a
      * buffer at least as long as the tokenised text. */
@@ -544,14 +615,12 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     if (seg_frames < 5) seg_frames = 5;
     else if (seg_frames > 93) seg_frames = 93;
     if (overlap < 1) overlap = 1;
-    /* Do not silently clamp an inconsistent overlap: it changes the caller's
-     * intent and used to blow up later as "vae_stitch: segment N overflows
-     * output".  Reject it up front instead, before any weight is touched. */
     if (overlap >= seg_frames)
         return k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
                        "overlap_frames (%d) must be smaller than segment_frames (%d)",
                        overlap, seg_frames);
-    if (strength <= 0.0f) strength = 1.0f;
+    /* nodes_wan.py: audio_strength >= 0.0 (0.0 = pure null-audio state). */
+    if (strength < 0.0f) strength = 0.0f;
 
     if (out && *out) snprintf(job->output_path, sizeof(job->output_path), "%s", out);
     else snprintf(job->output_path, sizeof(job->output_path),
@@ -565,10 +634,10 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                                  job->error, sizeof(job->error));
     if (rc != LCATRT_OK) { status = rc; goto cleanup; }
 
-    /* One PCM buffer per speaker.  All of them are padded to the longest track
-     * so every speaker has the same number of 25 Hz audio frames, which is
-     * what the MultiTalk projection expects.  Audio is no longer truncated to
-     * 30 s: lcat_whisper_encode_planes concatenates 30 s windows. */
+    /* One PCM buffer per speaker.  In dual_audio_concat mode (ComfyUI
+     * longcat_avatar_2speakers.json), speakers speak sequentially: speaker s
+     * gets [silence(before), audio_s, silence(after)].  In parallel mode,
+     * shorter tracks are zero-padded to the longest track. */
     for (int s = 0; s < speakers; ++s) {
         rc = lcat_media_decode_audio(h, spk.audio[s], 16000, &pcm_sp[s],
                                      &pcm_samples_sp[s], job->error,
@@ -580,28 +649,55 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
             goto cleanup;
         }
     }
-    pcm_samples = pcm_samples_sp[0];
-    for (int s = 1; s < speakers; ++s)
-        if (pcm_samples_sp[s] > pcm_samples) pcm_samples = pcm_samples_sp[s];
-    for (int s = 0; s < speakers; ++s) {
-        if (pcm_samples_sp[s] >= pcm_samples) continue;
-        float *grown = (float *)realloc(pcm_sp[s],
-                                        (size_t)pcm_samples * sizeof(float));
-        if (!grown) {
-            status = k5_fail(job, LCATRT_ERR_OUT_OF_MEMORY,
-                             "audio%d padding OOM", s + 1);
-            goto cleanup;
+    if (speakers > 1 && dual_audio_concat) {
+        int total_n = 0;
+        for (int s = 0; s < speakers; ++s) total_n += pcm_samples_sp[s];
+        int offset = 0;
+        for (int s = 0; s < speakers; ++s) {
+            float *buf = (float *)calloc((size_t)total_n, sizeof(float));
+            if (!buf) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
+            memcpy(buf + offset, pcm_sp[s], (size_t)pcm_samples_sp[s] * sizeof(float));
+            offset += pcm_samples_sp[s];
+            free(pcm_sp[s]);
+            pcm_sp[s] = buf;
+            pcm_samples_sp[s] = total_n;
         }
-        pcm_sp[s] = grown;
-        memset(pcm_sp[s] + pcm_samples_sp[s], 0,
-               (size_t)(pcm_samples - pcm_samples_sp[s]) * sizeof(float));
-        pcm_samples_sp[s] = pcm_samples;
+        pcm_samples = total_n;
+    } else {
+        pcm_samples = pcm_samples_sp[0];
+        for (int s = 1; s < speakers; ++s)
+            if (pcm_samples_sp[s] > pcm_samples) pcm_samples = pcm_samples_sp[s];
+        for (int s = 0; s < speakers; ++s) {
+            if (pcm_samples_sp[s] >= pcm_samples) continue;
+            float *grown = (float *)realloc(pcm_sp[s],
+                                            (size_t)pcm_samples * sizeof(float));
+            if (!grown) {
+                status = k5_fail(job, LCATRT_ERR_OUT_OF_MEMORY,
+                                 "audio%d padding OOM", s + 1);
+                goto cleanup;
+            }
+            pcm_sp[s] = grown;
+            memset(pcm_sp[s] + pcm_samples_sp[s], 0,
+                   (size_t)(pcm_samples - pcm_samples_sp[s]) * sizeof(float));
+            pcm_samples_sp[s] = pcm_samples;
+        }
+    }
+    soundtrack_path = spk.audio[0];
+    if (speakers > 1) {
+        snprintf(combined_audio_path, sizeof(combined_audio_path),
+                 "%s/lcat_multi_audio_%llu.wav", h->work_dir,
+                 (unsigned long long)seed);
+        if (lcat_media_combine_audio(h, spk.audio, speakers, dual_audio_concat,
+                                     combined_audio_path, job->error,
+                                     sizeof(job->error)) == LCATRT_OK) {
+            soundtrack_path = combined_audio_path;
+        }
     }
     pcm = pcm_sp[0];
     duration = (double)pcm_samples / 16000.0;
     if (speakers > 1) gen_progress(job, "decode_audio2", 100, 100);
     gen_progress(job, "decode_inputs", 100, 100);
-    k5_phase(job, "decode_inputs", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "decode_inputs", (lcat_wall_sec() - t0) * 1000.0);
 
     gen_progress(job, "text_encode", 0, 100);
     ids = (int32_t *)calloc((size_t)max_len, sizeof(int32_t));
@@ -624,13 +720,10 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     ctx2.ndim = 2; ctx2.shape[0] = max_len; ctx2.shape[1] = 4096;
     ctx2.shape[2] = ctx2.shape[3] = 0;
     gen_progress(job, "text_encode", 100, 100);
-    k5_phase(job, "text_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "text_encode", (lcat_wall_sec() - t0) * 1000.0);
 
     gen_progress(job, "whisper_encode", 0, 100);
     whisper_opts.layers = 32;
-    /* One 30 s window per pass; lcat_whisper_encode_planes concatenates as many
-     * windows as the waveform needs, so long narration keeps its full length
-     * (comfy/audio_encoders/whisper.py does the same). */
     for (int s = 0; s < speakers; ++s) {
         int frames_out = 0;
         if (!lcat_whisper_encode_planes(h->models.audio_encoder.path,
@@ -653,28 +746,29 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         }
     }
     gen_progress(job, "whisper_encode", 100, 100);
-    k5_phase(job, "whisper_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "whisper_encode", (lcat_wall_sec() - t0) * 1000.0);
 
     lat_h = height / 8;
     lat_w = width / 8;
     plane = (size_t)lat_h * (size_t)lat_w;
-    image_lat = (float *)malloc(16 * plane * sizeof(float));
-    if (!image_lat) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
-    /* M9: encode the reference frame with the real Wan2.1 VAE encoder.  The
-     * encoder working set is ~250 MB of host weights, so it is loaded for this
-     * single encode and released before sampling starts. */
+    /* M9: encode the reference frame with the real Wan2.1 VAE encoder. */
     gen_progress(job, "vae_encode_ref", 0, 100);
     encoder = lcat_wan21_vae_encoder_load(h->models.vae.path,
                                           job->error, sizeof(job->error));
     if (!encoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
-    if (!k5_encode_ref_image(encoder, image_rgb, width, height, lat_h, lat_w,
-                             image_lat, job->error, sizeof(job->error))) {
-        status = LCATRT_ERR_GENERATE; goto cleanup;
+    {
+        int ref_t_out = 0;
+        if (!k5_encode_video_frames(encoder, image_rgb, 1, width, height,
+                                    lat_h, lat_w, &image_lat, &ref_t_out,
+                                    job->error, sizeof(job->error)) ||
+            ref_t_out != 1) {
+            status = LCATRT_ERR_GENERATE; goto cleanup;
+        }
     }
     lcat_wan21_vae_encoder_free(encoder);
     encoder = NULL;
     gen_progress(job, "vae_encode_ref", 100, 100);
-    k5_phase(job, "vae_encode_ref", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "vae_encode_ref", (lcat_wall_sec() - t0) * 1000.0);
 
     if (speakers > 1) {
         mask_w = lat_w / 2;
@@ -707,8 +801,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                                         job->error, sizeof(job->error));
         if (rc != LCATRT_OK) { status = rc; goto cleanup; }
         gen_progress(job, "dual_mask_decode", 100, 100);
-        k5_phase(job, "dual_mask_decode",
-                 ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+        k5_phase(job, "dual_mask_decode", (lcat_wall_sec() - t0) * 1000.0);
     }
     gen_progress(job, "prepare_sampler", 100, 100);
 
@@ -729,9 +822,9 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     if (!segments || !stitched) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
     gen_progress(job, "prepare_segments", 100, 100);
 
-    /* M8a: ComfyUI's LongCat-Avatar workflow runs the 4 high-noise steps with
-     * the OPSD rank-128 LoRA and the 4 low-noise steps with the DMD one, using
-     * LoraLoaderBypassModelOnly so the 15.9 GB base weights never reload. */
+    /* ComfyUI's LongCat-Avatar workflow (nodes 2, 3, 120, 121) runs the 4
+     * high-noise steps with the DMD rank-128 LoRA and the 4 low-noise steps
+     * with the OPSD one, using LoraLoaderBypassModelOnly so the base never reloads. */
     if (lcat_json_bool(req, "use_bypass_lora", 1)) {
         if (!h->models.lora_dmd.present || !h->models.lora_opsd.present) {
             status = k5_fail(job, LCATRT_ERR_MODEL,
@@ -765,59 +858,93 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         ? (size_t)(speakers + 1) * (size_t)mask_w * (size_t)mask_h : 0;
     pctx.ref_frame_index = ref_index;
     pctx.ref_mask_range = ref_range;
-    /* M9: one latent frame of clean conditioning; the DiT replaces x's leading
-     * frames with it and only predicts the rest. */
-    cond.ndim = 4;
-    cond.shape[0] = 16;
-    cond.shape[1] = 1;
-    cond.shape[2] = lat_h;
-    cond.shape[3] = lat_w;
-    cond.data = image_lat;
-    pctx.cond = &cond;
-    /* M9: LongCatCache equivalent.  The reference node's `device` knob picks
-     * where the clean-frame cache lives (auto/gpu/cpu) or turns it off so the
-     * condition stream is recomputed every step; nothing is persisted to disk.
-     * Our cache is host-resident, so auto/gpu/cpu all mean "keep it in RAM"
-     * and only `off` changes behaviour.  `dtype` is the storage precision. */
+    /* Identity reference view of image_lat: [16, lat_h, lat_w]. */
+    ref_t.ndim = 3;
+    ref_t.shape[0] = 16;
+    ref_t.shape[1] = lat_h;
+    ref_t.shape[2] = lat_w;
+    ref_t.data = image_lat;
     {
         const char *cdev = lcat_json_str(req, "longcat_cache", "auto");
         const char *cdt = lcat_json_str(req, "longcat_cache_dtype", "default");
-        int dtype = LCAT_DIT_CACHE_F32;
-        int use = !(cdev && (!strcmp(cdev, "off") || !strcmp(cdev, "0") ||
-                             !strcmp(cdev, "false")));
-        if (cdt && !strcmp(cdt, "int8")) dtype = LCAT_DIT_CACHE_I8;
-        else if (cdt && !strcmp(cdt, "int4")) dtype = LCAT_DIT_CACHE_I4;
-        if (use && lat_h >= 2 && lat_w >= 2) {
-            const int dit_hw = (lat_h / 2) * (lat_w / 2);
-            if (!lcat_dit_cache_init_dtype(&cond_cache, layers, dit_hw, dtype)) {
-                status = k5_fail(job, LCATRT_ERR_OUT_OF_MEMORY,
-                                 "LongCatCache init failed (layers=%d hw=%d)",
-                                 layers, dit_hw);
-                goto cleanup;
-            }
-            cond_cache_on = 1;
-        }
+        cond_cache_dtype = LCAT_DIT_CACHE_F32;
+        cond_cache_want = !(cdev && (!strcmp(cdev, "off") || !strcmp(cdev, "0") ||
+                                     !strcmp(cdev, "false")));
+        if (cdt && !strcmp(cdt, "int8")) cond_cache_dtype = LCAT_DIT_CACHE_I8;
+        else if (cdt && !strcmp(cdt, "int4")) cond_cache_dtype = LCAT_DIT_CACHE_I4;
     }
 
     for (i = 0; i < sched.count; ++i) {
         int frames = sched.items[i].frames;
         int start = (int)sched.items[i].frame_offset + video_frame_offset;
         int dec_frames = 0;
+        int seg_tc = 1;
+        int seg_nref = 0;
         if (h->cancelled) {
             status = LCATRT_ERR_CANCELLED;
             snprintf(job->error, sizeof(job->error), "generation cancelled");
             goto cleanup;
         }
-        /* M9: nodes_wan.py selects the audio window as
-         * `get_audio_embeds(encoded, video_frame_offset,
-         * video_frame_offset + length)` and pads the track by repeating its
-         * last frame until the window fits, so the window start is never
-         * shifted back -- a segment past the end of the track keeps its true
-         * offset and reads the final (silent) frame. */
         if (start < 0) start = 0;
 
-        /* [frames,5,5,1280] per speaker, viewed as [1,frames,5,5*1280] for the
-         * MultiTalk projection. */
+        /* Multi-segment continuation (nodes_wan.py:1764-1774):
+         * Segment 0 uses start_image (Tc=1, ref=NULL).
+         * Segment i>0 re-encodes the last trim_image frames of segment i-1 as
+         * cond_latents (Tc = (trim_image-1)/4 + 1) and passes start_image as
+         * reference_latent (n_ref=1) to maintain identity and motion continuity. */
+        free(prev_cond_lat); prev_cond_lat = NULL;
+        if (i > 0 && segments[i - 1]) {
+            int prev_frames = sched.items[i - 1].frames;
+            int ov = overlap < prev_frames ? overlap : prev_frames;
+            int trim_img = ((ov - 1) / 4) * 4 + 1;
+            if (trim_img < 1) trim_img = 1;
+            const float *prev_tail = segments[i - 1] +
+                (size_t)(prev_frames - trim_img) * 3 * (size_t)width * (size_t)height;
+            gen_progress(job, "vae_encode_prev", 0, 100);
+            encoder = lcat_wan21_vae_encoder_load(h->models.vae.path,
+                                                  job->error, sizeof(job->error));
+            if (!encoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
+            if (!k5_encode_video_frames(encoder, prev_tail, trim_img, width, height,
+                                        lat_h, lat_w, &prev_cond_lat, &seg_tc,
+                                        job->error, sizeof(job->error))) {
+                status = LCATRT_ERR_GENERATE; goto cleanup;
+            }
+            lcat_wan21_vae_encoder_free(encoder);
+            encoder = NULL;
+            gen_progress(job, "vae_encode_prev", 100, 100);
+            cond.ndim = 4;
+            cond.shape[0] = 16; cond.shape[1] = seg_tc;
+            cond.shape[2] = lat_h; cond.shape[3] = lat_w;
+            cond.data = prev_cond_lat;
+            seg_nref = 1;
+        } else {
+            cond.ndim = 4;
+            cond.shape[0] = 16; cond.shape[1] = 1;
+            cond.shape[2] = lat_h; cond.shape[3] = lat_w;
+            cond.data = image_lat;
+            seg_tc = 1;
+            seg_nref = 0;
+        }
+
+        /* Reset LongCatCache for this segment's condition shape (n_ref + seg_tc). */
+        if (cond_cache_inited) {
+            lcat_dit_cache_free(&cond_cache);
+            cond_cache_inited = 0;
+        }
+        if (cond_cache_want && lat_h >= 2 && lat_w >= 2) {
+            const int dit_hw = (lat_h / 2) * (lat_w / 2);
+            const int cache_len = (seg_nref + seg_tc) * dit_hw;
+            if (!lcat_dit_cache_init_dtype(&cond_cache, layers, cache_len,
+                                           cond_cache_dtype)) {
+                status = k5_fail(job, LCATRT_ERR_OUT_OF_MEMORY,
+                                 "LongCatCache init failed (layers=%d len=%d)",
+                                 layers, cache_len);
+                goto cleanup;
+            }
+            cond_cache_inited = 1;
+        }
+
+        /* [frames,5,5,1280] per speaker -> MultiTalk projection. */
         for (int s = 0; s < speakers; ++s) {
             memset(&raw_multi, 0, sizeof(raw_multi));
             if (!lcat_whisper_planes_window(&all_layers_sp[s], start,
@@ -843,9 +970,6 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                 status = LCATRT_ERR_GENERATE; goto cleanup;
             }
         } else {
-            /* H4's audio projection takes [speakers,frames,5,5*1280]; the
-             * per-speaker Whisper planes are copied into one contiguous
-             * tensor in speaker order. */
             size_t per_speaker = (size_t)frames * 5 * 5 * 1280;
             memset(&raw_multi, 0, sizeof(raw_multi));
             raw_multi.ndim = 4;
@@ -885,20 +1009,21 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         k5_fill_noise(noise.data, latent_elems, sched.items[i].noise_seed);
         k5_fill_noise(latent.data, latent_elems,
                       sched.items[i].noise_seed ^ 0x9e3779b97f4a7c15ULL);
-        /* M9: the reference passes cond_latents as a clean prefix, so the
-         * model never touches these frames; the sampler leaves whatever the
-         * initial value was there, and `final` gets the real latent back
-         * below (ComfyUI's sampler lands on cond_latents by construction). */
-        if (t > 1) {
+        if (t > seg_tc) {
             pctx.cond = &cond;
-            pctx.cond_cache = cond_cache_on ? &cond_cache : NULL;
+            pctx.ref = seg_nref ? &ref_t : NULL;
+            pctx.cond_cache = cond_cache_inited ? &cond_cache : NULL;
         } else {
             pctx.cond = NULL;
+            pctx.ref = NULL;
             pctx.cond_cache = NULL;
         }
 
+        /* Parity fix: ComfyUI runs DMD on high sigmas (steps 0..3, add_noise=true)
+         * and OPSD on low sigmas (steps 4..7, add_noise=false) — see nodes 2/3/120/121
+         * in longcat_avatar_single_speaker.json and nodes_wan.py:1773. */
         if (lora_loaded &&
-            !lcat_lora_set_active(&lora_ctx, LCAT_LORA_OPSD, 1.0f,
+            !lcat_lora_set_active(&lora_ctx, LCAT_LORA_DMD, dmd_strength,
                                   job->error, sizeof(job->error))) {
             status = LCATRT_ERR_MODEL; goto cleanup;
         }
@@ -907,7 +1032,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
             status = LCATRT_ERR_GENERATE; goto cleanup;
         }
         if (lora_loaded &&
-            !lcat_lora_set_active(&lora_ctx, LCAT_LORA_DMD, 1.0f,
+            !lcat_lora_set_active(&lora_ctx, LCAT_LORA_OPSD, opsd_strength,
                                   job->error, sizeof(job->error))) {
             status = LCATRT_ERR_MODEL; goto cleanup;
         }
@@ -915,24 +1040,26 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                               job->error, sizeof(job->error))) {
             status = LCATRT_ERR_GENERATE; goto cleanup;
         }
-        /* M9: restore the clean cond frames the sampler left at their initial
-         * value (the DiT reports zero velocity there). */
-        if (t > 1) {
+        /* Restore all seg_tc clean condition latent frames. */
+        if (t > seg_tc && pctx.cond) {
             for (int c = 0; c < 16; ++c)
                 memcpy(final.data + (size_t)c * (size_t)t * plane,
-                       image_lat + (size_t)c * plane,
-                       plane * sizeof(float));
+                       pctx.cond->data + (size_t)c * (size_t)seg_tc * plane,
+                       (size_t)seg_tc * plane * sizeof(float));
         }
         gen_progress(job, "sample_segment", 100, 100);
 
-        /* K6: the VAE working set is loaded only after DiT sampling has fully
-         * released the sampler scratch, and freed before the next segment. */
+        /* Release persistent DiT GPU weight pool & scratch before loading
+         * Wan2.1 VAE decoder so 24 GB VRAM never spills or OOMs (K6). */
+        lcat_dit_release_cache();
+
+        /* K6: load VAE decoder only after sampling, release before next segment. */
         gen_progress(job, "vae_load", 0, 100);
         decoder = lcat_wan21_vae_decoder_load(h->models.vae.path,
                                               job->error, sizeof(job->error));
         if (!decoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
         gen_progress(job, "vae_load", 100, 100);
-        k5_phase(job, "vae_load", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+        k5_phase(job, "vae_load", (lcat_wall_sec() - t0) * 1000.0);
 
         frame_elems = 3 * (size_t)width * (size_t)height;
         seg_rgb = (float *)malloc(frame_elems * (size_t)dec_frames * sizeof(float));
@@ -947,9 +1074,26 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         lcat_wan21_vae_decoder_free(decoder);
         decoder = NULL;
         gen_progress(job, "vae_release", 100, 100);
-        k5_phase(job, "vae_release", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+        k5_phase(job, "vae_release", (lcat_wall_sec() - t0) * 1000.0);
 
-        memcpy(trimmed, seg_rgb, frame_elems * (size_t)frames * sizeof(float));
+        /* Transpose Wan2.1 VAE output from channel-major [3, dec_frames, H, W]
+         * into interleaved per-frame [frames, H, W, 3] for stitching, next-segment
+         * re-encoding, and FFmpeg RGB24 output. */
+        {
+            const size_t px = (size_t)width * (size_t)height;
+            const size_t cstride = (size_t)dec_frames * px;
+            for (int f = 0; f < frames; ++f) {
+                const float *r = seg_rgb + (size_t)f * px;
+                const float *g = seg_rgb + cstride + (size_t)f * px;
+                const float *b = seg_rgb + 2 * cstride + (size_t)f * px;
+                float *dst = trimmed + (size_t)f * px * 3;
+                for (size_t p = 0; p < px; ++p) {
+                    dst[p * 3 + 0] = r[p];
+                    dst[p * 3 + 1] = g[p];
+                    dst[p * 3 + 2] = b[p];
+                }
+            }
+        }
         gen_progress(job, "vae_decode_segment", 100, 100);
         ((float **)segments)[i] = trimmed;
         segments_ready++;
@@ -960,7 +1104,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         lcat_f32_free(&audio_proj);
         gen_progress(job, "longcat_generate", (int)(100 * (i + 1) / sched.count), 100);
     }
-    k5_phase(job, "longcat_generate", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "longcat_generate", (lcat_wall_sec() - t0) * 1000.0);
 
     if (!lcat_vae_stitch_frames(segments, &sched, 3, width, height,
                                 stitched, job->error, sizeof(job->error))) {
@@ -975,17 +1119,18 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
 
     gen_progress(job, "write_mp4", 0, 100);
     rc = lcat_media_write_mp4(h, job->output_path, stitched, write_frames,
-                              width, height, fps, spk.audio[0],
+                              width, height, fps, soundtrack_path,
                               job->error, sizeof(job->error));
     if (rc != LCATRT_OK) { status = rc; goto cleanup; }
     if (stat(job->output_path, &st) == 0) job->bytes = (int64_t)st.st_size;
     gen_progress(job, "write_mp4", 100, 100);
-    k5_phase(job, "write_mp4", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
-    now = (double)clock() / CLOCKS_PER_SEC;
+    k5_phase(job, "write_mp4", (lcat_wall_sec() - t0) * 1000.0);
+    now = lcat_wall_sec();
     if (elapsed) *elapsed += now - t0;
     status = LCATRT_OK;
 
 cleanup:
+    lcat_dit_release_cache();
     if (lora_loaded) lcat_lora_free(&lora_ctx);
     for (i = 0; i < segments_ready; ++i) free((void *)segments[i]);
     free(segments);
@@ -994,6 +1139,7 @@ cleanup:
     free(trimmed);
     free(image_rgb);
     free(image_lat);
+    free(prev_cond_lat);
     for (int s = 0; s < 3; ++s) free(pcm_sp[s]);
     for (int s = 0; s < 3; ++s) free(mask_bytes[s]);
     free(speaker_masks);
@@ -1012,21 +1158,27 @@ cleanup:
     lcat_segment_plan_free(&sched);
     lcat_wan21_vae_decoder_free(decoder);
     lcat_wan21_vae_encoder_free(encoder);
-    lcat_dit_cache_free(&cond_cache);
+    if (cond_cache_inited) lcat_dit_cache_free(&cond_cache);
+    if (combined_audio_path[0]) remove(combined_audio_path);
     return status;
 }
 
-/* --- L2: mode 3 RealESRGAN x2 post-processing --------------------------- */
-static int gen_upscale(gen_job *job, cJSON *req, int *width, int *height,
+/* --- L2: RealESRGAN x2 post-processing (modes 1/2/3/4) ------------------ */
+static int gen_upscale(gen_job *job, cJSON *req, const char *in_path,
+                       const char *audio_override, int *width, int *height,
                        double *elapsed) {
-    double t0 = (double)clock() / CLOCKS_PER_SEC;
+    double t0 = lcat_wall_sec();
     lcatrt_handle *h = job->handle;
     unsigned char *rgb = NULL, *up_rgb = NULL;
-    float *up_f32 = NULL;
+    lcat_mp4_writer *mp4 = NULL;
     lcat_realesrgan_model *sr = NULL;
     int frames = 0, w = 0, ht = 0, fps = 0;
     char error[512] = {0}, final_path[1400] = {0};
     int status = LCATRT_OK;
+    const char *src_video = (in_path && *in_path) ? in_path : job->output_path;
+    const char *audio = (audio_override != NULL)
+        ? audio_override
+        : lcat_json_str(req, "audio_path", "");
 
     const char *model = h->models.upscale.present ? h->models.upscale.path
                         : lcat_json_str(req, "sr_model_path",
@@ -1036,13 +1188,12 @@ static int gen_upscale(gen_job *job, cJSON *req, int *width, int *height,
                        model ? model : "(none)");
 
     gen_progress(job, "upscale_decode", 0, 100);
-    status = lcat_media_decode_video(h, job->output_path, &rgb, &frames,
+    status = lcat_media_decode_video(h, src_video, &rgb, &frames,
                                      &w, &ht, &fps, error, sizeof(error));
     if (status != LCATRT_OK)
         return k5_fail(job, status, "%s", error);
     gen_progress(job, "upscale_decode", 100, 100);
-    k5_phase(job, "upscale_decode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
-    *elapsed += 0.5;
+    k5_phase(job, "upscale_decode", (lcat_wall_sec() - t0) * 1000.0);
 
     if ((w & 1) || (ht & 1)) {
         status = k5_fail(job, LCATRT_ERR_INVALID_ARGUMENT,
@@ -1059,20 +1210,10 @@ static int gen_upscale(gen_job *job, cJSON *req, int *width, int *height,
         goto cleanup;
     }
     gen_progress(job, "esrgan_forward", 100, 100);
-    k5_phase(job, "esrgan_forward", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
-    *elapsed += 1.0;
+    k5_phase(job, "esrgan_forward", (lcat_wall_sec() - t0) * 1000.0);
 
     {
-        size_t n = (size_t)frames * 3 * (size_t)(w * 2) * (size_t)(ht * 2);
-        up_f32 = (float *)malloc(n * sizeof(float));
-        if (!up_f32) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
-        /* Media writer consumes [-1,1] planar F32; SR output is [0,255]. */
-        for (size_t i = 0; i < n; ++i)
-            up_f32[i] = (float)up_rgb[i] / 127.5f - 1.0f;
-    }
-
-    {
-        const char *base = job->output_path;
+        const char *base = src_video;
         const char *dot = strrchr(base, '.');
         size_t stem = dot ? (size_t)(dot - base) : strlen(base);
         if (stem >= sizeof(final_path) - 12) { status = LCATRT_ERR_INVALID_ARGUMENT; goto cleanup; }
@@ -1080,34 +1221,49 @@ static int gen_upscale(gen_job *job, cJSON *req, int *width, int *height,
     }
 
     gen_progress(job, "upscale_encode", 0, 100);
-    status = lcat_media_write_mp4(h, final_path, up_f32, frames,
-                                  w * 2, ht * 2, fps,
-                                  lcat_json_str(req, "audio_path", ""),
-                                  error, sizeof(error));
+    /* lcat_realesrgan_upscale_rgb24 outputs planar [frames,3,2H,2W] RGB24;
+     * stream directly through planar_rgb=1 writer (zero F32 allocation + NVENC). */
+    mp4 = lcat_media_mp4_open(h, final_path, frames, w * 2, ht * 2, fps,
+                              audio, 1, error, sizeof(error));
+    if (!mp4) {
+        status = LCATRT_ERR_FFMPEG;
+        snprintf(job->error, sizeof(job->error), "%s", error);
+        goto cleanup;
+    }
+    {
+        size_t out_frame_bytes = (size_t)3 * (size_t)(w * 2) * (size_t)(ht * 2);
+        for (int f = 0; f < frames; ++f) {
+            status = lcat_media_mp4_write_frame(mp4, up_rgb + (size_t)f * out_frame_bytes,
+                                                error, sizeof(error));
+            if (status != LCATRT_OK) {
+                snprintf(job->error, sizeof(job->error), "%s", error);
+                goto cleanup;
+            }
+        }
+    }
+    status = lcat_media_mp4_close(mp4, error, sizeof(error));
+    mp4 = NULL;
     if (status != LCATRT_OK) {
         snprintf(job->error, sizeof(job->error), "%s", error);
         goto cleanup;
     }
     gen_progress(job, "upscale_encode", 100, 100);
-    k5_phase(job, "upscale_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
-    *elapsed += 0.5;
+    k5_phase(job, "upscale_encode", (lcat_wall_sec() - t0) * 1000.0);
+    if (elapsed) *elapsed += lcat_wall_sec() - t0;
 
     snprintf(job->output_path, sizeof(job->output_path), "%s", final_path);
     job->sr_frames = frames;
     *width = w * 2;
     *height = ht * 2;
     {
-        FILE *fp = fopen(final_path, "rb");
-        if (fp) {
-            fseek(fp, 0, SEEK_END);
-            job->bytes = ftell(fp);
-            fclose(fp);
-        }
+        struct stat st;
+        if (stat(final_path, &st) == 0) job->bytes = (int64_t)st.st_size;
     }
 
 cleanup:
+    if (mp4) lcat_media_mp4_close(mp4, NULL, 0);
     lcat_realesrgan_free(sr);
-    free(up_f32); free(up_rgb); free(rgb);
+    free(up_rgb); free(rgb);
     if (status != LCATRT_OK && !job->error[0])
         snprintf(job->error, sizeof(job->error), "%s", error);
     return status;
@@ -1119,15 +1275,16 @@ cleanup:
 /* Drive the base clip with audio. `base_video` is the reuse clip (or the clip
  * produced by the preceding longcat_generate stage). All model components are
  * real native kernels: Whisper tiny (L5b) -> MuseTalk UNet (L3) -> SD-VAE
- * decoder (L5a) -> Lanczos4 resize + mask paste (L5c) -> FFmpeg MP4. */
+ * decoder (L5a) -> Lanczos4 resize + mask paste (L5c) -> streaming NVENC MP4. */
 static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
                         const char *audio, double *elapsed) {
-    double t0 = (double)clock() / CLOCKS_PER_SEC;
+    double t0 = lcat_wall_sec();
     lcatrt_handle *h = job->handle;
     lcat_face_cache cache; memset(&cache, 0, sizeof(cache));
     unsigned char *video_rgb = NULL, *face_rgb = NULL, *blend_out = NULL;
     unsigned char *face_scratch = NULL;
-    float *pcm = NULL, *out_f32 = NULL, *scaled = NULL;
+    float *pcm = NULL, *scaled = NULL;
+    lcat_mp4_writer *mp4 = NULL;
     lcat_f32_tensor audio_in = {0}, hidden = {0}, prompts = {0}, whisper_out = {0};
     lcat_f32_tensor pred = {0}, decoded = {0};
     lcat_musetalk_model *unet = NULL;
@@ -1220,7 +1377,7 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
     }
     lcat_f32_free(&whisper_out);
     gen_progress(job, "whisper_encode", 100, 100);
-    k5_phase(job, "whisper_encode", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "whisper_encode", (lcat_wall_sec() - t0) * 1000.0);
 
     gen_progress(job, "audio_chunks", 0, 100);
     if (!lcat_musetalk_audio_chunks(&hidden, pcm_samples, frame_n, (float)vfps,
@@ -1235,7 +1392,7 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
     vae = lcat_sd_vae_load(vae_path, job->error, sizeof(job->error));
     if (!vae) { status = LCATRT_ERR_MODEL; goto cleanup; }
     gen_progress(job, "model_load", 100, 100);
-    k5_phase(job, "model_load", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
+    k5_phase(job, "model_load", (lcat_wall_sec() - t0) * 1000.0);
 
     /* Forward + reverse traversal, exactly like musetalk_fast.py. */
     int cyc_len = 2 * vframes - 2;
@@ -1246,12 +1403,21 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
     face_scratch = (unsigned char *)malloc(face_bytes);
     blend_out = (unsigned char *)malloc(frame_bytes);
     scaled = (float *)malloc((size_t)batch * 4 * 32 * 32 * sizeof(float));
-    out_f32 = (float *)malloc((size_t)frame_n * frame_bytes * sizeof(float));
-    if (!face_rgb || !face_scratch || !blend_out || !scaled || !out_f32) {
+    if (!face_rgb || !face_scratch || !blend_out || !scaled) {
         status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup;
     }
 
+    /* Stream blended planar [3,H,W] RGB24 frames directly to FFmpeg/NVENC so
+     * 2-minute+ videos never allocate tens of gigabytes of F32 buffers. */
+    mp4 = lcat_media_mp4_open(h, job->output_path, frame_n, vw, vh, vfps,
+                              audio, 1, job->error, sizeof(job->error));
+    if (!mp4) { status = LCATRT_ERR_FFMPEG; goto cleanup; }
+
     for (int start = 0; start < frame_n; start += batch) {
+        if (h->cancelled) {
+            status = k5_fail(job, LCATRT_ERR_CANCELLED, "generation cancelled");
+            goto cleanup;
+        }
         int b = frame_n - start < batch ? frame_n - start : batch;
         /* l_batch: [b,8,32,32] planar F32 from the cached base latents. */
         float *l_batch = (float *)malloc((size_t)b * 8 * 32 * 32 * sizeof(float));
@@ -1271,9 +1437,7 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
         free(l_batch);
 
         /* UNet latents are VAE-scaled; decode_latents divides by scaling_factor.
-         * lcat_sd_vae_decode is a single-image kernel (batch==1), so walk the
-         * batch explicitly. SD-VAE emits interleaved RGB24 for L5a's byte
-         * check; the face blender consumes planar [3,256,256]. */
+         * SD-VAE emits interleaved RGB24; the face blender consumes planar [3,256,256]. */
         for (int j = 0; j < b; ++j) {
             const float *src = (const float *)pred.data + (size_t)j * 4 * 32 * 32;
             for (size_t i = 0; i < 4 * 32 * 32; ++i)
@@ -1305,34 +1469,35 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
                                  blend_out, job->error, sizeof(job->error))) {
                 status = LCATRT_ERR_GENERATE; goto cleanup;
             }
-            float *dst = out_f32 + (size_t)(start + j) * frame_bytes;
-            for (size_t i = 0; i < frame_bytes; ++i)
-                dst[i] = (float)blend_out[i] / 127.5f - 1.0f;
+            status = lcat_media_mp4_write_frame(mp4, blend_out,
+                                                job->error, sizeof(job->error));
+            if (status != LCATRT_OK) goto cleanup;
         }
         lcat_f32_free(&pred); lcat_f32_free(&decoded);
         gen_progress(job, "musetalk_drive", (int)(100 * (start + b) / frame_n), 100);
     }
 
     gen_progress(job, "write_mp4", 0, 100);
-    status = lcat_media_write_mp4(h, job->output_path, out_f32, frame_n,
-                                  vw, vh, vfps, audio, job->error, sizeof(job->error));
+    status = lcat_media_mp4_close(mp4, job->error, sizeof(job->error));
+    mp4 = NULL;
     if (status != LCATRT_OK) goto cleanup;
     {
-        FILE *fp = fopen(job->output_path, "rb");
-        if (fp) { fseek(fp, 0, SEEK_END); job->bytes = ftell(fp); fclose(fp); }
+        struct stat st;
+        if (stat(job->output_path, &st) == 0) job->bytes = (int64_t)st.st_size;
     }
     job->sr_frames = frame_n;
     gen_progress(job, "write_mp4", 100, 100);
-    k5_phase(job, "write_mp4", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
-    *elapsed += (double)clock() / CLOCKS_PER_SEC - t0;
+    k5_phase(job, "write_mp4", (lcat_wall_sec() - t0) * 1000.0);
+    if (elapsed) *elapsed += lcat_wall_sec() - t0;
     status = LCATRT_OK;
 
 cleanup:
+    if (mp4) lcat_media_mp4_close(mp4, NULL, 0);
     lcat_musetalk_free(unet);
     lcat_sd_vae_free(vae);
     lcat_face_cache_free(&cache);
     free(video_rgb); free(face_rgb); free(face_scratch); free(blend_out);
-    free(pcm); free(out_f32); free(scaled);  /* audio_in.data aliases pcm: do not f32_free it */
+    free(pcm); free(scaled);  /* audio_in.data aliases pcm: do not f32_free it */
     lcat_f32_free(&hidden); lcat_f32_free(&prompts);
     lcat_f32_free(&whisper_out); lcat_f32_free(&pred); lcat_f32_free(&decoded);
     if (status != LCATRT_OK && !job->error[0])
@@ -1384,6 +1549,7 @@ static void gen_run(gen_job *job) {
             /* Media stages backed by FFmpeg are live. */
             const char *audio = lcat_json_str(req, "audio_path", "");
             char work[1400];
+            double t_trim = lcat_wall_sec();
             snprintf(work, sizeof(work), "%s/lcat_base_audio.wav", job->handle->work_dir);
             double sec = lcat_json_double(req, "base_clip_sec", 8.0);
             int rc = lcat_media_trim_audio(job->handle, audio, work, sec,
@@ -1392,35 +1558,55 @@ static void gen_run(gen_job *job) {
                 job->result_status = rc;
                 break;
             }
-            elapsed += 0.5;
+            snprintf(job->base_audio_path, sizeof(job->base_audio_path), "%s", work);
+            elapsed += lcat_wall_sec() - t_trim;
         } else if ((strcmp(mode, "premium") == 0 || strcmp(mode, "sol") == 0 ||
                     strcmp(mode, "lowres_sr") == 0) &&
                    strstr(call, "umt5+whisper+dit_forward+wan_vae_decode") != NULL) {
             /* K5: real mode-1/2/3 inference graph.  Mode 3 uses the same sol
              * attention fast path as mode 2 before the 2x SR stage. */
             const char *gen_mode = (strcmp(mode, "lowres_sr") == 0) ? "sol" : mode;
-            int rc = gen_longcat(job, req, gen_mode, width, height, &elapsed);
+            int rc = gen_longcat(job, req, gen_mode, width, height, NULL, NULL, &elapsed);
             if (rc != LCATRT_OK) { job->result_status = rc; break; }
-        } else if (strcmp(mode, "lowres_sr") == 0 &&
-                   strstr(call, "esrgan_forward") != NULL) {
-            /* L2: mode 3 RRDBNet 2x post-processing. */
-            int rc = gen_upscale(job, req, &width, &height, &elapsed);
-            if (rc != LCATRT_OK) { job->result_status = rc; break; }
+        } else if (strstr(call, "esrgan_forward") != NULL) {
+            /* L2: RRDBNet 2x post-processing supported across all modes (1/2/3/4). */
+            if (strcmp(mode, "schema_a") == 0) {
+                const char *src_base = job->base_video_path[0]
+                    ? job->base_video_path
+                    : lcat_json_str(req, "base_video_path", "");
+                const char *base_aud = job->base_audio_path[0] ? job->base_audio_path : "";
+                int rc = gen_upscale(job, req, src_base, base_aud, &width, &height, &elapsed);
+                if (rc != LCATRT_OK) { job->result_status = rc; break; }
+                snprintf(job->base_video_path, sizeof(job->base_video_path), "%s", job->output_path);
+            } else {
+                int rc = gen_upscale(job, req, job->output_path, NULL, &width, &height, &elapsed);
+                if (rc != LCATRT_OK) { job->result_status = rc; break; }
+            }
         } else if (strcmp(mode, "schema_a") == 0 &&
                    strstr(call, "musetalk_unet+sd_vae+mask_paste+mp4") != NULL) {
             /* L5c: mode 4 real MuseTalk lip-sync drive.  Base clip is either
-             * reused via base_video_path or produced by the preceding
-             * longcat_generate stage into job->output_path. */
-            const char *base = lcat_json_str(req, "base_video_path", "");
+             * produced/upscaled earlier in this run or reused via base_video_path. */
+            const char *base = job->base_video_path[0]
+                ? job->base_video_path
+                : lcat_json_str(req, "base_video_path", "");
             if (!base || !*base) base = job->output_path;
             int rc = gen_musetalk(job, req, base,
                                   lcat_json_str(req, "audio_path", ""), &elapsed);
             if (rc != LCATRT_OK) { job->result_status = rc; break; }
         } else if (strcmp(mode, "schema_a") == 0 &&
                    strstr(call, "dit_forward+wan_vae_decode") != NULL) {
-            /* Mode 4 base clip generation uses the real mode-2 graph. */
-            int rc = gen_longcat(job, req, "sol", width, height, &elapsed);
+            /* Mode 4 base clip generation uses the trimmed audio and saves the
+             * reusable base clip under <work_dir>/base_clips/ (webui_fast.py parity). */
+            char base_dir[1300], base_out[1400];
+            snprintf(base_dir, sizeof(base_dir), "%s/base_clips", job->handle->work_dir);
+            lcat_ensure_dir(base_dir);
+            snprintf(base_out, sizeof(base_out), "%s/longcat_base_%lld_%dx%d.mp4",
+                     base_dir, (long long)lcat_json_int(req, "seed", 42), width, height);
+            int rc = gen_longcat(job, req, "sol", width, height,
+                                 job->base_audio_path[0] ? job->base_audio_path : NULL,
+                                 base_out, &elapsed);
             if (rc != LCATRT_OK) { job->result_status = rc; break; }
+            snprintf(job->base_video_path, sizeof(job->base_video_path), "%s", job->output_path);
         } else {
             /* Engine-backed stage: be explicit that inference is not shipped. */
             job->result_status = LCATRT_ERR_UNSUPPORTED;
@@ -1464,19 +1650,18 @@ static void gen_run(gen_job *job) {
                 cJSON_AddNumberToObject(sol, "sigma_start",
                     k5_percent_to_sigma(
                         (float)lcat_json_double(req, "sol_start_percent", 0.15)));
-                cJSON_AddStringToObject(sol, "dense_blocks", "0,1,46,47");
+                cJSON_AddStringToObject(sol, "dense_blocks",
+                    lcat_json_str(req, "sol_dense_blocks", "0,1,46,47"));
                 cJSON_AddNumberToObject(sol, "min_tokens",
                     lcat_json_int(req, "sol_min_tokens", 12288));
                 cJSON_AddStringToObject(sol, "token_aug_note",
-                    "F32 whole-block routing (64 tokens per block); the compiled "
-                    "INT8 kernel uses per-row histogram-bin token selection");
+                    "block-sparse routing (64 tokens per block)");
                 cJSON_AddItemToObject(result, "sol_attn", sol);
                 cJSON_AddStringToObject(result, "conditioning_note",
                     "mode 2 native path: sol_attn enabled on noise self-attention "
-                    "layers 2..45 within the sigma window; bypass LoRA delta "
-                    "injected on the device-resident DiT chains (M8a/M8f); "
-                    "reference image is encoded with the Wan2.1 VAE encoder (M9) "
-                    "and passed as cond_latents");
+                    "within the sigma window; bypass LoRA delta (DMD high-4 -> OPSD low-4) "
+                    "injected on the device-resident DiT chains; reference image encoded "
+                    "with Wan2.1 VAE encoder and multi-segment continuation via previous_frames");
             } else if (strcmp(mode, "schema_a") == 0) {
                 cJSON *mt = cJSON_CreateObject();
                 cJSON_AddStringToObject(mt, "backend",
@@ -1484,6 +1669,8 @@ static void gen_run(gen_job *job) {
                     "SD-VAE decoder (L5a) -> Lanczos4 resize + jaw mask paste (L5c)");
                 cJSON_AddStringToObject(mt, "face_cache_path",
                     lcat_json_str(req, "face_cache_path", ""));
+                if (job->base_video_path[0])
+                    cJSON_AddStringToObject(mt, "base_video_path", job->base_video_path);
                 cJSON_AddNumberToObject(mt, "frames", job->sr_frames);
                 cJSON_AddStringToObject(mt, "face_preprocess_boundary",
                     "68-point landmarks, BiSeNet jaw mask and SD-VAE base latents "
@@ -1504,15 +1691,13 @@ static void gen_run(gen_job *job) {
                 cJSON_AddItemToObject(result, "super_resolution", sr);
                 cJSON_AddStringToObject(result, "conditioning_note",
                     "mode 3 native path: LongCat fast canvas with sol_attn and "
-                    "bypass LoRA injected on the device-resident DiT chains, then "
-                    "RealESRGAN x2 RRDBNet upscale; RGB24 output matches spandrel "
-                    "byte-for-byte on the L2 reference frame");
+                    "bypass LoRA (DMD high-4 -> OPSD low-4), then RealESRGAN x2 "
+                    "RRDBNet upscale");
             } else {
                 cJSON_AddStringToObject(result, "conditioning_note",
-                    "mode 1 native path: reference image is encoded with the "
-                    "Wan2.1 VAE encoder (M9) and passed as cond_latents; bypass "
-                    "LoRA delta is injected on the device-resident DiT chains "
-                    "(M8a/M8f)");
+                    "mode 1 native path: reference image encoded with Wan2.1 VAE "
+                    "encoder and multi-segment continuation via previous_frames; "
+                    "bypass LoRA (DMD high-4 -> OPSD low-4) on device-resident DiT");
             }
         }
         {
@@ -1541,7 +1726,7 @@ static void gen_run(gen_job *job) {
                 cJSON_AddNumberToObject(multi, "mask_grid_width", width / 16);
                 cJSON_AddNumberToObject(multi, "mask_grid_height", height / 16);
                 cJSON_AddStringToObject(multi, "mask_channel_order",
-                                        nsp > 2 ? "speaker1,speaker2,speaker3,background"
+                                        nsp > 2 ? "speaker1,speaker2,background,speaker3"
                                                 : "speaker1,speaker2,background");
                 cJSON_AddStringToObject(multi, "sam3_boundary",
                     "SAM3 text-prompt detection runs outside LongCatNative; "

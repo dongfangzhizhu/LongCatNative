@@ -28,6 +28,7 @@ typedef struct {
     int64_t orig[4];  /* checkpoint shape: [O,I,kh,kw] conv or [O,I] linear */
     int64_t shape[4]; /* matmul shape: [K,N] (2-D) or [N] (bias/norm) */
     float *data;
+    float *d_data;    /* GPU-resident weight/bias uploaded once at load */
 } sd_weight;
 
 struct lcat_sd_vae_model {
@@ -166,6 +167,19 @@ lcat_sd_vae_model *lcat_sd_vae_load(const char *path,
     }
     lcat_st_close(&h);
     if (m->n < 100) { sd_fail(error, error_size, "too few decoder tensors: %d", m->n); goto fail_model; }
+    if (lcat_cuda_runtime_available()) {
+        for (int i = 0; i < m->n; ++i) {
+            sd_weight *e = &m->w[i];
+            size_t cnt = 1;
+            for (int d = 0; d < e->ndim; ++d) cnt *= (size_t)e->shape[d];
+            if (!cnt) continue;
+            e->d_data = (float *)lcat_cuda_vae_dev_alloc(cnt * sizeof(float));
+            if (e->d_data && !lcat_cuda_vae_upload(e->data, cnt * sizeof(float), e->d_data)) {
+                lcat_cuda_vae_dev_free(e->d_data);
+                e->d_data = NULL;
+            }
+        }
+    }
     return m;
 
 fail:
@@ -177,7 +191,11 @@ fail_model:
 
 void lcat_sd_vae_free(lcat_sd_vae_model *m) {
     if (!m) return;
-    for (int i = 0; i < m->n; ++i) free(m->w[i].data);
+    for (int i = 0; i < m->n; ++i) {
+        free(m->w[i].data);
+        if (m->w[i].d_data) lcat_cuda_vae_dev_free(m->w[i].d_data);
+    }
+    lcat_cuda_release_scratch();
     free(m->w);
     free(m);
 }
@@ -223,6 +241,21 @@ static int sd_conv(const lcat_sd_vae_model *m, const char *wn,
     int ow = (x->w + 2 * pad - k) / stride + 1;
     if (oh <= 0 || ow <= 0 || x->b != 1)
         return sd_fail(error, error_size, "conv shape %s", wn);
+    char bn[256];
+    sd_bias_name(wn, bn, sizeof(bn));
+    const sd_weight *bias = sd_get(m, bn);
+    if (bw->d_data && (!bias || bias->d_data)) {
+        *out = sd_new(1, O, oh, ow);
+        if (!out->data) return sd_fail(error, error_size, "conv out OOM");
+        if (!lcat_cuda_conv2d_nchw_host_dev_w(x->data, 1, I, x->h, x->w,
+                                              bw->d_data, bias ? bias->d_data : NULL,
+                                              O, k, k, pad, stride, out->data)) {
+            sd_free(out);
+            return sd_fail(error, error_size, "SD-VAE conv %s: %s", wn,
+                           lcat_cuda_last_error());
+        }
+        return 1;
+    }
     int K = I * k * k;
     size_t rows = (size_t)oh * ow;
     float *col = (float *)malloc(rows * K * sizeof(float));
@@ -241,9 +274,6 @@ static int sd_conv(const lcat_sd_vae_model *m, const char *wn,
                                 ? x->data[((size_t)c * x->h + iy) * x->w + ix] : 0.0f;
                     }
         }
-    char bn[256];
-    sd_bias_name(wn, bn, sizeof(bn));
-    const sd_weight *bias = sd_get(m, bn);
     int ok = sd_matmul(col, (int)rows, K, wt, O, mm, error, error_size);
     free(col);
     if (ok && bias) {
@@ -280,21 +310,28 @@ static int sd_linear(const lcat_sd_vae_model *m, const char *wn,
             for (int c = 0; c < C; ++c)
                 col[((size_t)y * in->w + x) * C + c] =
                     in->data[((size_t)c * in->h + y) * in->w + x];
-    int ok = sd_matmul(col, n, C, w->data, O, mm, error, error_size);
-    free(col);
-    if (!ok) { free(mm); return 0; }
-
     char bn[256];
     sd_bias_name(wn, bn, sizeof(bn));
     const sd_weight *bias = sd_get(m, bn);
-    if (bias) {
-        if (bias->ndim != 1 || bias->shape[0] != (int64_t)O) {
-            free(mm);
-            return sd_fail(error, error_size, "bad linear bias %s", bn);
-        }
-        for (size_t r = 0; r < (size_t)n; ++r)
-            for (int o = 0; o < O; ++o) mm[r * O + o] += bias->data[o];
+    if (bias && (bias->ndim != 1 || bias->shape[0] != (int64_t)O)) {
+        free(col); free(mm);
+        return sd_fail(error, error_size, "bad linear bias %s", bn);
     }
+    int ok = 0;
+    if (w->d_data && (!bias || bias->d_data)) {
+        ok = lcat_cuda_matmul_host_a_dev_b(col, n, C, w->d_data,
+                                           bias ? bias->d_data : NULL, O, mm);
+        if (!ok) sd_fail(error, error_size, "SD-VAE linear %s: %s", wn,
+                         lcat_cuda_last_error());
+    } else {
+        ok = sd_matmul(col, n, C, w->data, O, mm, error, error_size);
+        if (ok && bias) {
+            for (size_t r = 0; r < (size_t)n; ++r)
+                for (int o = 0; o < O; ++o) mm[r * O + o] += bias->data[o];
+        }
+    }
+    free(col);
+    if (!ok) { free(mm); return 0; }
     *out = sd_new(1, O, in->h, in->w);
     if (!out->data) { free(mm); return sd_fail(error, error_size, "linear out OOM"); }
     for (int o = 0; o < O; ++o)

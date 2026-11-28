@@ -214,30 +214,43 @@ int lcat_face_resize_lanczos4(const uint8_t *src, int sw, int sh,
     face_axis_coeffs(dw, sw, xi, xw);
     face_axis_coeffs(dh, sh, yi, yw);
 
-    /* Horizontal pass: [3,sh,sw] -> [3,sh,dw] float. */
-    for (int y = 0; y < sh; ++y) {
-        for (int c = 0; c < 3; ++c) {
+    /* Horizontal pass: [3,sh,sw] -> [3,sh,dw] float (vectorisable F32 FMA). */
+    for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < sh; ++y) {
             const uint8_t *srow = src + ((size_t)c * sh + y) * sw;
             float *trow = tmp + ((size_t)c * sh + y) * dw;
             for (int x = 0; x < dw; ++x) {
-                double acc = 0.0;
-                for (int k = 0; k < 8; ++k)
-                    acc += (double)srow[xi[x * 8 + k]] * xw[x * 8 + k];
-                trow[x] = (float)acc;
+                const int *ix = xi + x * 8;
+                const float *wx = xw + x * 8;
+                float acc = (float)srow[ix[0]] * wx[0] + (float)srow[ix[1]] * wx[1] +
+                            (float)srow[ix[2]] * wx[2] + (float)srow[ix[3]] * wx[3] +
+                            (float)srow[ix[4]] * wx[4] + (float)srow[ix[5]] * wx[5] +
+                            (float)srow[ix[6]] * wx[6] + (float)srow[ix[7]] * wx[7];
+                trow[x] = acc;
             }
         }
     }
-    /* Vertical pass -> planar RGB24. */
-    for (int y = 0; y < dh; ++y) {
-        for (int c = 0; c < 3; ++c) {
+    /* Vertical pass -> planar RGB24 (8 contiguous row pointers per output y). */
+    for (int c = 0; c < 3; ++c) {
+        const float *cplane = tmp + (size_t)c * sh * dw;
+        for (int y = 0; y < dh; ++y) {
             uint8_t *drow = dst + ((size_t)c * dh + y) * dw;
+            const int *iy = yi + y * 8;
+            const float *wy = yw + y * 8;
+            const float *r0 = cplane + (size_t)iy[0] * dw;
+            const float *r1 = cplane + (size_t)iy[1] * dw;
+            const float *r2 = cplane + (size_t)iy[2] * dw;
+            const float *r3 = cplane + (size_t)iy[3] * dw;
+            const float *r4 = cplane + (size_t)iy[4] * dw;
+            const float *r5 = cplane + (size_t)iy[5] * dw;
+            const float *r6 = cplane + (size_t)iy[6] * dw;
+            const float *r7 = cplane + (size_t)iy[7] * dw;
+            const float w0 = wy[0], w1 = wy[1], w2 = wy[2], w3 = wy[3];
+            const float w4 = wy[4], w5 = wy[5], w6 = wy[6], w7 = wy[7];
             for (int x = 0; x < dw; ++x) {
-                double acc = 0.0;
-                for (int k = 0; k < 8; ++k) {
-                    int sy = yi[y * 8 + k];
-                    acc += (double)tmp[((size_t)c * sh + sy) * dw + x] * yw[y * 8 + k];
-                }
-                int v = (int)floor(acc + 0.5);
+                float acc = r0[x] * w0 + r1[x] * w1 + r2[x] * w2 + r3[x] * w3 +
+                            r4[x] * w4 + r5[x] * w5 + r6[x] * w6 + r7[x] * w7;
+                int v = (int)floorf(acc + 0.5f);
                 drow[x] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
             }
         }

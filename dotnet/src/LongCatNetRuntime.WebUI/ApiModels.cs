@@ -20,16 +20,26 @@ public sealed class GenerateApiRequest
     public double AudioStrength { get; set; } = 1.0;
     public int RefFrameIndex { get; set; } = 10;
     public int RefMaskFrameRange { get; set; }
+    public int VideoFrameOffset { get; set; }
+    public string? LongCatCache { get; set; }
+    public string? LongCatCacheDtype { get; set; }
     public string? BaseVideoPath { get; set; }
+    public string? FaceCachePath { get; set; }
     public double BaseClipSec { get; set; } = 8.0;
     public int Width { get; set; } = 480;
     public int Height { get; set; } = 832;
     public long Seed { get; set; } = 42;
     public bool Dual { get; set; }
+    public bool DualAudioConcat { get; set; }
     public bool UseBypassLora { get; set; } = true;
+    public double? DmdLoraStrength { get; set; }
+    public double? OpsdLoraStrength { get; set; }
     public bool EnableSrAfter { get; set; }
     public int OverlapFrames { get; set; } = 13;
     public double SolTau { get; set; } = 1.3;
+    public double SolStartPercent { get; set; } = 0.15;
+    public string? SolDenseBlocks { get; set; }
+    public int? SolMinTokens { get; set; }
     public bool DryRun { get; set; } = false;
     /// <summary>Optional depth/length overrides. Leave null for the full model
     /// (48 DiT layers, 93-frame segments, 512-token text).</summary>
@@ -46,10 +56,16 @@ public sealed class GenerateApiRequest
         Prompt = string.IsNullOrWhiteSpace(Prompt) ? null : Prompt.Trim(),
         Speakers = Speakers, AudioStrength = AudioStrength,
         RefFrameIndex = RefFrameIndex, RefMaskFrameRange = RefMaskFrameRange,
-        BaseVideoPath = BaseVideoPath,
+        VideoFrameOffset = VideoFrameOffset,
+        LongCatCache = LongCatCache, LongCatCacheDtype = LongCatCacheDtype,
+        BaseVideoPath = BaseVideoPath, FaceCachePath = FaceCachePath,
         BaseClipSec = BaseClipSec, Width = Width, Height = Height, Seed = Seed,
-        Dual = Dual, UseBypassLora = UseBypassLora, EnableSrAfter = EnableSrAfter,
+        Dual = Dual, DualAudioConcat = DualAudioConcat,
+        UseBypassLora = UseBypassLora, DmdLoraStrength = DmdLoraStrength,
+        OpsdLoraStrength = OpsdLoraStrength, EnableSrAfter = EnableSrAfter,
         OverlapFrames = OverlapFrames, SolTau = SolTau,
+        SolStartPercent = SolStartPercent, SolDenseBlocks = SolDenseBlocks,
+        SolMinTokens = SolMinTokens,
         DitLayers = DitLayers, Fps = Fps, SegmentFrames = SegmentFrames,
         TextMaxLen = TextMaxLen,
         OutputPath = outputPath, DryRun = DryRun

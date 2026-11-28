@@ -42,7 +42,9 @@ static void st_map_file(lcat_st_header *h) {
     size_t size = (size_t)h->file_size;
 #ifdef _WIN32
     HANDLE file = CreateFileA(h->path, GENERIC_READ, FILE_SHARE_READ, NULL,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                              OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                              NULL);
     if (file == INVALID_HANDLE_VALUE) return;
     HANDLE map = CreateFileMappingA(file, NULL, PAGE_READONLY, 0, 0, NULL);
     if (!map) { CloseHandle(file); return; }
@@ -55,7 +57,11 @@ static void st_map_file(lcat_st_header *h) {
     if (fd < 0) return;
     void *view = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (view != MAP_FAILED) { h->map_base = (unsigned char *)view; h->map_size = h->file_size; }
+    if (view != MAP_FAILED) {
+        madvise(view, size, MADV_SEQUENTIAL);
+        h->map_base = (unsigned char *)view;
+        h->map_size = h->file_size;
+    }
 #endif
 }
 
@@ -275,6 +281,19 @@ const lcat_st_tensor *lcat_st_find(const lcat_st_header *h, const char *name) {
     for (size_t i = 0; i < h->tensor_count; ++i)
         if (h->tensors[i].name && !strcmp(h->tensors[i].name, name)) return &h->tensors[i];
     return NULL;
+}
+
+int lcat_st_tensor_ptr(const lcat_st_header *h, const char *name,
+                       const void **out_ptr, size_t *out_bytes) {
+    if (!h || !name || !out_ptr || !out_bytes || !h->map_base) return 0;
+    const lcat_st_tensor *t = lcat_st_find(h, name);
+    if (!t || t->data_end < t->data_begin) return 0;
+    uint64_t begin = h->data_offset + t->data_begin;
+    uint64_t end = h->data_offset + t->data_end;
+    if (end > h->map_size) return 0;
+    *out_ptr = h->map_base + begin;
+    *out_bytes = (size_t)(end - begin);
+    return 1;
 }
 
 uint64_t lcat_st_elements(const lcat_st_tensor *t) {

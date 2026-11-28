@@ -71,6 +71,11 @@ int lcat_st_read_f32(const lcat_st_header *h, const char *name,
 int lcat_st_read_bytes(const lcat_st_header *h, const char *name,
                        uint8_t **out, size_t *out_size,
                        char *error, size_t error_size);
+/* Zero-copy view into the memory-mapped safetensors file for tensor `name`.
+ * Returns 1 with *out_ptr pointing into h->map_base (valid until lcat_st_close)
+ * if mmap is active and the tensor lies within the mapping, else 0. */
+int lcat_st_tensor_ptr(const lcat_st_header *h, const char *name,
+                       const void **out_ptr, size_t *out_bytes);
 /* Read only `row_count` rows of an INT8 ConvRot weight and its F32 scale
  * sidecar, dequantised to a row-major F32 tensor [row_count, columns].
  * This avoids materialising the 1 GB embedding table just to look up 512 rows. */

@@ -113,18 +113,31 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
         cJSON_AddNumberToObject(g, "overlap_frames", overlap);
         cJSON_AddNumberToObject(g, "fps", 25);
         cJSON_AddNumberToObject(g, "seed", lcat_json_int(request, "seed", 42));
-        cJSON_AddBoolToObject(g, "dual_speaker", dual);
-        if (dual) {
+        int nsp = lcat_json_int(request, "speakers", 0);
+        if (nsp <= 0) nsp = (dual || lcat_json_str(request, "audio2_path", "")[0]) ? 2 : 1;
+        if (lcat_json_str(request, "audio3_path", "")[0]) nsp = 3;
+        cJSON_AddBoolToObject(g, "dual_speaker", nsp > 1);
+        if (nsp > 1) {
             /* L4: the detector itself stays outside the Python-free runtime.
              * These are the exact external artifacts the native path consumes. */
+            cJSON_AddNumberToObject(g, "speakers", nsp);
             cJSON_AddStringToObject(g, "audio2_path",
                                     lcat_json_str(request, "audio2_path", ""));
+            if (nsp > 2)
+                cJSON_AddStringToObject(g, "audio3_path",
+                                        lcat_json_str(request, "audio3_path", ""));
             cJSON_AddStringToObject(g, "mask_1_path",
                                     lcat_json_str(request, "mask_1_path", ""));
             cJSON_AddStringToObject(g, "mask_2_path",
                                     lcat_json_str(request, "mask_2_path", ""));
+            if (nsp > 2)
+                cJSON_AddStringToObject(g, "mask_3_path",
+                                        lcat_json_str(request, "mask_3_path", ""));
             cJSON_AddStringToObject(g, "speaker_mask_order",
-                                    "speaker1,speaker2,background");
+                                    nsp > 2 ? "speaker1,speaker2,background,speaker3"
+                                            : "speaker1,speaker2,background");
+            cJSON_AddBoolToObject(g, "dual_audio_concat",
+                                  lcat_json_bool(request, "dual_audio_concat", 0));
             cJSON_AddStringToObject(g, "sam3_boundary",
                                     "SAM3 text-prompt segmentation is external; "
                                     "native runtime resizes and validates the masks");
@@ -134,8 +147,10 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
         if (use_sol) {
             cJSON_AddNumberToObject(g, "sol_tau", tau);
             cJSON_AddNumberToObject(g, "sol_start_percent", sol_start);
-            cJSON_AddStringToObject(g, "sol_dense_blocks", "0,1,46,47");
-            cJSON_AddNumberToObject(g, "sol_min_tokens", 12288);
+            cJSON_AddStringToObject(g, "sol_dense_blocks",
+                                    lcat_json_str(request, "sol_dense_blocks", "0,1,46,47"));
+            cJSON_AddNumberToObject(g, "sol_min_tokens",
+                                    lcat_json_int(request, "sol_min_tokens", 12288));
         }
         cJSON_AddItemToArray(stages, stage("longcat_generate", "LongCat 1.6 端到端生成", 0.85,
                                            "umt5+whisper+dit_forward+wan_vae_decode", g));

@@ -98,6 +98,259 @@ int lcat_media_trim_audio(lcatrt_handle *h, const char *input,
     return LCATRT_OK;
 }
 
+/* Cached NVENC availability probe (-1=unknown, 0=no, 1=yes). */
+static int ff_has_nvenc(lcatrt_handle *h) {
+    static int cached = -1;
+    const char *force_cpu = getenv("LCAT_FFMPEG_CPU");
+    if (force_cpu && *force_cpu && *force_cpu != '0') return 0;
+    if (cached >= 0) return cached;
+    char *ff = ff_path(h, "ffmpeg");
+    if (!ff) { cached = 0; return 0; }
+    char *qff = lcat_shell_quote(ff);
+    free(ff);
+    if (!qff) { cached = 0; return 0; }
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd),
+#ifdef _WIN32
+        "%s -hide_banner -encoders 2>NUL",
+#else
+        "%s -hide_banner -encoders 2>/dev/null",
+#endif
+        qff);
+    free(qff);
+    char *out = NULL;
+    int rc = lcat_run_capture(cmd, &out);
+    cached = (rc == 0 && out && strstr(out, "h264_nvenc") != NULL) ? 1 : 0;
+    free(out);
+    return cached;
+}
+
+static const char *ff_vcodec_args(lcatrt_handle *h, int width, int height) {
+    /* NVIDIA NVENC H.264 requires minimum dimensions (~145x49); keep libx264
+     * for tiny synthetic unit-test canvases (e.g. 32x24, 32x32, 64x64). */
+    if (width >= 160 && height >= 160 && ff_has_nvenc(h))
+        return "-c:v h264_nvenc -preset p4 -cq 18";
+    return "-c:v libx264 -preset fast -crf 18";
+}
+
+struct lcat_mp4_writer {
+    lcatrt_handle *h;
+    FILE *pipe;
+    char output[1400];
+    int width, height, planar_rgb;
+    size_t frame_bytes;
+    unsigned char *interleaved;
+    int write_ok;
+#ifndef _WIN32
+    void (*old_sigpipe)(int);
+#endif
+};
+
+lcat_mp4_writer *lcat_media_mp4_open(lcatrt_handle *h, const char *output,
+                                     int frames, int width, int height, int fps,
+                                     const char *audio_path, int planar_rgb,
+                                     char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!h || !output || !*output || width <= 0 || height <= 0 || fps <= 0) {
+        if (error && error_size)
+            snprintf(error, error_size, "invalid mp4 writer arguments (%dx%d fps=%d)",
+                     width, height, fps);
+        return NULL;
+    }
+    if ((width & 1) || (height & 1)) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "h264 yuv420p requires even dimensions, got %dx%d", width, height);
+        return NULL;
+    }
+    if (audio_path && *audio_path && !lcat_file_exists(audio_path)) {
+        if (error && error_size)
+            snprintf(error, error_size, "audio file not found: %s", audio_path);
+        return NULL;
+    }
+    char *ff = ff_path(h, "ffmpeg");
+    char *qff = ff ? lcat_shell_quote(ff) : NULL;
+    char *qout = lcat_shell_quote(output);
+    char *qaudio = (audio_path && *audio_path) ? lcat_shell_quote(audio_path) : NULL;
+    if (!qff || !qout || ((audio_path && *audio_path) && !qaudio)) {
+        free(ff); free(qff); free(qout); free(qaudio);
+        if (error && error_size) snprintf(error, error_size, "OOM quoting ffmpeg");
+        return NULL;
+    }
+    char audio_in[1200] = {0}, audio_out[1200] = {0}, frames_arg[64] = {0};
+    if (frames > 0) snprintf(frames_arg, sizeof(frames_arg), " -frames:v %d", frames);
+    if (qaudio) {
+        snprintf(audio_in, sizeof(audio_in), " -i %s", qaudio);
+        if (frames > 0) {
+            double duration = (double)frames / (double)fps;
+            snprintf(audio_out, sizeof(audio_out),
+                     " -map 1:a:0 -c:a aac -b:a 192k -af apad -t %.6f", duration);
+        } else {
+            snprintf(audio_out, sizeof(audio_out),
+                     " -map 1:a:0 -c:a aac -b:a 192k -shortest");
+        }
+    } else {
+        snprintf(audio_out, sizeof(audio_out), " -an");
+    }
+    char cmd[4096];
+    int n = snprintf(cmd, sizeof(cmd),
+#ifdef _WIN32
+        "%s -y -hide_banner -loglevel error"
+        " -f rawvideo -pix_fmt rgb24 -s %dx%d -r %d -i pipe:0%s"
+        " -map 0:v:0 %s"
+        " -pix_fmt yuv420p -movflags +faststart%s%s %s 2>NUL",
+#else
+        "%s -y -hide_banner -loglevel error"
+        " -f rawvideo -pix_fmt rgb24 -s %dx%d -r %d -i pipe:0%s"
+        " -map 0:v:0 %s"
+        " -pix_fmt yuv420p -movflags +faststart%s%s %s 2>/dev/null",
+#endif
+        qff, width, height, fps, audio_in, ff_vcodec_args(h, width, height),
+        frames_arg, audio_out, qout);
+    free(ff); free(qff); free(qout); free(qaudio);
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+        if (error && error_size) snprintf(error, error_size, "ffmpeg command too long");
+        return NULL;
+    }
+    lcat_mp4_writer *w = (lcat_mp4_writer *)calloc(1, sizeof(*w));
+    if (!w) {
+        if (error && error_size) snprintf(error, error_size, "mp4 writer OOM");
+        return NULL;
+    }
+    w->h = h;
+    snprintf(w->output, sizeof(w->output), "%s", output);
+    w->width = width;
+    w->height = height;
+    w->planar_rgb = planar_rgb;
+    w->frame_bytes = 3 * (size_t)width * (size_t)height;
+    w->write_ok = 1;
+    if (planar_rgb) {
+        w->interleaved = (unsigned char *)malloc(w->frame_bytes);
+        if (!w->interleaved) {
+            free(w);
+            if (error && error_size) snprintf(error, error_size, "mp4 writer frame OOM");
+            return NULL;
+        }
+    }
+    w->pipe = LCAT_POPEN(cmd, "wb");
+    if (!w->pipe) {
+        free(w->interleaved); free(w);
+        if (error && error_size) snprintf(error, error_size, "failed to start ffmpeg encoder");
+        return NULL;
+    }
+#ifndef _WIN32
+    w->old_sigpipe = signal(SIGPIPE, SIG_IGN);
+#endif
+    return w;
+}
+
+int lcat_media_mp4_write_frame(lcat_mp4_writer *w, const unsigned char *rgb,
+                               char *error, size_t error_size) {
+    if (!w || !w->pipe || !rgb) return LCATRT_ERR_INVALID_ARGUMENT;
+    const unsigned char *buf = rgb;
+    if (w->planar_rgb) {
+        size_t plane = (size_t)w->width * (size_t)w->height;
+        const unsigned char *r = rgb;
+        const unsigned char *g = rgb + plane;
+        const unsigned char *b = rgb + 2 * plane;
+        unsigned char *dst = w->interleaved;
+        for (size_t i = 0; i < plane; ++i) {
+            dst[i * 3 + 0] = r[i];
+            dst[i * 3 + 1] = g[i];
+            dst[i * 3 + 2] = b[i];
+        }
+        buf = w->interleaved;
+    }
+    if (fwrite(buf, 1, w->frame_bytes, w->pipe) != w->frame_bytes) {
+        w->write_ok = 0;
+        if (error && error_size) snprintf(error, error_size, "ffmpeg pipe write failed");
+        return LCATRT_ERR_FFMPEG;
+    }
+    return LCATRT_OK;
+}
+
+int lcat_media_mp4_close(lcat_mp4_writer *w, char *error, size_t error_size) {
+    if (!w) return LCATRT_OK;
+    int rc = -1;
+    if (w->pipe) {
+        rc = LCAT_PCLOSE(w->pipe);
+        w->pipe = NULL;
+    }
+#ifndef _WIN32
+    signal(SIGPIPE, w->old_sigpipe);
+    if (WIFEXITED(rc)) rc = WEXITSTATUS(rc);
+    else if (WIFSIGNALED(rc)) rc = 128 + WTERMSIG(rc);
+#endif
+    int ok = w->write_ok && rc == 0 && lcat_file_exists(w->output);
+    if (!ok) {
+        if (error && error_size && !error[0])
+            snprintf(error, error_size,
+                     "ffmpeg encode failed (write=%d exit=%d output=%s)",
+                     w->write_ok, rc, lcat_file_exists(w->output) ? "present" : "missing");
+        lcat_set_error(w->h, "ffmpeg encode failed for %s (exit %d)", w->output, rc);
+    }
+    free(w->interleaved);
+    free(w);
+    return ok ? LCATRT_OK : LCATRT_ERR_FFMPEG;
+}
+
+int lcat_media_combine_audio(lcatrt_handle *h, const char *const *paths,
+                             int count, int concat_mode, const char *output,
+                             char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!h || !paths || count < 2 || count > 3 || !output || !*output)
+        return LCATRT_ERR_INVALID_ARGUMENT;
+    char *ff = ff_path(h, "ffmpeg");
+    char *qff = ff ? lcat_shell_quote(ff) : NULL;
+    char *qout = lcat_shell_quote(output);
+    char *qin[3] = {NULL, NULL, NULL};
+    int ok = (qff != NULL && qout != NULL);
+    for (int i = 0; i < count && ok; ++i) {
+        if (!paths[i] || !lcat_file_exists(paths[i])) { ok = 0; break; }
+        qin[i] = lcat_shell_quote(paths[i]);
+        if (!qin[i]) ok = 0;
+    }
+    if (!ok) {
+        free(ff); free(qff); free(qout);
+        for (int i = 0; i < count; ++i) free(qin[i]);
+        if (error && error_size) snprintf(error, error_size, "combine_audio: missing input");
+        return LCATRT_ERR_INVALID_ARGUMENT;
+    }
+    char inputs[3072] = {0};
+    char filt[512] = {0};
+    size_t pos = 0;
+    for (int i = 0; i < count; ++i)
+        pos += (size_t)snprintf(inputs + pos, sizeof(inputs) - pos, " -i %s", qin[i]);
+    if (concat_mode) {
+        if (count == 2)
+            snprintf(filt, sizeof(filt), "[0:a:0][1:a:0]concat=n=2:v=0:a=1[aout]");
+        else
+            snprintf(filt, sizeof(filt), "[0:a:0][1:a:0][2:a:0]concat=n=3:v=0:a=1[aout]");
+    } else {
+        if (count == 2)
+            snprintf(filt, sizeof(filt), "[0:a:0][1:a:0]amix=inputs=2:duration=longest:normalize=0[aout]");
+        else
+            snprintf(filt, sizeof(filt), "[0:a:0][1:a:0][2:a:0]amix=inputs=3:duration=longest:normalize=0[aout]");
+    }
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd),
+#ifdef _WIN32
+        "%s -y -hide_banner -loglevel error%s -filter_complex \"%s\" -map \"[aout]\" -ar 24000 -ac 1 %s 2>NUL",
+#else
+        "%s -y -hide_banner -loglevel error%s -filter_complex \"%s\" -map \"[aout]\" -ar 24000 -ac 1 %s 2>/dev/null",
+#endif
+        qff, inputs, filt, qout);
+    int rc = lcat_run_capture(cmd, NULL);
+    free(ff); free(qff); free(qout);
+    for (int i = 0; i < count; ++i) free(qin[i]);
+    if (rc != 0 || !lcat_file_exists(output)) {
+        if (error && error_size)
+            snprintf(error, error_size, "ffmpeg combine_audio failed (exit %d)", rc);
+        return LCATRT_ERR_FFMPEG;
+    }
+    return LCATRT_OK;
+}
+
 int lcat_media_write_mp4(lcatrt_handle *h, const char *output,
                          const float *rgb_f32, int frames,
                          int width, int height, int fps,
@@ -171,16 +424,16 @@ int lcat_media_write_mp4(lcatrt_handle *h, const char *output,
     n = snprintf(cmd, sizeof(cmd),
         "%s -y -hide_banner -loglevel error"
         " -f rawvideo -pix_fmt rgb24 -s %dx%d -r %d -i pipe:0%s"
-        " -map 0:v:0 -c:v libx264 -preset medium -crf 18"
+        " -map 0:v:0 %s"
         " -pix_fmt yuv420p -movflags +faststart -frames:v %d%s %s 2>NUL",
-        qff, width, height, fps, audio_in, frames, audio_out, qout);
+        qff, width, height, fps, audio_in, ff_vcodec_args(h, width, height), frames, audio_out, qout);
 #else
     n = snprintf(cmd, sizeof(cmd),
         "%s -y -hide_banner -loglevel error"
         " -f rawvideo -pix_fmt rgb24 -s %dx%d -r %d -i pipe:0%s"
-        " -map 0:v:0 -c:v libx264 -preset medium -crf 18"
+        " -map 0:v:0 %s"
         " -pix_fmt yuv420p -movflags +faststart -frames:v %d%s %s 2>/dev/null",
-        qff, width, height, fps, audio_in, frames, audio_out, qout);
+        qff, width, height, fps, audio_in, ff_vcodec_args(h, width, height), frames, audio_out, qout);
 #endif
     if (n < 0 || (size_t)n >= sizeof(cmd)) {
         if (error && error_size) snprintf(error, error_size, "ffmpeg command too long");
@@ -417,13 +670,15 @@ int lcat_media_decode_image(lcatrt_handle *h, const char *path,
 #ifdef _WIN32
     n = snprintf(cmd, sizeof(cmd),
         "%s -y -hide_banner -loglevel error -i %s -frames:v 1"
-        " -vf scale=%d:%d:flags=bicubic -f rawvideo -pix_fmt rgb24 pipe:1 2>NUL",
-        qff, qin, width, height);
+        " -vf scale=%d:%d:force_original_aspect_ratio=increase:flags=bilinear,crop=%d:%d"
+        " -f rawvideo -pix_fmt rgb24 pipe:1 2>NUL",
+        qff, qin, width, height, width, height);
 #else
     n = snprintf(cmd, sizeof(cmd),
         "%s -y -hide_banner -loglevel error -i %s -frames:v 1"
-        " -vf scale=%d:%d:flags=bicubic -f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null",
-        qff, qin, width, height);
+        " -vf scale=%d:%d:force_original_aspect_ratio=increase:flags=bilinear,crop=%d:%d"
+        " -f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null",
+        qff, qin, width, height, width, height);
 #endif
     if (n < 0 || (size_t)n >= sizeof(cmd)) {
         if (error && error_size) snprintf(error, error_size, "ffmpeg image command too long");
@@ -658,8 +913,11 @@ int lcat_speaker_masks_build_n(const unsigned char *const *masks, int n,
         return LCATRT_ERR_INVALID_ARGUMENT;
     }
     size_t plane = (size_t)grid_w * (size_t)grid_h;
-    /* Row `n` is the background.  ComfyUI builds it as the complement of the
-     * union of the speaker masks, in the order speaker1..N then background. */
+    /* ComfyUI nodes_wan.py:1809 order:
+     *   masks = torch.cat([masks[:2], ~masks[:2].any(dim=0, keepdim=True), masks[2:]])
+     * So row 0 = speaker1, row 1 = speaker2, row 2 = background (~(s1|s2)),
+     * and (for 3 speakers) row 3 = speaker3.  model_longcat.py clamps argmax
+     * to max=2 so both background (row 2) and speaker3 (row 3) map to back_pos. */
     unsigned char *scratch = (unsigned char *)malloc(plane);
     if (!scratch) {
         if (error && error_size) snprintf(error, error_size, "speaker mask OOM");
@@ -668,10 +926,14 @@ int lcat_speaker_masks_build_n(const unsigned char *const *masks, int n,
     memset(out, 0, (size_t)(n + 1) * plane * sizeof(float));
     memset(scratch, 0, plane);
     for (int s = 0; s < n; ++s) {
-        float *row = out + (size_t)s * plane;
+        int dst_row = (s < 2) ? s : (s + 1);  /* row 2 reserved for background */
+        float *row = out + (size_t)dst_row * plane;
         if (masks[s]) {
             for (size_t i = 0; i < plane; ++i) {
-                if (masks[s][i]) { row[i] = 1.0f; scratch[i] = 1; }
+                if (masks[s][i]) {
+                    row[i] = 1.0f;
+                    if (s < 2) scratch[i] = 1;
+                }
             }
         } else {
             /* Missing mask: synthesise the default region directly into the
@@ -680,13 +942,16 @@ int lcat_speaker_masks_build_n(const unsigned char *const *masks, int n,
             if (!tmp) { free(scratch); return LCATRT_ERR_OUT_OF_MEMORY; }
             lcat_speaker_masks_default(tmp, grid_w, grid_h, s, n);
             for (size_t i = 0; i < plane; ++i) {
-                if (tmp[i]) { row[i] = 1.0f; scratch[i] = 1; }
+                if (tmp[i]) {
+                    row[i] = 1.0f;
+                    if (s < 2) scratch[i] = 1;
+                }
             }
             free(tmp);
         }
     }
     {
-        float *bg = out + (size_t)n * plane;
+        float *bg = out + (size_t)2 * plane;
         for (size_t i = 0; i < plane; ++i) bg[i] = scratch[i] ? 0.0f : 1.0f;
     }
     free(scratch);

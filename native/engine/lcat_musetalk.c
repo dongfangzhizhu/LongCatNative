@@ -33,6 +33,7 @@ typedef struct {
     int64_t  orig[4];
     int64_t  shape[4];
     float   *data;
+    float   *d_data;   /* GPU-resident weight/bias uploaded once at load */
 } mt_weight;
 
 struct lcat_musetalk_model {
@@ -189,6 +190,19 @@ lcat_musetalk_model *lcat_musetalk_load(const char *path,
         lcat_musetalk_free(m);
         return NULL;
     }
+    if (lcat_cuda_runtime_available()) {
+        for (int i = 0; i < m->n; ++i) {
+            mt_weight *e = &m->w[i];
+            size_t cnt = 1;
+            for (int d = 0; d < e->ndim; ++d) cnt *= (size_t)e->shape[d];
+            if (!cnt) continue;
+            e->d_data = (float *)lcat_cuda_vae_dev_alloc(cnt * sizeof(float));
+            if (e->d_data && !lcat_cuda_vae_upload(e->data, cnt * sizeof(float), e->d_data)) {
+                lcat_cuda_vae_dev_free(e->d_data);
+                e->d_data = NULL;
+            }
+        }
+    }
     return m;
 fail:
     lcat_st_close(&h);
@@ -198,7 +212,13 @@ fail:
 
 void lcat_musetalk_free(lcat_musetalk_model *m) {
     if (!m) return;
-    if (m->w) for (int i = 0; i < m->n; ++i) free(m->w[i].data);
+    if (m->w) {
+        for (int i = 0; i < m->n; ++i) {
+            free(m->w[i].data);
+            if (m->w[i].d_data) lcat_cuda_vae_dev_free(m->w[i].d_data);
+        }
+    }
+    lcat_cuda_release_scratch();
     free(m->w);
     free(m);
 }
@@ -245,6 +265,15 @@ static int mt_linear(const lcat_musetalk_model *model, const char *wn,
     *out = mt_new(x->b, n, x->h, x->w);
     if (!out->data) return mt_fail(error, error_size, "linear OOM %s", wn);
     const mt_weight *b = bn && *bn ? mt_get(model, bn) : NULL;
+    if (w->d_data && (!b || b->d_data)) {
+        if (!lcat_cuda_matmul_host_a_dev_b(x->data, rows, k, w->d_data,
+                                           b ? b->d_data : NULL, n, out->data)) {
+            mt_free(out);
+            return mt_fail(error, error_size, "UNet linear %s: %s", wn,
+                           lcat_cuda_last_error());
+        }
+        return 1;
+    }
     if (!mt_matmul(x->data, rows, k, w->data, b ? b->data : NULL, n,
                    out->data, error, error_size)) { mt_free(out); return 0; }
     return 1;
@@ -264,10 +293,25 @@ static int mt_conv(const lcat_musetalk_model *model, const char *wn,
     int oh = (x->h + 2 * pad - kh) / stride + 1;
     int ow = (x->w + 2 * pad - kw) / stride + 1;
     if (oh <= 0 || ow <= 0) return mt_fail(error, error_size, "conv output shape %s", wn);
+    char bn[256];
+    mt_bias_name(wn, bn, sizeof(bn));
+    const mt_weight *bias = mt_get(model, bn);
+    *out = mt_new(x->b, O, oh, ow);
+    if (!out->data) return mt_fail(error, error_size, "conv OOM %s", wn);
+    if (w->d_data && (!bias || bias->d_data)) {
+        if (!lcat_cuda_conv2d_nchw_host_dev_w(x->data, x->b, I, x->h, x->w,
+                                              w->d_data, bias ? bias->d_data : NULL,
+                                              O, kh, kw, pad, stride, out->data)) {
+            mt_free(out);
+            return mt_fail(error, error_size, "UNet conv %s: %s", wn,
+                           lcat_cuda_last_error());
+        }
+        return 1;
+    }
     int K = I * kh * kw;
     size_t m = (size_t)x->b * oh * ow;
     float *col = (float *)malloc(m * K * sizeof(float));
-    if (!col) return mt_fail(error, error_size, "im2col OOM");
+    if (!col) { mt_free(out); return mt_fail(error, error_size, "im2col OOM"); }
     for (int b = 0; b < x->b; ++b)
         for (int y = 0; y < oh; ++y)
             for (int px = 0; px < ow; ++px) {
@@ -283,13 +327,6 @@ static int mt_conv(const lcat_musetalk_model *model, const char *wn,
                             dst[(c * kh + ky) * kw + kx] = v;
                         }
             }
-    char bn[256];
-    mt_bias_name(wn, bn, sizeof(bn));
-    const mt_weight *bias = mt_get(model, bn);
-    *out = mt_new(x->b, O, oh, ow);
-    if (!out->data) { free(col); return mt_fail(error, error_size, "conv OOM %s", wn); }
-    /* mt_matmul returns row-major [b*oh*ow, O], but every downstream op wants
-     * planar [b, O, oh, ow]; transpose the rows into the output tensor. */
     float *mm = (float *)malloc(m * (size_t)O * sizeof(float));
     if (!mm) { free(col); mt_free(out); return mt_fail(error, error_size, "conv matmul OOM"); }
     int ok = mt_matmul(col, (int)m, K, w->data, bias ? bias->data : NULL,

@@ -35,6 +35,9 @@ void lcat_cuda_dev_free(float *p) { (void)p; }
 int lcat_cuda_dev_upload(float *d, const float *h, size_t n) {
     (void)d; (void)h; (void)n; return 0;
 }
+int lcat_cuda_dev_upload_bytes(void *d, const void *h, size_t b) {
+    (void)d; (void)h; (void)b; return 0;
+}
 int lcat_cuda_dev_download(float *h, const float *d, size_t n) {
     (void)h; (void)d; (void)n; return 0;
 }
@@ -89,6 +92,13 @@ int lcat_cuda_dev_add(float *d, const float *s, int64_t n) {
 int lcat_cuda_dev_scale_add(float *d, const float *s, float scale, int64_t n) {
     (void)d; (void)s; (void)scale; (void)n; return 0;
 }
+int lcat_cuda_dev_lora_bf16_add(const float *x, int64_t r, int64_t id,
+                                const void *dn, int64_t rk,
+                                const void *up, int64_t od,
+                                float sc, float *o) {
+    (void)x; (void)r; (void)id; (void)dn; (void)rk; (void)up; (void)od;
+    (void)sc; (void)o; return 0;
+}
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *c, const float *s,
                              int64_t r, int64_t d, int hk) {
     (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hk; return 0;
@@ -104,6 +114,14 @@ int lcat_cuda_attention_tc_dev(const float *q, const float *k, const float *v,
     (void)q; (void)k; (void)v; (void)seq; (void)kseq; (void)heads; (void)dim;
     (void)causal; (void)out; return 0;
 }
+int lcat_cuda_attention_tc_batched_dev(const float *q, const float *k, const float *v,
+                                       int64_t batch, int64_t seq, int64_t kseq,
+                                       int64_t heads, int64_t dim, int causal,
+                                       float *out) {
+    (void)q; (void)k; (void)v; (void)batch; (void)seq; (void)kseq;
+    (void)heads; (void)dim; (void)causal; (void)out; return 0;
+}
+void lcat_cuda_release_scratch(void) {}
 int lcat_cuda_convrot_dequantize_device(const int8_t *q, const float *scales,
                                         uint64_t rows, uint64_t columns,
                                         int transpose, float **device_out) {
@@ -182,6 +200,11 @@ int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
                           int dim) {
     (void)q; (void)pos; (void)rows; (void)heads; (void)dim; return 0;
 }
+int lcat_cuda_dev_rope_1d_batched(float *q, const float *pos, int64_t batch,
+                                  int64_t rows, int heads, int dim) {
+    (void)q; (void)pos; (void)batch; (void)rows; (void)heads; (void)dim;
+    return 0;
+}
 int lcat_cuda_dev_split_kv(const float *kv, float *k, float *v,
                            int64_t rows, int64_t half) {
     (void)kv; (void)k; (void)v; (void)rows; (void)half; return 0;
@@ -241,9 +264,47 @@ int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
     (void)q; (void)k; (void)v; (void)speakers; (void)out; return 0;
 }
 
+int lcat_cuda_attention_speaker_map_dev(const float *d_q, const float *d_k_ref,
+                                        const float *masks_host,
+                                        int64_t seq, int64_t kv,
+                                        int64_t heads, int64_t dim,
+                                        int speakers,
+                                        lcat_f32_tensor *out) {
+    (void)d_q; (void)d_k_ref; (void)masks_host; (void)seq; (void)kv;
+    (void)heads; (void)dim; (void)speakers; (void)out; return 0;
+}
+
 int lcat_cuda_conv2d_f32(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
                          const float *bias, int pad, lcat_f32_tensor *out) {
     (void)x; (void)w; (void)bias; (void)pad; (void)out; return 0;
+}
+int lcat_cuda_sr_pixel_unshuffle2_dev(const float *d_in, float *d_out,
+                                      int C, int H, int W) {
+    (void)d_in; (void)d_out; (void)C; (void)H; (void)W; return 0;
+}
+int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
+                                const float *d_b, float *d_out,
+                                int in_c, int out_c, int H, int W,
+                                float lrelu_slope, float residual_scale) {
+    (void)d_in; (void)d_w; (void)d_b; (void)d_out; (void)in_c; (void)out_c;
+    (void)H; (void)W; (void)lrelu_slope; (void)residual_scale; return 0;
+}
+int lcat_cuda_sr_rrdb_res_dev(float *d_feat, const float *d_in,
+                              float scale, size_t n) {
+    (void)d_feat; (void)d_in; (void)scale; (void)n; return 0;
+}
+int lcat_cuda_matmul_host_a_dev_b(const float *a, int m, int k,
+                                  const float *db, const float *dbias, int n,
+                                  float *o) {
+    (void)a; (void)m; (void)k; (void)db; (void)dbias; (void)n; (void)o;
+    return 0;
+}
+int lcat_cuda_conv2d_nchw_host_dev_w(const float *x, int B, int I, int H, int W,
+                                     const float *dwt, const float *db, int O,
+                                     int kh, int kw, int pad, int stride,
+                                     float *o) {
+    (void)x; (void)B; (void)I; (void)H; (void)W; (void)dwt; (void)db; (void)O;
+    (void)kh; (void)kw; (void)pad; (void)stride; (void)o; return 0;
 }
 
 int lcat_cuda_vae_conv3d_f32(const lcat_conv3d_desc *desc,

@@ -174,8 +174,36 @@ int lcat_lora_init(lcat_lora_ctx *ctx, const char *dmd_path,
     return 1;
 }
 
+/* 1-layer GPU cache of raw BF16 LoRA weights (~26 MB VRAM). Avoids CPU
+ * BF16->F32 conversion, CPU transpose, and repeated per-FFN-chunk uploads. */
+typedef struct {
+    const lcat_lora_ctx *ctx;
+    int active;
+    int layer;
+    void *down_dev[LCAT_LORA_MODULE_COUNT];
+    void *up_dev[LCAT_LORA_MODULE_COUNT];
+} lora_layer_gpu_cache;
+static lora_layer_gpu_cache g_lora_gpu_cache = { NULL, -1, -1, {0}, {0} };
+
+static void lora_gpu_cache_clear(void) {
+    for (int i = 0; i < LCAT_LORA_MODULE_COUNT; ++i) {
+        if (g_lora_gpu_cache.down_dev[i]) {
+            lcat_cuda_dev_free((float *)g_lora_gpu_cache.down_dev[i]);
+            g_lora_gpu_cache.down_dev[i] = NULL;
+        }
+        if (g_lora_gpu_cache.up_dev[i]) {
+            lcat_cuda_dev_free((float *)g_lora_gpu_cache.up_dev[i]);
+            g_lora_gpu_cache.up_dev[i] = NULL;
+        }
+    }
+    g_lora_gpu_cache.ctx = NULL;
+    g_lora_gpu_cache.active = -1;
+    g_lora_gpu_cache.layer = -1;
+}
+
 void lcat_lora_free(lcat_lora_ctx *ctx) {
     if (!ctx) return;
+    if (g_lora_gpu_cache.ctx == ctx) lora_gpu_cache_clear();
     for (int i = 0; i < LCAT_LORA_ADAPTER_COUNT; ++i)
         if (ctx->adapters[i].loaded) lcat_st_close(&ctx->adapters[i].header);
     memset(ctx, 0, sizeof(*ctx));
@@ -190,6 +218,8 @@ int lcat_lora_set_active(lcat_lora_ctx *ctx, lcat_lora_adapter_id adapter,
         failf(error, error_size, "lora_set_active: bad arguments");
         return 0;
     }
+    if (g_lora_gpu_cache.ctx == ctx && g_lora_gpu_cache.active != (int)adapter)
+        lora_gpu_cache_clear();
     ctx->active = (int)adapter;
     ctx->strength = strength;
     return 1;
@@ -336,6 +366,15 @@ cleanup:
  * The two GEMMs use lcat_cuda_dev_linear (F32 SGEMM) to match the accumulation
  * of the host lcat_lora_delta_cuda path -- the DiT alignment test pins cosine
  * at 0.9999 with LoRA on, so the adapter must not introduce bf16 noise. */
+static int lora_use_f32_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_LORA_F32");
+        v = (e && (!strcmp(e, "1") || !strcmp(e, "true"))) ? 1 : 0;
+    }
+    return v;
+}
+
 int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
                         lcat_lora_module_id module,
                         const float *x_dev, int64_t rows,
@@ -346,15 +385,75 @@ int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
      * no LoRA entry, and the caller adds deltas for every projection. */
     if (!m) return 1;
     if (!x_dev || !out_dev || rows <= 0 ||
-        (size_t)m->in_dim != 0 && rows > INT64_MAX / (int64_t)m->in_dim) {
+        ((size_t)m->in_dim != 0 && rows > INT64_MAX / (int64_t)m->in_dim)) {
         failf(error, error_size, "lora_delta_dev: bad arguments");
         return 0;
     }
+    if (ctx->strength == 0.0f) return 1;
 
     char dn[256], un[256];
     snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
     snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
     const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    const float scale = ctx->strength * (m->alpha / (float)m->rank);
+
+    /* Fast path: raw BF16 Tensor-Core GEMM with 1-layer GPU weight cache and
+     * zero-copy mmap upload (no CPU BF16->F32, no CPU transpose, no d_delta). */
+    if (!lora_use_f32_env()) {
+        const lcat_st_tensor *td = lcat_st_find(&a->header, dn);
+        const lcat_st_tensor *tu = lcat_st_find(&a->header, un);
+        if (td && tu && td->dtype == LCAT_T_DTYPE_BF16 && tu->dtype == LCAT_T_DTYPE_BF16) {
+            if (g_lora_gpu_cache.ctx != ctx ||
+                g_lora_gpu_cache.active != ctx->active ||
+                g_lora_gpu_cache.layer != layer) {
+                lora_gpu_cache_clear();
+                g_lora_gpu_cache.ctx = ctx;
+                g_lora_gpu_cache.active = ctx->active;
+                g_lora_gpu_cache.layer = layer;
+            }
+            if (!g_lora_gpu_cache.down_dev[module] || !g_lora_gpu_cache.up_dev[module]) {
+                const void *dp = NULL, *up_p = NULL;
+                size_t dbytes = 0, ubytes = 0;
+                uint8_t *d_alloc = NULL, *u_alloc = NULL;
+                int ok_ptr = lcat_st_tensor_ptr(&a->header, dn, &dp, &dbytes) &&
+                             lcat_st_tensor_ptr(&a->header, un, &up_p, &ubytes);
+                if (!ok_ptr) {
+                    if (!lcat_st_read_bytes(&a->header, dn, &d_alloc, &dbytes, error, error_size) ||
+                        !lcat_st_read_bytes(&a->header, un, &u_alloc, &ubytes, error, error_size)) {
+                        free(d_alloc); free(u_alloc);
+                        return 0;
+                    }
+                    dp = d_alloc; up_p = u_alloc;
+                }
+                void *d_dn = lcat_cuda_dev_alloc_bytes(dbytes);
+                void *d_up = lcat_cuda_dev_alloc_bytes(ubytes);
+                int up_ok = d_dn && d_up &&
+                            lcat_cuda_dev_upload_bytes(d_dn, dp, dbytes) &&
+                            lcat_cuda_dev_upload_bytes(d_up, up_p, ubytes);
+                free(d_alloc); free(u_alloc);
+                if (!up_ok) {
+                    lcat_cuda_dev_free((float *)d_dn);
+                    lcat_cuda_dev_free((float *)d_up);
+                    failf(error, error_size, "lora_delta_dev: bf16 upload: %s",
+                          lcat_cuda_last_error());
+                    return 0;
+                }
+                g_lora_gpu_cache.down_dev[module] = d_dn;
+                g_lora_gpu_cache.up_dev[module] = d_up;
+            }
+            if (!lcat_cuda_dev_lora_bf16_add(x_dev, rows, (int64_t)m->in_dim,
+                                             g_lora_gpu_cache.down_dev[module],
+                                             (int64_t)m->rank,
+                                             g_lora_gpu_cache.up_dev[module],
+                                             (int64_t)m->out_dim, scale, out_dev)) {
+                failf(error, error_size, "lora_delta_dev: bf16 GEMM: %s",
+                      lcat_cuda_last_error());
+                return 0;
+            }
+            return 1;
+        }
+    }
+
     lcat_f32_tensor down = {0}, up = {0}, down_t = {0}, up_t = {0};
     float *d_down = NULL, *d_up = NULL, *d_hidden = NULL, *d_delta = NULL;
     int ok = 0;
@@ -395,14 +494,11 @@ int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
               lcat_cuda_last_error());
         goto cleanup;
     }
-    {
-        float scale = ctx->strength * (m->alpha / (float)m->rank);
-        if (!lcat_cuda_dev_scale_add(out_dev, d_delta, scale,
-                                     (size_t)rows * (size_t)m->out_dim)) {
-            failf(error, error_size, "lora_delta_dev: scale-add: %s",
-                  lcat_cuda_last_error());
-            goto cleanup;
-        }
+    if (!lcat_cuda_dev_scale_add(out_dev, d_delta, scale,
+                                 (size_t)rows * (size_t)m->out_dim)) {
+        failf(error, error_size, "lora_delta_dev: scale-add: %s",
+              lcat_cuda_last_error());
+        goto cleanup;
     }
     ok = 1;
 cleanup:

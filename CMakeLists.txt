@@ -83,7 +83,11 @@ target_compile_definitions(lcat_engine PUBLIC CJSON_HIDE_SYMBOLS=1)
 if(LCAT_CUDA_FOUND)
     target_compile_definitions(lcat_engine PUBLIC LCAT_HAVE_CUDA=1)
     target_compile_options(lcat_engine PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+        $<$<COMPILE_LANGUAGE:CUDA>:--extra-device-vectorization>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-O3>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/utf-8>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:-Xcompiler=/O2,/Oi,/Ot,/arch:AVX2>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Xcompiler=-O3,-fPIC>)
     target_link_libraries(lcat_engine PUBLIC
         CUDA::cudart CUDA::cublas CUDA::cublasLt)
     set_target_properties(lcat_engine PROPERTIES
@@ -92,12 +96,19 @@ endif()
 if(MSVC)
     target_compile_options(lcat_engine PRIVATE
         $<$<COMPILE_LANGUAGE:C>:/utf-8>
-        $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+        $<$<AND:$<COMPILE_LANGUAGE:C>,$<CONFIG:Release>>:/O2;/Ob2;/Oi;/Ot;/arch:AVX2>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O2;/Ob2;/Oi;/Ot;/arch:AVX2>)
 else()
     target_compile_options(lcat_engine PRIVATE
-        $<$<COMPILE_LANGUAGE:C>:-O2>
+        $<$<COMPILE_LANGUAGE:C>:-O3>
+        $<$<COMPILE_LANGUAGE:C>:-ffp-contract=fast>
         $<$<COMPILE_LANGUAGE:C>:-Wall>
         $<$<COMPILE_LANGUAGE:C>:-Wextra>)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        target_compile_options(lcat_engine PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-mavx2;-mfma>)
+    endif()
     # G8: threaded ConvRot dequantization uses pthreads on POSIX.
     find_package(Threads QUIET)
     if(Threads_FOUND)
@@ -125,13 +136,17 @@ if(WIN32)
         _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE
         _CRT_NONSTDC_NO_DEPRECATE WIN32_LEAN_AND_MEAN NOMINMAX)
     if(MSVC)
-        target_compile_options(lcatrt PRIVATE /utf-8 /W3)
+        target_compile_options(lcatrt PRIVATE /utf-8 /W3
+            $<$<CONFIG:Release>:/O2;/Ob2;/Oi;/Ot;/arch:AVX2>)
     else()
-        target_compile_options(lcatrt PRIVATE -O2 -Wall -Wextra)
+        target_compile_options(lcatrt PRIVATE -O3 -mavx2 -mfma -Wall -Wextra)
     endif()
 else()
     target_compile_definitions(lcatrt PRIVATE _GNU_SOURCE)
-    target_compile_options(lcatrt PRIVATE -O2 -Wall -Wextra)
+    target_compile_options(lcatrt PRIVATE -O3 -ffp-contract=fast -Wall -Wextra)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        target_compile_options(lcatrt PRIVATE -mavx2 -mfma)
+    endif()
     target_link_libraries(lcatrt PRIVATE m pthread dl)
 endif()
 

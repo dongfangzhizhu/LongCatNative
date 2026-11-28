@@ -77,6 +77,11 @@ public sealed class LcatGenerateRequest
     public int OverlapFrames { get; set; } = 13;
     public double SolTau { get; set; } = 1.3;
     public double SolStartPercent { get; set; } = 0.15;
+    public string? SolDenseBlocks { get; set; }
+    public int? SolMinTokens { get; set; }
+    public bool DualAudioConcat { get; set; }
+    public double? DmdLoraStrength { get; set; }
+    public double? OpsdLoraStrength { get; set; }
     /* Depth/length knobs.  These mirror the native request fields one-for-one so
      * a caller can request the reduced-work configuration the native regression
      * tests use (dit_layers=2, segment_frames=9, text_max_len=160) instead of
@@ -97,6 +102,7 @@ public sealed class LcatGenerateRequest
             ["height"] = Height,
             ["seed"] = Seed,
             ["dual"] = Dual,
+            ["dual_audio_concat"] = DualAudioConcat,
             ["use_bypass_lora"] = UseBypassLora,
             ["enable_sr_after"] = EnableSrAfter,
             ["base_clip_sec"] = BaseClipSec,
@@ -119,6 +125,10 @@ public sealed class LcatGenerateRequest
         if (Prompt is not null) d["prompt"] = Prompt;
         if (LongCatCache is not null) d["longcat_cache"] = LongCatCache;
         if (LongCatCacheDtype is not null) d["longcat_cache_dtype"] = LongCatCacheDtype;
+        if (SolDenseBlocks is not null) d["sol_dense_blocks"] = SolDenseBlocks;
+        if (SolMinTokens is int smt) d["sol_min_tokens"] = smt;
+        if (DmdLoraStrength is double dmd) d["dmd_lora_strength"] = dmd;
+        if (OpsdLoraStrength is double opsd) d["opsd_lora_strength"] = opsd;
         if (Speakers is int sp) d["speakers"] = sp;
         if (BaseVideoPath is not null) d["base_video_path"] = BaseVideoPath;
         if (FaceCachePath is not null) d["face_cache_path"] = FaceCachePath;

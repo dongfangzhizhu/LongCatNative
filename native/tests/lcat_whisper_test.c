@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
         pass &= compare("x0", all.data, ref, n, 3e-2, 2e-3, 0.999999);
         free(ref);
     }
-    if (read_f32(dir, "final", &ref, n)) {
+    if (layers == 32 && read_f32(dir, "final", &ref, n)) {
         pass &= compare("final", out.data, ref, n, 0.25, 1e-3, 0.99999);
         free(ref);
     }

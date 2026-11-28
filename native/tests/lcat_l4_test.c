@@ -165,17 +165,50 @@ int main(void) {
         lcatrt_free_string(json);
     }
     if (ok) {
+        /* 3-speaker mask row order must match nodes_wan.py:1809:
+         * [speaker1, speaker2, background (~(s1|s2)), speaker3]. */
+        unsigned char m3[16];
+        float rows3[4 * 16];
+        for (int i = 0; i < 16; ++i) m3[i] = ((i % 4) == 2) ? 255 : 0;
+        const unsigned char *ptrs[3] = { m1, m2, m3 };
+        rc = lcat_speaker_masks_build_n(ptrs, 3, grid_w, grid_h, rows3,
+                                        error, sizeof(error));
+        if (rc != LCATRT_OK) {
+            printf("3-speaker mask rows failed: %s\n", error);
+            ok = 0;
+        } else {
+            for (int gy = 0; gy < grid_h && ok; ++gy) {
+                for (int gx = 0; gx < grid_w; ++gx) {
+                    size_t i = (size_t)gy * (size_t)grid_w + (size_t)gx;
+                    float e1 = gx < 2 ? 1.0f : 0.0f;
+                    float e2 = gx >= 3 ? 1.0f : 0.0f;
+                    float eb = (gx == 2) ? 1.0f : 0.0f; /* ~(s1|s2) */
+                    float e3 = (gx == 2) ? 1.0f : 0.0f;
+                    if (rows3[i] != e1 || rows3[16 + i] != e2 ||
+                        rows3[32 + i] != eb || rows3[48 + i] != e3) {
+                        printf("BAD 3-speaker row at (%d,%d): %.0f/%.0f/%.0f/%.0f\n",
+                               gx, gy, rows3[i], rows3[16 + i], rows3[32 + i], rows3[48 + i]);
+                        ok = 0; break;
+                    }
+                }
+            }
+        }
+    }
+    if (ok) {
+        /* Non-existent explicit mask_2_path must fail explicitly before inference
+         * (while omitted mask_2_path falls back to nodes_wan.py default regions). */
         char req[2048], *json = NULL;
         snprintf(req, sizeof(req),
                  "{\"mode\":\"sol\",\"width\":32,\"height\":32,\"dual\":true,"
                  "\"image_path\":\"unused.png\",\"audio_path\":\"unused.wav\","
                  "\"audio2_path\":\"%s\",\"mask_1_path\":\"%s\","
+                 "\"mask_2_path\":\"%s/nonexistent_mask2.png\","
                  "\"dry_run\":false}",
-                 audio2, mask1);
+                 audio2, mask1, dir);
         rc = lcatrt_generate(handle, req, NULL, &json);
         if (rc != LCATRT_ERR_INVALID_ARGUMENT ||
             !strstr(lcatrt_last_error(handle), "mask_2_path")) {
-            printf("missing mask_2_path was not rejected: rc=%d err=%s\n",
+            printf("nonexistent mask_2_path was not rejected: rc=%d err=%s\n",
                    rc, lcatrt_last_error(handle));
             ok = 0;
         }

@@ -116,6 +116,22 @@ int lcat_media_write_mp4(lcatrt_handle *h, const char *output,
                          int width, int height, int fps,
                          const char *audio_path,
                          char *error, size_t error_size);
+/* Streaming RGB24 MP4 writer (NVENC when available, fallback libx264).
+ * Avoids allocating multi-gigabyte F32 frame buffers in gen_upscale / gen_musetalk. */
+typedef struct lcat_mp4_writer lcat_mp4_writer;
+lcat_mp4_writer *lcat_media_mp4_open(lcatrt_handle *h, const char *output,
+                                     int frames, int width, int height, int fps,
+                                     const char *audio_path, int planar_rgb,
+                                     char *error, size_t error_size);
+int lcat_media_mp4_write_frame(lcat_mp4_writer *w, const unsigned char *rgb,
+                               char *error, size_t error_size);
+int lcat_media_mp4_close(lcat_mp4_writer *w, char *error, size_t error_size);
+/* Combine 2..3 speaker audio files into one soundtrack WAV:
+ * concat_mode=1 concatenates sequentially (ComfyUI 2-speaker AudioConcat(after));
+ * concat_mode=0 mixes tracks in parallel (amix duration=longest). */
+int lcat_media_combine_audio(lcatrt_handle *h, const char *const *paths,
+                             int count, int concat_mode, const char *output,
+                             char *error, size_t error_size);
 /* Decode one image into [-1,1] RGB F32 at the requested size. */
 int lcat_media_decode_image(lcatrt_handle *h, const char *path,
                             int width, int height, float *out,

@@ -51,6 +51,7 @@ void lcat_cuda_alloc_stat_dump(void);
 void *lcat_cuda_dev_alloc_bytes(size_t n_bytes);
 void lcat_cuda_dev_free(float *p);
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);
+int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes);
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n);
 int lcat_cuda_dev_copy(float *dst, const float *src, size_t n);
 /* M9: zero `n` device floats. */
@@ -91,6 +92,14 @@ int lcat_cuda_dev_add(float *dst, const float *src, int64_t n);
  * round trip to the host. */
 int lcat_cuda_dev_scale_add(float *dst, const float *src, float scale,
                             int64_t n);
+/* Fast fused BF16 Tensor-Core LoRA bypass delta:
+ *   out_dev[rows, out_dim] += scale * ((x_dev[rows, in_dim] @ down_bf16^T) @ up_bf16^T)
+ * where down_bf16 is raw PyTorch [rank, in_dim] BF16 and up_bf16 is raw
+ * [out_dim, rank] BF16 (zero CPU transpose, zero intermediate delta buffer). */
+int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim,
+                                const void *down_bf16, int64_t rank,
+                                const void *up_bf16, int64_t out_dim,
+                                float scale, float *out_dev);
 /* In-place RoPE on device-resident q/k ([rows, dim]); cos/sin are [rows, dim]. */
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
                              const float *sin, int64_t rows, int64_t dim,
@@ -102,6 +111,14 @@ int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
 int lcat_cuda_attention_tc_dev(const float *q, const float *k, const float *v,
                                int64_t seq, int64_t kseq, int64_t heads,
                                int64_t dim, int causal, float *out);
+/* Batched bf16 tensor-core FlashAttention-2 over [batch, seq, heads, dim]. */
+int lcat_cuda_attention_tc_batched_dev(const float *q, const float *k, const float *v,
+                                       int64_t batch, int64_t seq, int64_t kseq,
+                                       int64_t heads, int64_t dim, int causal,
+                                       float *out);
+/* Release grow-only attention / Sol-Attn / VAE device scratch pools to free
+ * VRAM before loading subsequent pipeline stages (VAE / SR / MuseTalk). */
+void lcat_cuda_release_scratch(void);
 /* G8 streamed-weight path for UMT5: dequantise int8 ConvRot directly on the
  * device (optionally transposed to row-major [in,out]) and use the result as
  * the B operand of a GEMM, avoiding a 21 GB host round-trip per encode.
@@ -175,6 +192,9 @@ int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
  * by the audio cross-attention (replaces a 25 MB/frame cos/sin upload). */
 int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
                           int dim);
+/* Batched 1-D RoPE for [batch, rows, heads, dim] sharing one `pos[rows]` vector. */
+int lcat_cuda_dev_rope_1d_batched(float *q, const float *pos, int64_t batch,
+                                  int64_t rows, int heads, int dim);
 /* M10: gather the two halves of a fused [rows, 2*half] k|v projection into
  * separate contiguous [rows, half] operands. */
 int lcat_cuda_dev_split_kv(const float *kv, float *k, float *v,
@@ -225,12 +245,40 @@ int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
                                         const lcat_f32_tensor *k,
                                         const float *v, int speakers,
                                         lcat_f32_tensor *out);
+/* Device-resident speaker attention map: reads device q [seq, heads, dim] and
+ * k_ref [kv, heads, dim], computes head-averaged attention mass over normalized
+ * host masks [speakers, kv], and returns host [speakers, seq] in `out`. */
+int lcat_cuda_attention_speaker_map_dev(const float *d_q, const float *d_k_ref,
+                                        const float *masks_host,
+                                        int64_t seq, int64_t kv,
+                                        int64_t heads, int64_t dim,
+                                        int speakers,
+                                        lcat_f32_tensor *out);
 
 /* L2 RealESRGAN: 2-D 3x3 convolution with zero padding.
  * x is [in_ch,H,W], w is [out_ch,in_ch,3,3], bias is [out_ch] or NULL,
  * out is [out_ch,H,W] (pad=1, stride=1). */
 int lcat_cuda_conv2d_f32(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
                          const float *bias, int pad, lcat_f32_tensor *out);
+/* Device-resident RealESRGAN x2 primitives (TF32 Tensor-Core im2col+GEMM). */
+int lcat_cuda_sr_pixel_unshuffle2_dev(const float *d_in, float *d_out,
+                                      int C, int H, int W);
+int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
+                                const float *d_b, float *d_out,
+                                int in_c, int out_c, int H, int W,
+                                float lrelu_slope, float residual_scale);
+int lcat_cuda_sr_rrdb_res_dev(float *d_feat, const float *d_in,
+                              float scale, size_t n);
+/* Device-weight MuseTalk UNet & SD-VAE fast path (persistent scratch,
+ * zero weight re-upload, GPU im2col + cuBLAS + fused bias + NCHW scatter). */
+int lcat_cuda_matmul_host_a_dev_b(const float *a_host, int m, int k,
+                                  const float *d_b, const float *d_bias, int n,
+                                  float *out_host);
+int lcat_cuda_conv2d_nchw_host_dev_w(const float *x_host, int B, int I,
+                                     int H, int W, const float *d_wt,
+                                     const float *d_bias, int O,
+                                     int kh, int kw, int pad, int stride,
+                                     float *out_host);
 
 /* --- Wan VAE K2 primitives ------------------------------------------------ */
 /* Host pointers in/out; each call uploads, launches, synchronises and copies

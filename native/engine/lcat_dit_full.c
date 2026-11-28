@@ -150,22 +150,28 @@ static int load_dev_weight_bf16(const lcat_st_header *h, const char *name,
     if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
     snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
 
-    uint8_t *q = NULL, *sc = NULL;
+    const void *qp = NULL, *scp = NULL;
+    uint8_t *q_alloc = NULL, *sc_alloc = NULL;
     size_t qn = 0, sn = 0;
-    int ok = lcat_st_read_bytes(h, name, &q, &qn, local, sizeof(local)) &&
-             lcat_st_read_bytes(h, sname, &sc, &sn, local, sizeof(local));
+    int ok = lcat_st_tensor_ptr(h, name, &qp, &qn) &&
+             lcat_st_tensor_ptr(h, sname, &scp, &sn);
+    if (!ok) {
+        ok = lcat_st_read_bytes(h, name, &q_alloc, &qn, local, sizeof(local)) &&
+             lcat_st_read_bytes(h, sname, &sc_alloc, &sn, local, sizeof(local));
+        qp = q_alloc; scp = sc_alloc;
+    }
     if (!ok) {
         failf(error, size, "%s: %s", name, local);
         goto done;
     }
-    ok = lcat_cuda_convrot_dequantize_bf16((const int8_t *)q,
-             (const float *)sc, rows, cols, 1, out);
+    ok = lcat_cuda_convrot_dequantize_bf16((const int8_t *)qp,
+             (const float *)scp, rows, cols, 1, out);
     if (!ok) {
         failf(error, size, "%s: device dequant: %s", name, lcat_cuda_last_error());
         goto done;
     }
 done:
-    free(q); free(sc);
+    free(q_alloc); free(sc_alloc);
     if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
     return ok;
 }
@@ -254,10 +260,16 @@ static int load_dev_weight_bf16_into(const lcat_st_header *h, const char *name,
     if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
     snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
 
-    uint8_t *q = NULL, *sc = NULL;
+    const void *qp = NULL, *scp = NULL;
+    uint8_t *q_alloc = NULL, *sc_alloc = NULL;
     size_t qn = 0, sn = 0;
-    int ok = lcat_st_read_bytes(h, name, &q, &qn, local, sizeof(local)) &&
-             lcat_st_read_bytes(h, sname, &sc, &sn, local, sizeof(local));
+    int ok = lcat_st_tensor_ptr(h, name, &qp, &qn) &&
+             lcat_st_tensor_ptr(h, sname, &scp, &sn);
+    if (!ok) {
+        ok = lcat_st_read_bytes(h, name, &q_alloc, &qn, local, sizeof(local)) &&
+             lcat_st_read_bytes(h, sname, &sc_alloc, &sn, local, sizeof(local));
+        qp = q_alloc; scp = sc_alloc;
+    }
     if (!ok) {
         failf(error, size, "%s: %s", name, local);
         goto done;
@@ -268,8 +280,8 @@ static int load_dev_weight_bf16_into(const lcat_st_header *h, const char *name,
         ok = 0;
         goto done;
     }
-    ok = lcat_cuda_dev_upload((float *)d_q, (const float *)q, qn / sizeof(float)) &&
-         lcat_cuda_dev_upload(d_sc, (const float *)sc, sn / sizeof(float)) &&
+    ok = lcat_cuda_dev_upload_bytes(d_q, qp, qn) &&
+         lcat_cuda_dev_upload_bytes(d_sc, scp, sn) &&
          lcat_cuda_convrot_dequantize_bf16_into((const int8_t *)d_q, d_sc,
                                                 rows, cols, 1, out);
     if (!ok) {
@@ -277,7 +289,7 @@ static int load_dev_weight_bf16_into(const lcat_st_header *h, const char *name,
               name, lcat_cuda_last_error());
     }
 done:
-    free(q); free(sc);
+    free(q_alloc); free(sc_alloc);
     if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
     return ok;
 }
@@ -454,21 +466,25 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
                 failf(error, size, "dit weight residency: %s has no scales", name);
                 goto fail;
             }
-            uint8_t *q = NULL, *sc = NULL;
+            const void *qp = NULL, *scp = NULL;
+            uint8_t *q_alloc = NULL, *sc_alloc = NULL;
             size_t qn = 0, sn = 0;
-            if (!lcat_st_read_bytes(h, name, &q, &qn, local, sizeof(local)) ||
-                !lcat_st_read_bytes(h, sname, &sc, &sn, local, sizeof(local))) {
-                failf(error, size, "dit weight residency: %s: %s", name, local);
-                free(q); free(sc); goto fail;
+            int ptr_ok = lcat_st_tensor_ptr(h, name, &qp, &qn) &&
+                         lcat_st_tensor_ptr(h, sname, &scp, &sn);
+            if (!ptr_ok) {
+                if (!lcat_st_read_bytes(h, name, &q_alloc, &qn, local, sizeof(local)) ||
+                    !lcat_st_read_bytes(h, sname, &sc_alloc, &sn, local, sizeof(local))) {
+                    failf(error, size, "dit weight residency: %s: %s", name, local);
+                    free(q_alloc); free(sc_alloc); goto fail;
+                }
+                qp = q_alloc; scp = sc_alloc;
             }
             dst->q[k] = lcat_cuda_dev_alloc_bytes(qn);
             dst->sc[k] = lcat_cuda_dev_alloc(sn / sizeof(float));
             int ok = dst->q[k] && dst->sc[k] &&
-                     lcat_cuda_dev_upload((float *)dst->q[k], (const float *)q,
-                                          qn / sizeof(float)) &&
-                     lcat_cuda_dev_upload(dst->sc[k], (const float *)sc,
-                                          sn / sizeof(float));
-            free(q); free(sc);
+                     lcat_cuda_dev_upload_bytes(dst->q[k], qp, qn) &&
+                     lcat_cuda_dev_upload_bytes(dst->sc[k], scp, sn);
+            free(q_alloc); free(sc_alloc);
             if (!ok) {
                 failf(error, size, "dit weight residency: upload %s: %s",
                       name, lcat_cuda_last_error());
@@ -582,6 +598,68 @@ fail:
     if (error && size && !error[0])
         failf(error, size, "dit weight pool: device allocation failed");
     return 0;
+}
+
+/* Persistent process-level DiT header + GPU weight pool cache. Reuses the
+ * opened mmap header and the 12-15 GB resident I8 weight layers across all 8
+ * sampling steps (saving ~120 GB of redundant PCIe uploads per segment).
+ * Released explicitly by lcat_dit_release_cache() before Wan2.1 VAE / SR /
+ * MuseTalk load so 24 GB VRAM stays bounded. */
+typedef struct {
+    int valid;
+    char model_path[1400];
+    int num_layers;
+    int want_audio;
+    lcat_st_header h;
+    lcat_dev_wpool wpool;
+} dit_persistent_cache;
+static dit_persistent_cache g_dit_cache = {0};
+
+void lcat_dit_release_cache(void) {
+    if (g_dit_cache.valid) {
+        dev_wpool_free(&g_dit_cache.wpool);
+        lcat_st_close(&g_dit_cache.h);
+        memset(&g_dit_cache, 0, sizeof(g_dit_cache));
+    }
+    lcat_dit_audio_release_cache();
+    lcat_cuda_release_scratch();
+}
+
+static int dit_cache_acquire(const char *model_path, int num_layers,
+                             int want_audio, lcat_st_header **out_h,
+                             lcat_dev_wpool **out_wpool,
+                             char *error, size_t error_size) {
+    const char *ce = getenv("LCAT_DIT_PERSIST_CACHE");
+    if (ce && (!strcmp(ce, "0") || !strcmp(ce, "off"))) return 0;
+
+    if (g_dit_cache.valid &&
+        strcmp(g_dit_cache.model_path, model_path) == 0 &&
+        g_dit_cache.num_layers >= num_layers &&
+        (!want_audio || g_dit_cache.want_audio)) {
+        *out_h = &g_dit_cache.h;
+        *out_wpool = &g_dit_cache.wpool;
+        return 1;
+    }
+    /* Path changed, or layer/audio coverage needs to grow: rebuild cleanly. */
+    lcat_dit_release_cache();
+    if (!lcat_st_open(model_path, &g_dit_cache.h, error, error_size))
+        return 0;
+    {
+        char wperr[512] = {0};
+        if (!dev_wpool_init(&g_dit_cache.h, num_layers, want_audio,
+                            &g_dit_cache.wpool, wperr, sizeof(wperr))) {
+            const char *prof = getenv("LCAT_DIT_PROF");
+            if (prof && *prof && *prof != '0')
+                fprintf(stderr, "dit-prof weight pool disabled: %s\n", wperr);
+        }
+    }
+    snprintf(g_dit_cache.model_path, sizeof(g_dit_cache.model_path), "%s", model_path);
+    g_dit_cache.num_layers = num_layers;
+    g_dit_cache.want_audio = want_audio;
+    g_dit_cache.valid = 1;
+    *out_h = &g_dit_cache.h;
+    *out_wpool = &g_dit_cache.wpool;
+    return 1;
 }
 
 static int dev_weights_load_into(const lcat_st_header *h, int layer,
@@ -1089,7 +1167,7 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
             goto done;
         }
     }
-    if (!lcat_cuda_dev_sync()) {
+    if ((!(act && act->keep) || g_dit_fine) && !lcat_cuda_dev_sync()) {
         failf(error, size, "ffn dev(normed) sync: %s", lcat_cuda_last_error());
         goto done;
     }
@@ -1132,6 +1210,7 @@ static int dit_dev_enabled(void) {
  * the whole chain can stay resident.  Returns 0 so the caller can fall back. */
 static int cross_attn_dev(lcat_f32_tensor *x_noise,
                           const lcat_f32_tensor *context,
+                          const float *d_ctx_shared,
                           const lcat_f32_tensor *n3g, const lcat_f32_tensor *n3b,
                           const lcat_f32_tensor *cqw, const lcat_f32_tensor *cqb,
                           const lcat_f32_tensor *ckw, const lcat_f32_tensor *ckb,
@@ -1146,7 +1225,8 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
     if (rows <= 0 || ctx <= 0 || HD > 128) return 0;
 
     float *d_x = NULL, *d_fn = NULL, *d_cq = NULL, *d_qn = NULL;
-    float *d_att = NULL, *d_o = NULL, *d_ctx = NULL, *d_ck = NULL;
+    float *d_att = NULL, *d_o = NULL, *d_ctx_own = NULL, *d_ck = NULL;
+    const float *d_ctx = NULL;
     float *d_kn = NULL, *d_cv = NULL;
     float *d_n3g = NULL, *d_n3b = NULL, *d_qnw = NULL, *d_knw = NULL;
     void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
@@ -1164,7 +1244,8 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
     d_qn = lcat_cuda_dev_alloc((size_t)rows * D);
     d_att = lcat_cuda_dev_alloc((size_t)rows * D);
     d_o = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_ctx = lcat_cuda_dev_alloc((size_t)ctx * D);
+    if (d_ctx_shared) { d_ctx = d_ctx_shared; }
+    else { d_ctx_own = lcat_cuda_dev_alloc((size_t)ctx * D); d_ctx = d_ctx_own; }
     d_ck = lcat_cuda_dev_alloc((size_t)ctx * D);
     d_kn = lcat_cuda_dev_alloc((size_t)ctx * D);
     d_cv = lcat_cuda_dev_alloc((size_t)ctx * D);
@@ -1197,7 +1278,7 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
         goto done;
     }
     if ((own_x && !lcat_cuda_dev_upload(d_x, x_noise->data, (size_t)rows * D)) ||
-        !lcat_cuda_dev_upload(d_ctx, context->data, (size_t)ctx * D) ||
+        (d_ctx_own && !lcat_cuda_dev_upload(d_ctx_own, context->data, (size_t)ctx * D)) ||
         !lcat_cuda_dev_upload(d_n3g, n3g->data, (size_t)D) ||
         !lcat_cuda_dev_upload(d_n3b, n3b->data, (size_t)D) ||
         !lcat_cuda_dev_upload(d_qnw, cqn->data, (size_t)HD) ||
@@ -1237,14 +1318,20 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
                  lcat_lora_delta_dev(lora, layer, LCAT_LORA_CROSS_ATTN_V,
                                      d_ctx, ctx, d_cv, error, size);
         }
-        if (ok)
+        if (ok) {
+            int use_tc_cross = (HD == 128);
+            const char *ae = getenv("LCAT_DIT_ATTN");
+            if (ae && !strcmp(ae, "f32")) use_tc_cross = 0;
             ok = lcat_cuda_dev_rmsnorm(d_cq, d_qnw, rows * H, HD, d_qn) &&
                  lcat_cuda_dev_rmsnorm(d_ck, d_knw, ctx * H, HD, d_kn) &&
-                 lcat_cuda_dev_attention(d_qn, d_kn, d_cv, (int)H, (int)HD,
-                                         (int)rows, (int)ctx, 0, d_att) &&
+                 (use_tc_cross
+                     ? lcat_cuda_attention_tc_dev(d_qn, d_kn, d_cv, rows, ctx, H, HD, 0, d_att)
+                     : lcat_cuda_dev_attention(d_qn, d_kn, d_cv, (int)H, (int)HD,
+                                               (int)rows, (int)ctx, 0, d_att)) &&
                  lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_cob, d_o, scratch) &&
                  lcat_cuda_dev_add(d_x, d_o, rows * D) &&
-                 lcat_cuda_dev_sync();
+                 ((act && act->keep && !g_dit_fine) ? 1 : lcat_cuda_dev_sync());
+        }
         if (ok && act && act->keep) {
             act->ptr = d_x;   /* hand off to the FFN chain */
             free_x = 0;
@@ -1259,7 +1346,7 @@ done:
     if (free_x) lcat_cuda_dev_free(d_x);
     lcat_cuda_dev_free(d_fn); lcat_cuda_dev_free(d_cq);
     lcat_cuda_dev_free(d_qn); lcat_cuda_dev_free(d_att); lcat_cuda_dev_free(d_o);
-    lcat_cuda_dev_free(d_ctx); lcat_cuda_dev_free(d_ck); lcat_cuda_dev_free(d_kn);
+    lcat_cuda_dev_free(d_ctx_own); lcat_cuda_dev_free(d_ck); lcat_cuda_dev_free(d_kn);
     lcat_cuda_dev_free(d_cv); lcat_cuda_dev_free(d_n3g); lcat_cuda_dev_free(d_n3b);
     lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
     lcat_cuda_dev_free((float *)scratch);
@@ -1287,6 +1374,9 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                          const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
                          const float *d_pe_noise,
                          const lcat_f32_tensor *kc, const lcat_f32_tensor *vc,
+                         int ref_len, int ref_mask_a, int ref_mask_b,
+                         const float *speaker_masks, int mask_speakers,
+                         int frame_tokens, lcat_f32_tensor *attn_map_out,
                          const lcat_sol_attn_options *sol, float sigma,
                          const lcat_lora_ctx *lora, int layer,
                          const lcat_dev_weights *devw,
@@ -1405,13 +1495,38 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
              lcat_cuda_dev_copy(d_vall, d_v, (size_t)rows * D);
     }
     if (!ok) { failf(error, size, "self dev kv: %s", lcat_cuda_last_error()); goto done; }
-    /* M9: mode 2's block-sparse attention used to live only on the host path,
-     * so with the device chain active (the default) sol_attn was silently a
-     * no-op and mode 2 matched mode 1 exactly.  Mirror the host routing here:
-     * pad cond_len zero queries in front so query and key blocks line up,
-     * force the leading condition blocks to be exact sinks, then keep only the
-     * real noise rows. */
-    if (lcat_sol_attn_should_use(sol, layer, sigma, (int)total_kv)) {
+    /* Parity fix: compute speaker attention map directly on GPU from d_q and
+     * the first frame of d_kall (matches model_longcat.py forward_noise). */
+    if (speaker_masks && mask_speakers > 0 && frame_tokens > 0 &&
+        frame_tokens <= total_kv && attn_map_out) {
+        if (!lcat_cuda_attention_speaker_map_dev(d_q, d_kall, speaker_masks,
+                                                 rows, frame_tokens, H, HD,
+                                                 mask_speakers, attn_map_out)) {
+            failf(error, size, "self dev speaker_map: %s", lcat_cuda_last_error());
+            goto done;
+        }
+        dump_dit("speaker_attn_map", attn_map_out);
+    }
+    /* Parity fix: honour ref_mask_frame_range (3-part attention skipping the
+     * leading ref_len tokens for frames near ref_frame_index). */
+    if (ref_mask_a >= 0 && ref_mask_b > ref_mask_a && ref_mask_b <= rows) {
+        struct { int64_t qa, qb, ka, kb; } parts[3] = {
+            {0, ref_mask_a, 0, total_kv},
+            {ref_mask_a, ref_mask_b, ref_len, total_kv},
+            {ref_mask_b, rows, 0, total_kv}
+        };
+        for (int p = 0; p < 3 && ok; ++p) {
+            int64_t qa = parts[p].qa, qb = parts[p].qb;
+            int64_t ka = parts[p].ka, kb = parts[p].kb;
+            if (qb <= qa) continue;
+            ok = lcat_cuda_attention_tc_dev(d_q + qa * D,
+                                            d_kall + ka * D,
+                                            d_vall + ka * D,
+                                            qb - qa, kb - ka, H, HD, 0,
+                                            d_att + qa * D);
+        }
+        if (!ok) { failf(error, size, "self dev refmask: %s", lcat_cuda_last_error()); goto done; }
+    } else if (lcat_sol_attn_should_use(sol, layer, sigma, (int)total_kv)) {
         lcat_sol_attn_options sopt = *sol;
         const int sink1 = (int)((cond_kv + LCAT_SOL_BLOCK - 1) / LCAT_SOL_BLOCK);
         const int64_t pad_elems = total_kv * D;
@@ -1441,7 +1556,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                                  d_att, rows, d_o, error, size);
     if (ok) {
         ok = lcat_cuda_dev_gated_residual(d_x, d_o, d_gate, rows * D, D) &&
-             lcat_cuda_dev_sync();
+             ((act && act->keep && !g_dit_fine) ? 1 : lcat_cuda_dev_sync());
         if (ok && act && act->keep) {
             /* hand the resident activation to the next chain */
             act->ptr = d_x;
@@ -1476,8 +1591,9 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             const float *pe_cond,
                             lcat_f32_tensor *x_noise, int noise_len,
                             const float *pe_noise, const float *d_pe_noise,
-                            const lcat_f32_tensor *context,
+                            const lcat_f32_tensor *context, const float *d_context,
                             const float *e_cond, const float *e_noise,
+                            const float *d_e_noise,
                             int ref_len, int ref_mask_a, int ref_mask_b,
                             lcat_dit_cond_cache *cache, int ffn_chunk,
                             int frames, int frame_tokens,
@@ -1490,6 +1606,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             float sigma, const lcat_sol_attn_options *sol,
                             const lcat_lora_ctx *lora,
                             const lcat_dev_wpool *wpool,
+                            lcat_dev_act *act_inout, int keep_after_block,
                             char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
@@ -1532,10 +1649,11 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     lcat_f32_tensor ev = {0}, attn_map = {0};
     float *rope_cos = NULL, *rope_sin = NULL;
     int ok = 0;
-    /* M8s: the noise activation is handed from chain to chain on the device.
-     * Dumps force the old per-stage behaviour so the alignment tests still see
-     * every intermediate tensor on the host. */
-    lcat_dev_act act = {0};
+    /* M8s+: the noise activation is handed from chain to chain AND across all
+     * 48 blocks on the device via act_inout (zero cross-block PCIe round-trips).
+     * Dumps force per-stage host downloads so alignment tests see every tensor. */
+    lcat_dev_act act_local = {0};
+    lcat_dev_act *act = act_inout ? act_inout : &act_local;
     const int allow_handoff = getenv("LCAT_DIT_DUMP") == NULL;
 
     /* M8j: build the 11 big ConvRot matrices directly into device bf16.
@@ -1717,16 +1835,24 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             vc_d = &vc_local;
         }
         double fine0 = g_dit_fine ? dit_now_ms() : 0.0;
-        act.keep = allow_handoff;   /* leave x on the device for cross-attn */
+        act->keep = allow_handoff;   /* leave x on the device for cross-attn */
         int self_ok = dit_dev_enabled() &&
-            self_attn_dev(x_noise, noise_len, &act, m_noise, &qw, &qb, &kw, &kb,
+            self_attn_dev(x_noise, noise_len, act, m_noise, &qw, &qb, &kw, &kb,
                           &vw, &vb, &ow, &ob, &qn, &kn, d_pe_noise, kc_d, vc_d,
+                          ref_len, ref_mask_a, ref_mask_b,
+                          speaker_masks, mask_speakers, frame_tokens, &attn_map,
                           sol, sigma, lora, layer, devw_ok ? &devw : NULL,
                           error, size);
         if (g_dit_fine) g_dit_self_ms += dit_now_ms() - fine0;
         if (self_ok) {
             dump_dit("noise_after_attn", x_noise);
             goto self_done;
+        }
+        if (act->ptr) {
+            lcat_cuda_dev_download(x_noise->data, act->ptr,
+                                   (size_t)noise_len * LCAT_DIT_DIM);
+            lcat_cuda_dev_free(act->ptr);
+            act->ptr = NULL;
         }
         if (devw_ok) {
             /* M8j: device weights are authoritative (their host F32 twins were
@@ -1921,11 +2047,11 @@ self_done:
         const int audio_dev_ready = has_audio && allow_handoff && d_audio &&
             dit_dev_enabled() && devw_ok && devw.aq && devw.akv &&
             devw.ap && devw.am;
-        act.keep = allow_handoff && (!has_audio || audio_dev_ready);
+        act->keep = allow_handoff && (!has_audio || audio_dev_ready);
         int cross_ok = dit_dev_enabled() &&
-            cross_attn_dev(x_noise, context, &n3g, &n3b, &cqw, &cqb, &ckw, &ckb,
-                           &cvw, &cvb, &cow, &cob, &cqn, &ckn, lora, layer,
-                           devw_ok ? &devw : NULL, &act, error, size);
+            cross_attn_dev(x_noise, context, d_context, &n3g, &n3b, &cqw, &cqb,
+                           &ckw, &ckb, &cvw, &cvb, &cow, &cob, &cqn, &ckn,
+                           lora, layer, devw_ok ? &devw : NULL, act, error, size);
         if (g_dit_fine) g_dit_cross_ms += dit_now_ms() - cross0;
         if (cross_ok) {
             dump_dit("noise_after_cross", x_noise);
@@ -1933,11 +2059,11 @@ self_done:
         }
         /* The chain that consumed the resident activation is gone: pull it back
          * before the host fallback reads x_noise, and release the buffer. */
-        if (act.ptr) {
-            lcat_cuda_dev_download(x_noise->data, act.ptr,
+        if (act->ptr) {
+            lcat_cuda_dev_download(x_noise->data, act->ptr,
                                    (size_t)noise_len * LCAT_DIT_DIM);
-            lcat_cuda_dev_free(act.ptr);
-            act.ptr = NULL;
+            lcat_cuda_dev_free(act->ptr);
+            act->ptr = NULL;
         }
         if (devw_ok) {
             failf(error, size, "L%d cross dev failed with device weights: %s",
@@ -1985,17 +2111,21 @@ cross_done:
             double t_audio0 = g_dit_fine ? dit_now_ms() : 0.0;
             if (has_audio) {
                 int audio_done = 0;
-                if (audio_dev_ready && act.ptr) {
+                if (audio_dev_ready && act->ptr) {
                     lcat_dit_audio_dev_w aw = { devw.aq, devw.akv, devw.ap,
                                                 devw.am };
                     const int ntok = (int)audio->shape[1];
                     float *d_qpos = NULL, *d_kpos = NULL;
-                    /* The time embedding is still a host pointer here; the
-                     * audio chain needs it as the input of its first SiLU. */
-                    float *d_e = lcat_cuda_dev_alloc(LCAT_DIT_ADALN);
-                    int pos_ok = d_e &&
-                                 lcat_cuda_dev_upload(d_e, e_noise,
+                    float *d_e_own = NULL;
+                    const float *d_e = d_e_noise;
+                    int pos_ok = 1;
+                    if (!d_e) {
+                        d_e_own = lcat_cuda_dev_alloc(LCAT_DIT_ADALN);
+                        d_e = d_e_own;
+                        pos_ok = d_e_own &&
+                                 lcat_cuda_dev_upload(d_e_own, e_noise,
                                                       LCAT_DIT_ADALN);
+                    }
                     if (!pos_ok)
                         failf(error, size, "L%d audio e512 upload: %s", layer,
                               lcat_cuda_last_error());
@@ -2021,21 +2151,16 @@ cross_done:
                     }
                     if (pos_ok)
                         audio_done = lcat_dit_audio_block_dev(
-                            h, layer, &aw, act.ptr, (int)noise_len, frames,
+                            h, layer, &aw, act->ptr, (int)noise_len, frames,
                             frame_tokens, d_audio, d_audio_null, ntok,
                             audio_strength, d_e, d_qpos, d_kpos,
                             error, size);
                     lcat_cuda_dev_free(d_qpos);
                     lcat_cuda_dev_free(d_kpos);
-                    lcat_cuda_dev_free(d_e);
+                    lcat_cuda_dev_free(d_e_own);
                 }
                 if (!audio_done) {
-                    /* The device chain is all-or-nothing: it either ran on the
-                     * resident activation or it did not touch it.  A partial
-                     * run cannot be replayed on the host without applying the
-                     * gated residual twice, so once the activation was kept
-                     * for it this is fatal rather than a silent fallback. */
-                    if (act.ptr && audio_dev_ready) {
+                    if (act->ptr && audio_dev_ready) {
                         if (!error[0])
                             failf(error, size, "L%d audio dev failed: %s", layer,
                                   lcat_cuda_last_error());
@@ -2083,12 +2208,10 @@ cross_done:
             int dev_ok = w1b && w2b && w3b;
             if (dev_ok) {
                 int chunk = ffn_chunk > 0 ? ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
-                act.keep = 0;   /* last consumer: always write x back to the host */
-                /* M8s: norm2 + adaLN2 now run inside the device chain, so the
-                 * 604 MB host activation that used to sit between the two is
-                 * never created and never crosses PCIe.  Its cost is counted
-                 * inside g_dit_ffn_ms to keep the buckets disjoint. */
-                dev_ok = ffn_dev_run_normed(x_noise, &act, NULL, NULL,
+                /* Keep x_noise resident on GPU across blocks 0..num_layers-2;
+                 * only download once after the final block. */
+                act->keep = (allow_handoff && keep_after_block) ? 1 : 0;
+                dev_ok = ffn_dev_run_normed(x_noise, act, NULL, NULL,
                                             m_noise[4], m_noise[3], m_noise[5],
                                             chunk, w1b, w2b, w3b, ffn_dim,
                                             lora, layer, error, size);
@@ -2112,11 +2235,11 @@ cross_done:
         if (g_dit_fine) g_dit_ffn_ms += dit_now_ms() - ffn0;
         /* A failed device chain may still hold the resident activation; pull it
          * back so the host fallback below sees the right x_noise. */
-        if (act.ptr) {
-            lcat_cuda_dev_download(x_noise->data, act.ptr,
+        if (act->ptr) {
+            lcat_cuda_dev_download(x_noise->data, act->ptr,
                                    (size_t)noise_len * LCAT_DIT_DIM);
-            lcat_cuda_dev_free(act.ptr);
-            act.ptr = NULL;
+            lcat_cuda_dev_free(act->ptr);
+            act->ptr = NULL;
         }
         if (devw_ok) {
             failf(error, size, "L%d ffn dev failed with device weights: %s",
@@ -2187,7 +2310,9 @@ ffn_done:
 #undef LOAD
 #undef CALL
 cleanup:
-    if (act.ptr) lcat_cuda_dev_free(act.ptr);   /* M8s: never leak a handed-off activation */
+    if (!ok || !act_inout) {
+        if (act->ptr) { lcat_cuda_dev_free(act->ptr); act->ptr = NULL; }
+    }
     if (devw_owned) dev_weights_free(&devw);
     for (size_t i = 0; i < sizeof(weights) / sizeof(weights[0]); ++i) lcat_f32_free(weights[i]);
     lcat_f32_free(&normed); lcat_f32_free(&ada); lcat_f32_free(&q); lcat_f32_free(&k);
@@ -2260,8 +2385,12 @@ int lcat_dit_forward(const char *model_path,
     }
     int num_layers = opts && opts->num_layers > 0 ? opts->num_layers : 48;
     if (num_layers > 48) { failf(error, error_size, "num_layers > 48"); return 0; }
-    int ref_len_frames = opts && opts->ref_len > 0 ? 1 : 0;
-    int ref_index = opts && opts->ref_frame_index > 0 ? opts->ref_frame_index : 10;
+    int ref_len_frames = (ref && ref->data) ? 1 : (opts && opts->ref_len > 0 ? 1 : 0);
+    if (ref_len_frames && (!ref || !ref->data)) {
+        failf(error, error_size, "dit_forward: ref_len set without ref tensor"); return 0;
+    }
+    int ref_index = (opts && (opts->has_ref_frame_index || opts->ref_frame_index != 0))
+                        ? opts->ref_frame_index : 10;
     int ref_range = opts ? opts->ref_mask_range : 0;
     int ffn_chunk = opts && opts->ffn_chunk > 0 ? opts->ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
     lcat_dit_cond_cache *cache = opts ? opts->cond_cache : NULL;
@@ -2269,15 +2398,22 @@ int lcat_dit_forward(const char *model_path,
     /* ComfyUI's speaker_masks has one extra background row after the actual
      * speaker tracks; speaker_positions still uses `speakers` for k_pos. */
     int mask_speakers = speakers > 0 ? speakers + 1 : 0;
-    float audio_strength = opts && opts->audio_strength > 0.0f ? opts->audio_strength : 1.0f;
+    float audio_strength = (opts && opts->has_audio_strength)
+                               ? (opts->audio_strength < 0.0f ? 0.0f : opts->audio_strength)
+                               : (opts && opts->audio_strength > 0.0f ? opts->audio_strength : 1.0f);
     lcat_f32_tensor projected = {0}, projected_null = {0};
     lcat_f32_tensor audio = {0}, audio_null = {0};
     /* M10: one device copy of the audio tokens, shared by all 48 blocks. */
     float *audio_dev_buf = NULL, *audio_null_dev_buf = NULL;
     const float *audio_dev = NULL, *audio_null_dev = NULL;
-    lcat_st_header h;
-    lcat_dev_wpool wpool = {0};
-    memset(&h, 0, sizeof(h));
+    float *d_t2_buf = NULL, *d_e_noise_buf = NULL;
+    lcat_dev_act noise_act = {0};
+    lcat_st_header h_local;
+    lcat_dev_wpool wpool_local = {0};
+    lcat_st_header *hp = NULL;
+    lcat_dev_wpool *wpool_p = NULL;
+    int using_cached_dit = 0;
+    memset(&h_local, 0, sizeof(h_local));
 
     /* x is [16, T, H, W] flattened. */
     if (x->ndim != 4 || x->shape[0] != 16 || x->shape[2] % 2 || x->shape[3] % 2) {
@@ -2376,7 +2512,21 @@ int lcat_dit_forward(const char *model_path,
         }
     }
 
-    if (!lcat_st_open(model_path, &h, error, error_size)) goto cleanup;
+    if (dit_cache_acquire(model_path, num_layers, audio.data != NULL,
+                          &hp, &wpool_p, error, error_size)) {
+        using_cached_dit = 1;
+    } else {
+        if (!lcat_st_open(model_path, &h_local, error, error_size)) goto cleanup;
+        hp = &h_local;
+        wpool_p = &wpool_local;
+        char wperr[512] = {0};
+        if (!dev_wpool_init(hp, num_layers, audio.data != NULL, wpool_p,
+                            wperr, sizeof(wperr))) {
+            const char *prof = getenv("LCAT_DIT_PROF");
+            if (prof && *prof && *prof != '0')
+                fprintf(stderr, "dit-prof weight pool disabled: %s\n", wperr);
+        }
+    }
 
     /* M10: the audio tokens are constant across blocks, so they cross PCIe
      * once per forward instead of once per block per frame. */
@@ -2399,27 +2549,15 @@ int lcat_dit_forward(const char *model_path,
         }
     }
 
-    /* M8k: allocate one staging pool for the whole forward.  A failure is
-     * benign: the per-layer M8j path remains available. */
-    {
-        char wperr[512] = {0};
-        if (!dev_wpool_init(&h, num_layers, audio.data != NULL, &wpool,
-                            wperr, sizeof(wperr))) {
-            const char *prof = getenv("LCAT_DIT_PROF");
-            if (prof && *prof && *prof != '0')
-                fprintf(stderr, "dit-prof weight pool disabled: %s\n", wperr);
-        }
-    }
-
     /* ---- patch_embedding Conv3d(16->4096, k=1,2,2, s=1,2,2) -------------- */
     lcat_f32_tensor pw = {0}, pb = {0}, pw2d = {0}, pwt = {0};
     char local[512];
-    if (!lcat_st_read_f32(&h, "patch_embedding.weight", &pw, local, sizeof(local))) {
+    if (!lcat_st_read_f32(hp, "patch_embedding.weight", &pw, local, sizeof(local))) {
         failf(error, error_size, "patch_embedding.weight: %s", local); goto cleanup;
     }
-    lcat_st_read_f32(&h, "patch_embedding.bias", &pb, local, sizeof(local));
+    lcat_st_read_f32(hp, "patch_embedding.bias", &pb, local, sizeof(local));
     {
-        const lcat_st_tensor *pt = lcat_st_find(&h, "patch_embedding.weight");
+        const lcat_st_tensor *pt = lcat_st_find(hp, "patch_embedding.weight");
         if (!pt || pt->ndim != 5 || pt->shape[0] != (uint64_t)LCAT_DIT_DIM ||
             pt->shape[1] != 16 || pt->shape[2] != 1 ||
             pt->shape[3] != 2 || pt->shape[4] != 2) {
@@ -2450,8 +2588,7 @@ int lcat_dit_forward(const char *model_path,
              * noise frames are x[:, Tc:]. */
             base = x->data; frames_in_tensor = T;
         }
-        int t = ref_len_frames && f == 0 ? 0
-              : (f < ref_len_frames + Tc ? f - ref_len_frames : f);
+        int t = (ref_len_frames && f == 0) ? 0 : (f - ref_len_frames);
         for (int hh = 0; hh < gh; ++hh) {
             for (int ww = 0; ww < gw; ++ww) {
                 float *dst = patches.data + ((size_t)f * hw + hh * gw + ww) * 64;
@@ -2551,8 +2688,8 @@ int lcat_dit_forward(const char *model_path,
     /* ---- text embedding: Linear -> GELU(tanh) -> Linear, mask zero rows -- */
     lcat_f32_tensor te0w = {0}, te0b = {0}, te2w = {0}, te2b = {0};
     lcat_f32_tensor t0 = {0}, tg = {0}, ones = {0}, t2 = {0};
-    if (!load_linear(&h, "text_embedding.0.weight", &te0w, &te0b, error, error_size) ||
-        !load_linear(&h, "text_embedding.2.weight", &te2w, &te2b, error, error_size)) goto cleanup;
+    if (!load_linear(hp, "text_embedding.0.weight", &te0w, &te0b, error, error_size) ||
+        !load_linear(hp, "text_embedding.2.weight", &te2w, &te2b, error, error_size)) goto cleanup;
     if (!linear_fwd(context, &te0w, &te0b, &t0, error, error_size, "text.0")) goto cleanup;
     ones.ndim = 2; ones.shape[0] = t0.shape[0]; ones.shape[1] = t0.shape[1];
     ones.data = (float *)malloc((size_t)t0.shape[0] * t0.shape[1] * sizeof(float));
@@ -2598,6 +2735,20 @@ int lcat_dit_forward(const char *model_path,
             g_dit_kv_ms = g_dit_audio_ms = 0.0;
         }
     }
+    /* Upload constant text embeddings and noise time embedding ONCE per forward. */
+    if (dit_dev_enabled() && t2.data && t2.shape[0] > 0) {
+        size_t t2n = (size_t)t2.shape[0] * (size_t)LCAT_DIT_DIM;
+        d_t2_buf = lcat_cuda_dev_alloc(t2n);
+        if (d_t2_buf && !lcat_cuda_dev_upload(d_t2_buf, t2.data, t2n)) {
+            lcat_cuda_dev_free(d_t2_buf);
+            d_t2_buf = NULL;
+        }
+        d_e_noise_buf = lcat_cuda_dev_alloc((size_t)LCAT_DIT_ADALN);
+        if (d_e_noise_buf && !lcat_cuda_dev_upload(d_e_noise_buf, e_noise, (size_t)LCAT_DIT_ADALN)) {
+            lcat_cuda_dev_free(d_e_noise_buf);
+            d_e_noise_buf = NULL;
+        }
+    }
     for (int layer = 0; layer < num_layers; ++layer) {
         double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
         double l0 = g_dit_load_ms;
@@ -2607,10 +2758,10 @@ int lcat_dit_forward(const char *model_path,
         double mo0 = g_dit_mod_ms, co0 = g_dit_cond_ms, no0 = g_dit_norm_ms;
         double kv0 = g_dit_kv_ms, au0 = g_dit_audio_ms;
         lcat_cuda_xfer_stat_reset();
-        if (!block_two_stream(&h, layer,
+        if (!block_two_stream(hp, layer,
                               &x_cond, cond_len, pe_cond,
                               &x_noise, noise_len, pe_noise, d_pe_noise,
-                              &t2, e_cond, e_noise,
+                              &t2, d_t2_buf, e_cond, e_noise, d_e_noise_buf,
                               ref_tokens, ref_mask_a, ref_mask_b,
                               cache, ffn_chunk, T_noise, hw,
                               audio.data ? &audio : NULL,
@@ -2621,7 +2772,7 @@ int lcat_dit_forward(const char *model_path,
                               speakers, mask_speakers, timestep,
                               opts ? opts->sol_attn : NULL,
                               opts ? opts->lora : NULL,
-                              &wpool,
+                              wpool_p, &noise_act, (layer + 1 < num_layers) ? 1 : 0,
                               error, error_size)) goto cleanup;
         if (g_dit_prof) {
             double total = dit_now_ms() - lt0;
@@ -2658,7 +2809,7 @@ int lcat_dit_forward(const char *model_path,
     /* ---- head: -head(modulated_norm(x, e_noise)) ------------------------- */
     lcat_f32_tensor hmw = {0}, hmb = {0}, hmod = {0}, hev = {0}, hes = {0};
     lcat_f32_tensor hnorm = {0}, hada = {0}, hout = {0};
-    if (!load_linear(&h, "head.modulation.1.weight", &hmw, &hmb, error, error_size)) goto cleanup;
+    if (!load_linear(hp, "head.modulation.1.weight", &hmw, &hmb, error, error_size)) goto cleanup;
     hev.ndim = 2; hev.shape[0] = 1; hev.shape[1] = LCAT_DIT_ADALN;
     hev.data = (float *)malloc(sizeof(float) * LCAT_DIT_ADALN);
     if (!hev.data) { failf(error, error_size, "OOM head ev"); goto cleanup; }
@@ -2672,7 +2823,7 @@ int lcat_dit_forward(const char *model_path,
         !lcat_cuda_affine_f32(&hnorm, hmod.data + LCAT_DIT_DIM, hmod.data, &hada)) {
         failf(error, error_size, "head norm/adaLN: %s", lcat_cuda_last_error()); goto cleanup;
     }
-    if (!load_linear(&h, "head.head.weight", &hmw, &hmb, error, error_size)) goto cleanup;
+    if (!load_linear(hp, "head.head.weight", &hmw, &hmb, error, error_size)) goto cleanup;
     if (!linear_fwd(&hada, &hmw, &hmb, &hout, error, error_size, "head.head")) goto cleanup;
     dump_dit("head_out", &hout);
     if (hout.shape[1] != 64) { failf(error, error_size, "head output shape"); goto cleanup; }
@@ -2711,10 +2862,14 @@ int lcat_dit_forward(const char *model_path,
     lcat_f32_free(&projected); lcat_f32_free(&projected_null);
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
+    lcat_cuda_dev_free(d_t2_buf); lcat_cuda_dev_free(d_e_noise_buf);
+    if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
-    dev_wpool_free(&wpool);
-    lcat_st_close(&h);
+    if (!using_cached_dit) {
+        dev_wpool_free(&wpool_local);
+        lcat_st_close(&h_local);
+    }
     return 1;
 
 cleanup:
@@ -2729,10 +2884,14 @@ cleanup:
     lcat_f32_free(&projected); lcat_f32_free(&projected_null);
     lcat_f32_free(&audio); lcat_f32_free(&audio_null);
     lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
+    lcat_cuda_dev_free(d_t2_buf); lcat_cuda_dev_free(d_e_noise_buf);
+    if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
-    dev_wpool_free(&wpool);
+    if (!using_cached_dit) {
+        dev_wpool_free(&wpool_local);
+        lcat_st_close(&h_local);
+    }
     lcat_f32_free(out);
-    lcat_st_close(&h);
     return 0;
 }

@@ -84,6 +84,10 @@ int lcat_dit_cache_init(lcat_dit_cond_cache *cache, int num_layers, int cond_len
 int lcat_dit_cache_init_dtype(lcat_dit_cond_cache *cache, int num_layers,
                               int cond_len, int dtype);
 void lcat_dit_cache_free(lcat_dit_cond_cache *cache);
+
+/* Release persistent DiT GPU weight pool & scratch caches (call before loading
+ * Wan2.1 VAE / RealESRGAN / MuseTalk to preserve the 24 GB VRAM budget). */
+void lcat_dit_release_cache(void);
 /* M9: 1 when `layer` can be read back. */
 int lcat_dit_cache_ready(const lcat_dit_cond_cache *cache, int layer);
 /* M9: store one layer's post-RoPE K/V, consuming both tensors. */
@@ -98,6 +102,7 @@ typedef struct {
     int num_layers;        /* 1..48, 0 means 48 */
     int ref_len;           /* number of leading reference frames (0 or 1) */
     int ref_frame_index;   /* temporal slot of the reference frame (default 10) */
+    int has_ref_frame_index; /* 1 to honour ref_frame_index <= 0 (e.g. -10 or 0) */
     int ref_mask_range;    /* >0 enables ref_mask (start/end around ref slot) */
     int ffn_chunk;         /* token chunk for SwiGLU, 0 means 8192 */
     /* speaker_masks: [speakers, (H/2)*(W/2)] row-major floats (one spatial
@@ -112,9 +117,12 @@ typedef struct {
      * multitalk_audio_proj) or already projected [speakers,frames,32,768].
      * Only the last T_noise frames per speaker are used. NULL disables the
      * audio branch. audio_strength != 1 enables ComfyUI's null-audio guidance
-     * (second zeroed audio pass). A value <= 0 means 1. */
+     * (second zeroed audio pass). When has_audio_strength is 0, a value <= 0
+     * defaults to 1.0 for backwards compatibility; when 1, 0.0 means pure
+     * null-audio state. */
     const lcat_f32_tensor *audio_embed;
     float audio_strength;
+    int has_audio_strength;
     /* When non-NULL, condition K/V are read from / written to this cache.
      * Pass the same cache across all 8 sampling steps. */
     lcat_dit_cond_cache *cond_cache;

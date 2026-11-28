@@ -372,6 +372,12 @@ target_link_libraries(lcat_attn_bench PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_attn_bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M8q standalone cublas bf16 GEMM throughput benchmark -------------------
+add_executable(lcat_gemm_bench "${E}/native/tests/lcat_gemm_bench.c")
+target_link_libraries(lcat_gemm_bench PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_gemm_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- M8i ConvRot -> bf16 device weight correctness -------------------------
 add_executable(lcat_convrot_bf16_test "${E}/native/tests/lcat_convrot_bf16_test.c")
 target_link_libraries(lcat_convrot_bf16_test PRIVATE lcat_engine lcatrt)

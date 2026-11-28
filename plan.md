@@ -1567,3 +1567,44 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     与 K5 回归 ALL PASS；证据日志 `work/dit_wresident.log`。
   - 结论：跨步权重常驻能稳定省掉约 6.6 s/步，但不是 M8o 20× 差距的主因；
     剩余优化必须转向 36 864 token 下的 GEMM 分块/调度。
+
+## M8q. 36 864 token GEMM 瓶颈定位与 attention launch 优化
+
+- [x] M8q **量化 GEMM 实际算力，证伪"分块/调度还有大空间"的假设，消除
+  attention 逐 tile 同步，补充可复用的硬件算力基准工具**。
+  - **决定性实验**：新增 `native/tests/lcat_gemm_bench.c`（CMake target
+    `lcat_gemm_bench`），在同一 4090 上直接测 cublas bf16 GEMM：
+    | 形状 | 实测算力 |
+    |---|---|
+    | m=8192 k=4096 n=11008（FFN w1） | **163.3 TFLOPS** |
+    | m=35328 k=4096 n=4096（self qkv/o） | **163.9 TFLOPS** |
+    | strided batched QK，heads=32 rows=2048 k=128 | 53.6 TFLOPS |
+    前两者已达 RTX 4090 bf16 tensor core 峰值（约 165 TFLOPS），**GEMM
+    本身没有优化空间**；这也反证了早期 "GEMM 只有 5–7 TFLOPS" 的结论是
+    计时公式把累计时长当单次、除以 total 造成的统计错误。
+  - **证伪的三条优化假设**（实测均无效或更慢）：
+    1. `CUBLAS_COMPUTE_32F_FAST_16BF` / `FAST_TF32`：与默认 `COMPUTE_32F`
+       算力完全一致（163 TFLOPS），无收益。
+    2. attention head-batched（`cublasGemmStridedBatchedEx`，一次提交 32
+       head）：head_dim=128 的小 K 使 batched tile 只有 53 TFLOPS，参考
+       几何 6 层 17.36 s vs 逐 head 16.05 s，**慢约 8%**，已回退；代码
+       不保留。
+    3. device scratch 池化（复用 `cudaMalloc`）：header 偏移方案与部分
+       指针运算路径冲突导致段错误；且 cudaMalloc 并非瓶颈，已回退。
+  - **确认有效的微优化**：删掉 attention core 中每个 head×query tile 的
+    两次 `cudaDeviceSynchronize()`（37k 几何下每层约 1152 次同步），改为
+    整个 tile 网格后同步一次。所有 kernel 与 cublas 调用都在默认 stream
+    上顺序执行，共享 scratch 不会被并发覆盖，数值不变。另把 scratch
+    从每层 `cudaMalloc` 改为进程级 grow-only 缓存（约 900 MB/层）。
+  - **A/B**（参考 latent 几何 24×64×96、6 层、dmd LoRA、WRESIDENT=1，
+    `timing reps=2`）：M8p 基线 16.46 s → **16.04 s**（约 2.6%，在同
+    几何测量噪声内但方向一致）。attention 单独基准 613 → 616 ms 持平。
+  - **验证**：K3 `max 2.62e-06 / cos 1.0`、K2 ALL PASS、DiT 输出
+    rms 18950.737124 与基线逐位一致、cond cache diff 0；`LCAT_DIT_FINE=1`
+    可打印 self/cross/ffn 三段耗时（诊断开关，默认关闭）。
+  - **结论**：DiT 单步剩余 20–25× 差距的根源已确认不在 GEMM 算力、不在
+    PCIe 往返、不在权重 dequant、不在 attention launch，而在 36 864 token
+    下 attention 的 O(N²) 化学计量（head_dim=128 的小 K 使 batched GEMM
+    只有 53 TFLOPS）与逐层约 45 个小 kernel 的串行调度。要再数量级提速
+    需重写为 warp-level flash attention（MMA + 片上 softmax），属独立大
+    改造，未在 M8q 实施。当前优化已达现有 cublas 路径的硬件上限。

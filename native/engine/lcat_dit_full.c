@@ -32,6 +32,12 @@ static double g_dit_load_ms = 0.0;   /* cumulative time inside load_f32 */
 static double g_dit_attn_ms = 0.0;   /* cumulative time inside self-attention */
 static double g_dit_wdeq_ms = 0.0;   /* M8j: cumulative device-side dequant+H2D */
 
+/* M8q diagnostic: LCAT_DIT_FINE=1 splits each block's device chains. */
+static int g_dit_fine = 0;
+static double g_dit_self_ms = 0.0;
+static double g_dit_cross_ms = 0.0;
+static double g_dit_ffn_ms = 0.0;
+
 static int dit_dev_enabled(void);    /* defined below the weight-pool helpers */
 
 static double dit_now_ms(void) {
@@ -1257,10 +1263,13 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                               : (kc_local.data ? &kc_local : NULL);
         lcat_f32_tensor *vc_d = cache && cache->v[layer].data ? &cache->v[layer]
                               : (vc_local.data ? &vc_local : NULL);
-        if (dit_dev_enabled() &&
+        double fine0 = g_dit_fine ? dit_now_ms() : 0.0;
+        int self_ok = dit_dev_enabled() &&
             self_attn_dev(x_noise, noise_len, m_noise, &qw, &qb, &kw, &kb,
                           &vw, &vb, &ow, &ob, &qn, &kn, d_pe_noise, kc_d, vc_d,
-                          lora, layer, devw_ok ? &devw : NULL, error, size)) {
+                          lora, layer, devw_ok ? &devw : NULL, error, size);
+        if (g_dit_fine) g_dit_self_ms += dit_now_ms() - fine0;
+        if (self_ok) {
             dump_dit("noise_after_attn", x_noise);
             goto self_done;
         }
@@ -1442,10 +1451,13 @@ self_done:
         LOAD("cross_attn.norm_k.weight", ckn, 0);
         /* M8e: the whole chain fits on the device, so try it first and fall
          * through to the host path only if it reports failure. */
-        if (dit_dev_enabled() &&
+        double cross0 = g_dit_fine ? dit_now_ms() : 0.0;
+        int cross_ok = dit_dev_enabled() &&
             cross_attn_dev(x_noise, context, &n3g, &n3b, &cqw, &cqb, &ckw, &ckb,
                            &cvw, &cvb, &cow, &cob, &cqn, &ckn, lora, layer,
-                           devw_ok ? &devw : NULL, error, size)) {
+                           devw_ok ? &devw : NULL, error, size);
+        if (g_dit_fine) g_dit_cross_ms += dit_now_ms() - cross0;
+        if (cross_ok) {
             dump_dit("noise_after_cross", x_noise);
             goto cross_done;
         }
@@ -1513,6 +1525,7 @@ cross_done:
      * success the two host loops below are skipped entirely. */
     {
         int use_dev = dit_dev_enabled();
+        double ffn0 = g_dit_fine ? dit_now_ms() : 0.0;
         if (use_dev && (devw_ok || (w1.ndim == 2 && w2.ndim == 2))) {
             const int64_t ffn_dim = devw_ok ? LCAT_DIT_FFN : w1.shape[1];
             void *w1b = devw_ok ? devw.w1
@@ -1546,9 +1559,11 @@ cross_done:
             }
             if (dev_ok) {
                 if (cond_len > 0) dump_dit("cond_final", x_cond);
+                if (g_dit_fine) g_dit_ffn_ms += dit_now_ms() - ffn0;
                 goto ffn_done;
             }
         }
+        if (g_dit_fine) g_dit_ffn_ms += dit_now_ms() - ffn0;
         if (devw_ok) {
             failf(error, size, "L%d ffn dev failed with device weights: %s",
                   layer, lcat_cuda_last_error());
@@ -1988,12 +2003,18 @@ int lcat_dit_forward(const char *model_path,
         const char *prof = getenv("LCAT_DIT_PROF");
         g_dit_prof = prof && *prof && *prof != '0';
         if (g_dit_prof) { g_dit_load_ms = 0.0; g_dit_wdeq_ms = 0.0; }
+        {
+            const char *fine = getenv("LCAT_DIT_FINE");
+            g_dit_fine = fine && *fine && *fine != '0';
+            g_dit_self_ms = g_dit_cross_ms = g_dit_ffn_ms = 0.0;
+        }
     }
     for (int layer = 0; layer < num_layers; ++layer) {
         double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
         double l0 = g_dit_load_ms;
         double w0 = g_dit_wdeq_ms;
         double a0 = g_dit_attn_ms;
+        double s0 = g_dit_self_ms, c0 = g_dit_cross_ms, f0 = g_dit_ffn_ms;
         if (!block_two_stream(&h, layer,
                               &x_cond, cond_len, pe_cond,
                               &x_noise, noise_len, pe_noise, d_pe_noise,
@@ -2015,9 +2036,12 @@ int lcat_dit_forward(const char *model_path,
             double attn = g_dit_attn_ms - a0;
             fprintf(stderr,
                     "dit-prof layer %2d  total %9.1f ms  weights %9.1f ms  "
-                    "(host %6.1f + devdeq %6.1f)  attn %9.1f ms  rest %9.1f ms\n",
+                    "(host %6.1f + devdeq %6.1f)  attn %9.1f ms  rest %9.1f ms"
+                    "%s self %9.1f cross %9.1f ffn %9.1f\n",
                     layer, total, load, g_dit_load_ms - l0, g_dit_wdeq_ms - w0,
-                    attn, total - load - attn);
+                    attn, total - load - attn,
+                    g_dit_fine ? "  |" : "",
+                    g_dit_self_ms - s0, g_dit_cross_ms - c0, g_dit_ffn_ms - f0);
             fflush(stderr);
         }
     }

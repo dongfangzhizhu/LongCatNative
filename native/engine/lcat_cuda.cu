@@ -958,7 +958,15 @@ fail:
  *
  * Layout: q/k/v arrive as [seq, heads, dim]; the pack kernel converts them to
  * bf16 [heads, seq, dim] so each head is a contiguous batched-GEMM operand. */
-#define LCAT_ATTN_TC_TILE 2048
+/* M8q: env-tunable so a 37k-token sweep can pick the sweet spot between
+ * GEMM launch count and score-tile HBM traffic. */
+static int attn_tc_tile(void) {
+    const char *e = getenv("LCAT_ATTN_TC_TILE");
+    int v = e && *e ? atoi(e) : 2048;
+    if (v < 128) v = 128;
+    if (v > 4096) v = 4096;
+    return v;
+}
 
 __global__ void lcat_attn_pack_bf16_kernel(const float *__restrict__ src,
                                            __nv_bfloat16 *__restrict__ dst,
@@ -1186,6 +1194,27 @@ static int attn_tc_onepass_enabled(void) {
     return !e || strcmp(e, "0") != 0;
 }
 
+/* M8q: the core used to cudaMalloc/free ~900 MB of scratch on every call.
+ * A 48-layer forward calls it 48 times, so keep one grow-only scratch set
+ * for the process.  Every consumer is on the same stream and the buffers are
+ * fully overwritten before reuse, so sharing across calls is safe. */
+typedef struct {
+    __nv_bfloat16 *q, *k, *v, *p;
+    float *s, *acc, *m, *l, *inv;
+    size_t q_cap, k_cap, v_cap, p_cap, s_cap, acc_cap, m_cap, l_cap, inv_cap;
+} attn_tc_scratch;
+static attn_tc_scratch g_attn_sc = {0};
+
+static int attn_sc_reserve(void **ptr, size_t *cap, size_t need,
+                           const char *tag) {
+    if (*ptr && *cap >= need) return 1;
+    if (*ptr) cudaFree(*ptr);
+    *ptr = NULL; *cap = 0;
+    if (!set_cuda_error(tag, cudaMalloc(ptr, need))) return 0;
+    *cap = need;
+    return 1;
+}
+
 /* Core of the bf16 tensor-core attention.  q/k/v are F32 on the device in the
  * [seq, heads, dim] layout and the result is written to `dout` in the same
  * layout.  Split out of lcat_cuda_attention_tc_f32 so the DiT self-attention
@@ -1206,42 +1235,35 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
 
     const int onepass = attn_tc_onepass_enabled();
     tc_trace("attn_tc mode=%s\n", onepass ? "onepass" : "twopass");
-    const int qm = LCAT_ATTN_TC_TILE;
-    const int kn = LCAT_ATTN_TC_TILE;
+    const int qm = attn_tc_tile();
+    const int kn = qm;
     const float scale = 1.0f / sqrtf((float)dim);
     const size_t q_elems = (size_t)seq * heads * dim;
     const size_t kv_elems = (size_t)kseq * heads * dim;
-    __nv_bfloat16 *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_p = NULL;
-    float *d_s = NULL, *d_acc = NULL, *d_m = NULL, *d_l = NULL, *d_inv = NULL;
     int ok = 0;
-
-    if (!set_cuda_error("cudaMalloc(attn_tc q)",
-                        cudaMalloc((void **)&d_q, q_elems * sizeof(*d_q))))
+    attn_tc_scratch *sc = &g_attn_sc;
+    if (!attn_sc_reserve((void **)&sc->q, &sc->q_cap,
+                         q_elems * sizeof(*sc->q), "cudaMalloc(attn_tc q)") ||
+        !attn_sc_reserve((void **)&sc->k, &sc->k_cap,
+                         kv_elems * sizeof(*sc->k), "cudaMalloc(attn_tc k)") ||
+        !attn_sc_reserve((void **)&sc->v, &sc->v_cap,
+                         kv_elems * sizeof(*sc->v), "cudaMalloc(attn_tc v)") ||
+        !attn_sc_reserve((void **)&sc->s, &sc->s_cap,
+                         (size_t)qm * kn * sizeof(float), "cudaMalloc(attn_tc s)") ||
+        !attn_sc_reserve((void **)&sc->p, &sc->p_cap,
+                         (size_t)qm * kn * sizeof(*sc->p), "cudaMalloc(attn_tc p)") ||
+        !attn_sc_reserve((void **)&sc->acc, &sc->acc_cap,
+                         (size_t)qm * dim * sizeof(float), "cudaMalloc(attn_tc acc)") ||
+        !attn_sc_reserve((void **)&sc->m, &sc->m_cap,
+                         (size_t)qm * sizeof(float), "cudaMalloc(attn_tc m)") ||
+        !attn_sc_reserve((void **)&sc->l, &sc->l_cap,
+                         (size_t)qm * sizeof(float), "cudaMalloc(attn_tc l)") ||
+        !attn_sc_reserve((void **)&sc->inv, &sc->inv_cap,
+                         (size_t)qm * sizeof(float), "cudaMalloc(attn_tc inv)"))
         goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc k)",
-                        cudaMalloc((void **)&d_k, kv_elems * sizeof(*d_k))))
-        goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc v)",
-                        cudaMalloc((void **)&d_v, kv_elems * sizeof(*d_v))))
-        goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc s)",
-                        cudaMalloc((void **)&d_s, (size_t)qm * kn * sizeof(float))))
-        goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc p)",
-                        cudaMalloc((void **)&d_p, (size_t)qm * kn * sizeof(*d_p))))
-        goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc acc)",
-                        cudaMalloc((void **)&d_acc, (size_t)qm * dim * sizeof(float))))
-        goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc m)",
-                        cudaMalloc((void **)&d_m, (size_t)qm * sizeof(float))))
-        goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc l)",
-                        cudaMalloc((void **)&d_l, (size_t)qm * sizeof(float))))
-        goto cleanup;
-    if (!set_cuda_error("cudaMalloc(attn_tc inv)",
-                        cudaMalloc((void **)&d_inv, (size_t)qm * sizeof(float))))
-        goto cleanup;
+    __nv_bfloat16 *d_q = sc->q, *d_k = sc->k, *d_v = sc->v, *d_p = sc->p;
+    float *d_s = sc->s, *d_acc = sc->acc;
+    float *d_m = sc->m, *d_l = sc->l, *d_inv = sc->inv;
     if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
         goto cleanup;
 
@@ -1304,10 +1326,11 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
                             goto cleanup;
                     }
                 }
-                /* One synchronisation per query tile is enough: every launch
-                 * above is stream-ordered, and syncing per kernel dominated
-                 * the runtime before the device-resident rewrite. */
-                if (!finish_kernel()) goto cleanup;
+                /* M8q: every launch is stream-ordered on the default stream,
+                 * so the GPU already sees memset -> QK -> softmax -> PV in
+                 * order.  The old per-tile cudaDeviceSynchronize forced the
+                 * host to wait for all 18 key tiles on every one of the 576
+                 * head/query tiles and left the GPU idle between them. */
                 lcat_attn_inv_kernel<<<(rows + 127) / 128, 128>>>(d_l, d_inv,
                                                                  rows);
                 lcat_attn_scatter_onepass_kernel<<<rows, 128>>>(
@@ -1357,19 +1380,19 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
                             goto cleanup;
                     }
                 }
-                if (!finish_kernel()) goto cleanup;
                 lcat_attn_scatter_rows_kernel<<<rows, 128>>>(
                     d_acc, dout, rows, (int)dim, h, (int)heads, q0);
             }
-            if (!finish_kernel()) goto cleanup;
             tc_trace("attn_tc head=%d q0=%d rows=%d written\n", h, q0, rows);
         }
     }
+    /* M8q: one sync for the whole tile grid instead of one per head/query
+     * tile.  The shared scratch buffers are safe because all work above is
+     * enqueued on the same stream and therefore cannot overlap. */
+    if (!finish_kernel()) goto cleanup;
     ok = 1;
 cleanup:
-    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
-    cudaFree(d_s); cudaFree(d_p); cudaFree(d_acc);
-    cudaFree(d_m); cudaFree(d_l); cudaFree(d_inv);
+    /* M8q: scratch is cached in g_attn_sc and reused by later layers. */
     return ok;
 }
 

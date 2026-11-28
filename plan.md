@@ -1490,5 +1490,23 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     host streaming 166.7 s → device 41.2 s（约 **4.0×**）；
     up2 47.4 s → 6.4 s，up3 93.6 s → 8.5 s；
     HOST 累计 silu 39.9 s → 6.8 s、add 4.0 s → 0.36 s。
-    head 仍为 11.4 s，是下一阶段可继续 device 化的目标。
+    head 当时仍为 11.4 s，已在 M8n 继续 device 化到 1.84 s。
   - CUDA 增量构建 0 error；临时 `stream_dev` 诊断输出已清理。
+
+## M8n. VAE head 全 device 化（M8m 收尾）
+
+- [x] M8n **把 96→3 head 的 norm/silu/cache/conv/tail 也留在 device，解码再降至 31 s**。
+  - `lcat_vae_decoder.c` 新增 `head_run_stream_dev()`：复用 M8m 的 device
+    权重（`d_head_gamma` / `head.d_*`）和 `cudaMemcpy2D` 分块上传下载；
+    feat_cache、扩展 causal 输入、RGB 尾部均为 device 张量，每 chunk 只
+    下载一次紧凑 `[3,n,H,W]` RGB 块。
+  - 调用点 device 优先，失败静默回退到 M8d `head_run_stream()`，再回退
+    `head_run_chunked()`。修复回退分支误用外层 `ok=1` 导致两条路径都不执行
+    的问题（K3 host 回退曾出现 SOME FAIL，已修正为强制选择一条 head 路径）。
+  - **数值验证**：K3 默认/device max 2.62e-06、cos 1.0；`LCAT_VAE_STREAM_DEV=0`
+    host 回退 max 2.74e-06、cos 1.0；K2 ALL PASS。
+  - **真实分辨率 A/B**（480×832 / 49 帧）：M8m 41.2 s → M8n **31.3 s**；
+    head 11.44 s → 1.84 s，HOST 累计 silu 6.8 s → 3.1 s。整段 rms/max
+    与 host 路径完全相同（0.3045 / 1.1625）。
+  - K5 模式 1 device 36.9 s，MP4 与 host 基线逐字节一致（同一 SHA256）。
+  - CUDA 增量构建 0 error；`LCAT_VAE_STREAM_DEV=0` 回退路径已重新验收。

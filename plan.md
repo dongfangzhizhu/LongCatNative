@@ -1131,7 +1131,7 @@
   - **状态**：M8e 列出的 5 项优化全部交付，标 `[x]`。剩余的绝对耗时差距
     （本机 32×32 小几何 53.6 s/步 vs 参考 768×512 的 5.13 s/步）来自
     输入几何不同（token 数差约 9×）与 host 权重流式读盘，不是同一测量；
-    真实分辨率的单步时间需在 768×512 配置下重测，留作后续独立课题。
+    真实分辨率的单步时间已在 M8o 按 768×512 对应 latent 几何重测。
 ---
 
 ## M8f. device 常驻链注入 bypass LoRA（已兑现 M8e 第 4 项，真实采样默认受益）
@@ -1418,9 +1418,9 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
   单层 14.4 s → 410 ms（35×），收敛后重测 ALL PASS。
 
 **后续独立优化课题（不阻塞任何已交付项）**：
-- 真实分辨率（768×512、36 864 token）下的 DiT 单步时间重测：本机 32×32
-  小几何端到端约 53.6 s/步，与参考 5.13 s/步的输入 token 数差约 9×，
-  不是同一测量，需在参考几何下量化实际差距。
+- ~~真实分辨率（768×512、36 864 token）下的 DiT 单步时间重测~~
+  **已由 M8o 完成**：cache 稳态 103.5 s/步，计时均值 128.5 s/步，
+  与参考 5.13 s/步仍差 20–25×，详见 M8o。
 - ~~VAE up2/up3 卷积 F32 SGEMM → bf16 tensor core~~ **已由 M8l 证伪**：
   GEMM 仅占 0.2 s，不是瓶颈；真正瓶颈是 host 逐元素算子与 host↔device 往返。
   正确方向是把整个流式 resblock device 常驻（conv/norm/silu/add/cache 全在
@@ -1510,3 +1510,29 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     与 host 路径完全相同（0.3045 / 1.1625）。
   - K5 模式 1 device 36.9 s，MP4 与 host 基线逐字节一致（同一 SHA256）。
   - CUDA 增量构建 0 error；`LCAT_VAE_STREAM_DEV=0` 回退路径已重新验收。
+
+## M8o. 参考几何 DiT 单步时间重测（消除几何口径争议）
+
+- [x] M8o **按参考 latent 几何实测 48 层单步时间，确认差距不是几何口径造成的**。
+  - 命令：`DIT_T=24 DIT_H=64 DIT_W=96 DIT_LORA=dmd DIT_REPEAT=2
+    LCAT_DIT_PROF=1 lcat_dit_full_test.exe <int8_convrot 模型> 48`。
+    36 864 token/步 = `T * (H/2) * (W/2)`，对应参考 768×512、
+    `patch_size=(1,2,2)` 的噪声流；带真实采样默认的 dmd LoRA。
+  - 3 次前向（前 2 次计入 `DIT_REPEAT` 计时，第 3 次验证 cond cache）：
+    | 前向 | 耗时 | 说明 |
+    |---|---|---|
+    | 1 | 137.9 s | 冷启动并填充 cond K/V cache |
+    | 2 | 113.2 s | cache 已填充，计入计时 |
+    | 3 | 103.5 s | 纯 cache 稳态，未计入计时 |
+    harness 报告 `total 257.1 s / reps=2 / mean 128.5 s`。
+  - 与参考日志 `comfyui_cu130.log` 的 **5.13 s/步** 对比：本机 cache 稳态
+    仍慢约 **20×**，计时均值慢约 **25×**。此前“32×32 小几何 token 少 9×”
+    的解释不成立，必须在算法/调度层面继续收敛。
+  - `LCAT_DIT_PROF` 稳态单层构成：total 约 **2.1 s**，weights 152–157 ms
+    （host 18–20 + devdeq 133–139），attn **0 ms**，其余 **1.95–2.05 s**
+    占约 93%。M8f/g/h/j/k 已消除 PCIe 往返、attention 和权重转换开销，
+    当前瓶颈是 36 864 token 下 FFN/投影的 bf16 GEMM 本身（`rest`）。
+  - 输出 `[16,24,64,96]` finite、rms 656.614216，cond cache 复用
+    max abs diff = 0，ALL PASS；未运行 host 回退 A/B（该几何下预计更慢）。
+  - 证据日志：`work/dit_ref_geom.log`。下一步不再是 VAE 或 PCIe 往返，
+    而是 GEMM 分块/调度与跨步权重常驻（见 M8p 评估）。

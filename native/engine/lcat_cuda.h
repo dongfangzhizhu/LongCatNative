@@ -53,6 +53,8 @@ void lcat_cuda_dev_free(float *p);
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n);
 int lcat_cuda_dev_copy(float *dst, const float *src, size_t n);
+/* M9: zero `n` device floats. */
+int lcat_cuda_dev_zero(float *dst, size_t n);
 int lcat_cuda_dev_sync(void);
 /* M8s: LCAT_XFER_STAT=1 accumulates every dev_upload/dev_download byte and
  * wall time so a block can report its real PCIe cost and achieved bandwidth. */

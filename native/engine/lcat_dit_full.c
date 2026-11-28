@@ -712,13 +712,209 @@ static int slice_tokens(const lcat_f32_tensor *src, int a, int b,
 }
 
 int lcat_dit_cache_init(lcat_dit_cond_cache *cache, int num_layers, int cond_len) {
+    return lcat_dit_cache_init_dtype(cache, num_layers, cond_len,
+                                     LCAT_DIT_CACHE_F32);
+}
+
+/* M9: LongCatCache storage precision.  The reference offers int8/int4 with a
+ * convrot (Hadamard) rotation to retain accuracy; the same idea is used here.
+ * Each 256-element block of the 4096-wide K/V row is rotated, scaled by its
+ * absmax and stored as int8 or packed int4.  The rotation is its own inverse up
+ * to 256 (four 4-point butterflies over 256 elements square to 256*I), so the
+ * dequantize path applies it again and divides by 256. */
+#define COND_CACHE_BLOCK 256
+
+static int cache_row_blocks(int dim) { return dim / COND_CACHE_BLOCK; }
+
+static void cache_quantize(const float *src, int rows, int dim, int dtype,
+                           int8_t *q, float *scales) {
+    const int nb = cache_row_blocks(dim);
+    float block[COND_CACHE_BLOCK];
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const size_t base = (size_t)r * (size_t)dim +
+                                (size_t)b * COND_CACHE_BLOCK;
+            memcpy(block, src + base, sizeof(block));
+            lcat_convrot_hadamard_256(block);
+            float mx = 0.0f;
+            for (int i = 0; i < COND_CACHE_BLOCK; ++i) {
+                float a = fabsf(block[i]);
+                if (a > mx) mx = a;
+            }
+            if (dtype == LCAT_DIT_CACHE_I4) {
+                const float s = mx > 0.0f ? mx / 7.0f : 0.0f;
+                const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                scales[(size_t)r * nb + b] = s;
+                for (int i = 0; i < COND_CACHE_BLOCK; i += 2) {
+                    int q0 = (int)lrintf(block[i] * inv);
+                    int q1 = (int)lrintf(block[i + 1] * inv);
+                    if (q0 < -7) q0 = -7; else if (q0 > 7) q0 = 7;
+                    if (q1 < -7) q1 = -7; else if (q1 > 7) q1 = 7;
+                    q[(base + (size_t)i) / 2] =
+                        (int8_t)(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
+                }
+            } else {
+                const float s = mx > 0.0f ? mx / 127.0f : 0.0f;
+                const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                scales[(size_t)r * nb + b] = s;
+                for (int i = 0; i < COND_CACHE_BLOCK; ++i) {
+                    int v = (int)lrintf(block[i] * inv);
+                    if (v < -127) v = -127; else if (v > 127) v = 127;
+                    q[base + (size_t)i] = (int8_t)v;
+                }
+            }
+        }
+    }
+}
+
+static void cache_dequantize(const int8_t *q, const float *scales, int rows,
+                             int dim, int dtype, float *out) {
+    const int nb = cache_row_blocks(dim);
+    float block[COND_CACHE_BLOCK];
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const size_t base = (size_t)r * (size_t)dim +
+                                (size_t)b * COND_CACHE_BLOCK;
+            const float s = scales[(size_t)r * nb + b];
+            if (dtype == LCAT_DIT_CACHE_I4) {
+                for (int i = 0; i < COND_CACHE_BLOCK; i += 2) {
+                    const int byte = (unsigned char)q[(base + (size_t)i) / 2];
+                    block[i] = (float)((byte & 0xF) - 8) * s;
+                    block[i + 1] = (float)(((byte >> 4) & 0xF) - 8) * s;
+                }
+            } else {
+                for (int i = 0; i < COND_CACHE_BLOCK; ++i)
+                    block[i] = (float)q[base + (size_t)i] * s;
+            }
+            lcat_convrot_hadamard_256(block);
+            for (int i = 0; i < COND_CACHE_BLOCK; ++i)
+                out[base + (size_t)i] = block[i] * (1.0f / 256.0f);
+        }
+    }
+}
+
+int lcat_dit_cache_init_dtype(lcat_dit_cond_cache *cache, int num_layers,
+                              int cond_len, int dtype) {
     if (!cache || num_layers <= 0 || num_layers > 48 || cond_len < 0) return 0;
+    if (dtype != LCAT_DIT_CACHE_F32 && dtype != LCAT_DIT_CACHE_I8 &&
+        dtype != LCAT_DIT_CACHE_I4)
+        return 0;
     memset(cache, 0, sizeof(*cache));
     cache->k = (lcat_f32_tensor *)calloc((size_t)num_layers, sizeof(lcat_f32_tensor));
     cache->v = (lcat_f32_tensor *)calloc((size_t)num_layers, sizeof(lcat_f32_tensor));
     if (!cache->k || !cache->v) { lcat_dit_cache_free(cache); return 0; }
     cache->num_layers = num_layers;
     cache->cond_len = cond_len;
+    cache->dtype = dtype;
+    cache->dim = LCAT_DIT_DIM;
+    cache->scratch_layer = -1;
+    if (dtype != LCAT_DIT_CACHE_F32 && cond_len > 0) {
+        const size_t rows = (size_t)num_layers * (size_t)cond_len;
+        const size_t qbytes = dtype == LCAT_DIT_CACHE_I4
+                                  ? rows * (size_t)LCAT_DIT_DIM / 2
+                                  : rows * (size_t)LCAT_DIT_DIM;
+        const size_t nscale = rows * (size_t)cache_row_blocks(LCAT_DIT_DIM);
+        cache->qk = (int8_t *)malloc(qbytes);
+        cache->qv = (int8_t *)malloc(qbytes);
+        cache->scale_k = (float *)malloc(nscale * sizeof(float));
+        cache->scale_v = (float *)malloc(nscale * sizeof(float));
+        if (!cache->qk || !cache->qv || !cache->scale_k || !cache->scale_v) {
+            lcat_dit_cache_free(cache);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int lcat_dit_cache_ready(const lcat_dit_cond_cache *cache, int layer) {
+    if (!cache || layer < 0 || layer >= cache->num_layers) return 0;
+    if (cache->dtype == LCAT_DIT_CACHE_F32)
+        return cache->k && cache->k[layer].data != NULL;
+    return cache->qk != NULL && cache->scale_k != NULL;
+}
+
+int lcat_dit_cache_put(lcat_dit_cond_cache *cache, int layer,
+                       lcat_f32_tensor *k, lcat_f32_tensor *v) {
+    if (!cache || !k || !v || !k->data || !v->data) return 0;
+    if (layer < 0 || layer >= cache->num_layers) return 0;
+    if (cache->dtype == LCAT_DIT_CACHE_F32) {
+        if (cache->k[layer].data) {
+            lcat_f32_free(&cache->k[layer]);
+            lcat_f32_free(&cache->v[layer]);
+        }
+        cache->k[layer] = *k;
+        cache->v[layer] = *v;
+        memset(k, 0, sizeof(*k));
+        memset(v, 0, sizeof(*v));
+        return 1;
+    }
+    if (!cache->qk || !cache->qv || !cache->scale_k || !cache->scale_v)
+        return 0;
+    {
+        const size_t rows = (size_t)cache->cond_len;
+        const size_t base_q = (size_t)layer * rows * (size_t)LCAT_DIT_DIM /
+                              (cache->dtype == LCAT_DIT_CACHE_I4 ? 2u : 1u);
+        const size_t base_s = (size_t)layer * rows *
+                              (size_t)cache_row_blocks(LCAT_DIT_DIM);
+        cache_quantize(k->data, cache->cond_len, LCAT_DIT_DIM, cache->dtype,
+                       cache->qk + base_q, cache->scale_k + base_s);
+        cache_quantize(v->data, cache->cond_len, LCAT_DIT_DIM, cache->dtype,
+                       cache->qv + base_q, cache->scale_v + base_s);
+    }
+    lcat_f32_free(k);
+    lcat_f32_free(v);
+    if (cache->scratch_layer == layer) cache->scratch_layer = -1;
+    return 1;
+}
+
+int lcat_dit_cache_get(lcat_dit_cond_cache *cache, int layer,
+                       lcat_f32_tensor **k, lcat_f32_tensor **v) {
+    if (!cache || !k || !v) return 0;
+    if (layer < 0 || layer >= cache->num_layers) return 0;
+    if (cache->dtype == LCAT_DIT_CACHE_F32) {
+        if (!cache->k[layer].data) return 0;
+        *k = &cache->k[layer];
+        *v = &cache->v[layer];
+        return 1;
+    }
+    if (!cache->qk || !cache->qv) return 0;
+    if (cache->scratch_layer != layer) {
+        const int rows = cache->cond_len;
+        const size_t row_elems = (size_t)LCAT_DIT_DIM;
+        const size_t base_q = (size_t)layer * (size_t)rows * row_elems /
+                              (cache->dtype == LCAT_DIT_CACHE_I4 ? 2u : 1u);
+        const size_t base_s = (size_t)layer * (size_t)rows *
+                              (size_t)cache_row_blocks(LCAT_DIT_DIM);
+        lcat_f32_tensor *dst[2] = {&cache->scratch_k, &cache->scratch_v};
+        const int8_t *src_q[2] = {cache->qk + base_q, cache->qv + base_q};
+        const float *src_s[2] = {cache->scale_k + base_s,
+                                 cache->scale_v + base_s};
+        for (int i = 0; i < 2; ++i) {
+            lcat_f32_tensor *t = dst[i];
+            if (t->data && (size_t)t->shape[0] * (size_t)t->shape[1] !=
+                               (size_t)rows * row_elems) {
+                lcat_f32_free(t);
+            }
+            if (!t->data) {
+                t->ndim = 2;
+                t->shape[0] = rows;
+                t->shape[1] = LCAT_DIT_DIM;
+                t->data = (float *)malloc((size_t)rows * row_elems *
+                                          sizeof(float));
+                if (!t->data) return 0;
+            }
+            cache_dequantize(src_q[i], src_s[i], rows, LCAT_DIT_DIM,
+                             cache->dtype, t->data);
+            /* the consumer expects [cond_len, heads, head_dim] */
+            t->ndim = 3;
+            t->shape[0] = cache->cond_len;
+            t->shape[1] = LCAT_DIT_HEADS;
+            t->shape[2] = LCAT_DIT_HEAD_DIM;
+        }
+        cache->scratch_layer = layer;
+    }
+    *k = &cache->scratch_k;
+    *v = &cache->scratch_v;
     return 1;
 }
 
@@ -731,6 +927,10 @@ void lcat_dit_cache_free(lcat_dit_cond_cache *cache) {
         }
     }
     free(cache->k); free(cache->v);
+    free(cache->qk); free(cache->qv);
+    free(cache->scale_k); free(cache->scale_v);
+    lcat_f32_free(&cache->scratch_k);
+    lcat_f32_free(&cache->scratch_v);
     memset(cache, 0, sizeof(*cache));
 }
 
@@ -1042,6 +1242,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                          const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
                          const float *d_pe_noise,
                          const lcat_f32_tensor *kc, const lcat_f32_tensor *vc,
+                         const lcat_sol_attn_options *sol, float sigma,
                          const lcat_lora_ctx *lora, int layer,
                          const lcat_dev_weights *devw,
                          char *error, size_t size) {
@@ -1159,9 +1360,36 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
              lcat_cuda_dev_copy(d_vall, d_v, (size_t)rows * D);
     }
     if (!ok) { failf(error, size, "self dev kv: %s", lcat_cuda_last_error()); goto done; }
-    ok = lcat_cuda_attention_tc_dev(d_q, d_kall, d_vall, rows, total_kv, H, HD,
-                                    0, d_att) &&
-         lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_ob, d_o, scratch);
+    /* M9: mode 2's block-sparse attention used to live only on the host path,
+     * so with the device chain active (the default) sol_attn was silently a
+     * no-op and mode 2 matched mode 1 exactly.  Mirror the host routing here:
+     * pad cond_len zero queries in front so query and key blocks line up,
+     * force the leading condition blocks to be exact sinks, then keep only the
+     * real noise rows. */
+    if (lcat_sol_attn_should_use(sol, layer, sigma, (int)total_kv)) {
+        lcat_sol_attn_options sopt = *sol;
+        const int sink1 = (int)((cond_kv + LCAT_SOL_BLOCK - 1) / LCAT_SOL_BLOCK);
+        const int64_t pad_elems = total_kv * D;
+        float *d_qpad = lcat_cuda_dev_alloc((size_t)pad_elems);
+        float *d_sol = lcat_cuda_dev_alloc((size_t)pad_elems);
+        sopt.sink_block0 = 0;
+        sopt.sink_block1 = sink1;
+        ok = d_qpad && d_sol &&
+             lcat_cuda_dev_zero(d_qpad, (size_t)pad_elems) &&
+             lcat_cuda_dev_copy(d_qpad + cond_kv * D, d_q, (size_t)rows * D) &&
+             lcat_cuda_sol_attn_dev(d_qpad, d_kall, d_vall, (int)total_kv, (int)H,
+                                    sopt.tau, sopt.token_aug, sopt.sink_block0,
+                                    sopt.sink_block1, sopt.sink_q0, sopt.sink_q1,
+                                    d_sol) &&
+             lcat_cuda_dev_copy(d_att, d_sol + cond_kv * D, (size_t)rows * D);
+        lcat_cuda_dev_free(d_qpad);
+        lcat_cuda_dev_free(d_sol);
+        if (!ok) { failf(error, size, "self dev sol: %s", lcat_cuda_last_error()); goto done; }
+    } else {
+        ok = lcat_cuda_attention_tc_dev(d_q, d_kall, d_vall, rows, total_kv, H, HD,
+                                        0, d_att);
+    }
+    ok = ok && lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_ob, d_o, scratch);
     /* M8f: the o-projection delta is applied to the attention output. */
     if (ok && lora && lora->active >= 0)
         ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_O,
@@ -1331,7 +1559,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     /* Host F32 self-attn weights are needed only when the host cond stream
      * actually runs (no cache) or when the device chain is unavailable.  On a
      * cond-cache hit the noise stream consumes the device-resident weights. */
-    int cache_hit = cache && cache->filled && cache->k[layer].data;
+    int cache_hit = cache && cache->filled && lcat_dit_cache_ready(cache, layer);
     int need_host_self = !devw_ok || !(cond_len > 0 && cache_hit);
     LOAD_OR_DEV("self_attn.q.weight", qw, 1, need_host_self);
     LOAD("self_attn.q.bias", qb, 0);
@@ -1410,15 +1638,12 @@ static int block_two_stream(const lcat_st_header *h, int layer,
 
         /* keep the post-RoPE K/V for the noise stream (cached or local) */
         if (cache) {
-            if (cache->cond_len != cond_len || !cache->k || !cache->v) {
+            if (cache->cond_len != cond_len) {
                 failf(error, size, "cond_cache size mismatch"); goto cleanup;
             }
-            if (cache->k[layer].data) {
-                lcat_f32_free(&cache->k[layer]);
-                lcat_f32_free(&cache->v[layer]);
+            if (!lcat_dit_cache_put(cache, layer, &kn_out, &v)) {
+                failf(error, size, "cond_cache store failed"); goto cleanup;
             }
-            cache->k[layer] = kn_out; memset(&kn_out, 0, sizeof(kn_out));
-            cache->v[layer] = v;     memset(&v, 0, sizeof(v));
         } else {
             kc_local = kn_out; memset(&kn_out, 0, sizeof(kn_out));
             vc_local = v;      memset(&v, 0, sizeof(v));
@@ -1429,16 +1654,23 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     /* ---- noise stream ---------------------------------------------------- */
     {
         /* M8e: try the whole self-attention chain on the device first. */
-        lcat_f32_tensor *kc_d = cache && cache->k[layer].data ? &cache->k[layer]
-                              : (kc_local.data ? &kc_local : NULL);
-        lcat_f32_tensor *vc_d = cache && cache->v[layer].data ? &cache->v[layer]
-                              : (vc_local.data ? &vc_local : NULL);
+        lcat_f32_tensor *kc_d = NULL, *vc_d = NULL;
+        if (cache) {
+            if (!lcat_dit_cache_get(cache, layer, &kc_d, &vc_d)) {
+                failf(error, size, "L%d cond_cache read failed", layer);
+                goto cleanup;
+            }
+        } else if (kc_local.data) {
+            kc_d = &kc_local;
+            vc_d = &vc_local;
+        }
         double fine0 = g_dit_fine ? dit_now_ms() : 0.0;
         act.keep = allow_handoff;   /* leave x on the device for cross-attn */
         int self_ok = dit_dev_enabled() &&
             self_attn_dev(x_noise, noise_len, &act, m_noise, &qw, &qb, &kw, &kb,
                           &vw, &vb, &ow, &ob, &qn, &kn, d_pe_noise, kc_d, vc_d,
-                          lora, layer, devw_ok ? &devw : NULL, error, size);
+                          sol, sigma, lora, layer, devw_ok ? &devw : NULL,
+                          error, size);
         if (g_dit_fine) g_dit_self_ms += dit_now_ms() - fine0;
         if (self_ok) {
             dump_dit("noise_after_attn", x_noise);
@@ -1484,10 +1716,16 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         /* concatenate cached condition K/V in front of noise K/V */
         lcat_f32_tensor kall = {0}, vall = {0};
         int total_kv = noise_len;
-        lcat_f32_tensor *kc = cache && cache->k[layer].data ? &cache->k[layer]
-                            : (kc_local.data ? &kc_local : NULL);
-        lcat_f32_tensor *vc = cache && cache->v[layer].data ? &cache->v[layer]
-                            : (vc_local.data ? &vc_local : NULL);
+        lcat_f32_tensor *kc = NULL, *vc = NULL;
+        if (cache) {
+            if (!lcat_dit_cache_get(cache, layer, &kc, &vc)) {
+                failf(error, size, "L%d cond_cache read failed", layer);
+                goto cleanup;
+            }
+        } else if (kc_local.data) {
+            kc = &kc_local;
+            vc = &vc_local;
+        }
         if (kc && vc) {
             total_kv += (int)kc->shape[0];
             size_t kv_elems = (size_t)total_kv * LCAT_DIT_HEADS * LCAT_DIT_HEAD_DIM;

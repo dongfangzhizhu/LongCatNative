@@ -87,6 +87,8 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 | M8c VAE GPU | k2 device kernel max ≤ 5.96e-08；k3 在 GPU / 分块 / CPU 三条路径均 cos=1.000000000（max 2.03e-06 / 2.74e-06 / 2.74e-06）；64×64 解码 0.5 s vs CPU 422.5 s |
 | M8b 权重加载 | 分块+多线程转置后 DiT 每层 4.8 s → 0.99 s（权重 4.1 s → 0.55 s），输出 rms 逐位相同 |
 | M8b 注意力核 | 4096 token 单层 compute 10.0 s → 1.64 s（6.1×）；GPU/CPU 对齐 PASS，H6 cosine 0.999999988 不变 |
+| M9 VAE encoder | 三例 golden（t=1 / t=13 / t=5，含非方形）max 3.4e-06、rms 4.4e-07、cos 1.000000000；CUDA 与 CPU 双路径均通过 |
+| M9 条件帧缓存 | F32 缓存跨步复用 max abs diff = 0；int8 存储相对 rms 0.0016、int4 0.0067 |
 
 ## 5. 平台与集成验证
 
@@ -107,7 +109,6 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
   双人 `mask_1_path` / `mask_2_path`，模式 4 上传控件与校验已接入。
 
 ### 5.1 DiT 性能（M8s）
-
 参考几何 24×64×96（36 864 token）、2 层稳态，单层 **1680.7 ms → 778.2 ms
 （2.16×）**，输出 `rms=16184.724521`、`cond cache diff = 0` 与优化前逐位一致。
 
@@ -131,6 +132,28 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 `mod/norm/kv/other` 两行互斥分桶。
 新增调优开关：`LCAT_DIT_WRES_MARGIN_MB`（常驻权重时给激活预留的显存，
 默认 8000 MB）、`LCAT_DIT_WRESIDENT=<n>`（钉死常驻层数，`0`/`off` 关闭）。
+
+### 5.2 对齐收口（M9）
+
+三项残余差异全部落地：
+
+1. **真实 VAE encoder**。新增 `native/engine/lcat_vae_encoder.c`，完整复刻
+   `WanVAE.encode` 的分块 `feat_cache` 调度（1 + 2 + 2 + …帧，`downsample3d`
+   延迟一块交接，中断块整体作废），参考帧改为真实编码并作为 `cond_latents`
+   传入 DiT；`k5_make_image_latent` / `k5_blend_image` 删除。
+   `lcat_vae_encoder_test` 对真实 `WanVAE` golden 三例 cos 1.000000000。
+2. **`LongCatCache` 等价能力**。修正文档：参考侧该节点**不做磁盘持久化**，
+   只是把干净条件帧的逐块输入按 `device`/`dtype` 复用。本侧此前虽有
+   `lcat_dit_cond_cache` 但从未启用，等同一直跑 `off`。现按请求字段
+   `longcat_cache`（`auto`/`gpu`/`cpu`/`off`）与 `longcat_cache_dtype`
+   （`default`/`int8`/`int4`）启用；int8/int4 用 256 元素分块 Hadamard
+   旋转 + 分块 absmax 缩放，读出时逐层反量化，相对 rms 偏差 0.0016 / 0.0067。
+3. **`video_frame_offset`**。请求字段叠加到分段 `frame_offset`；音轨越界改为
+   **末帧重复补齐**（原先会把窗口整体往回挪，等于换了音频内容）。
+
+新增 ABI 字段（additive）：`video_frame_offset`、`longcat_cache`、
+`longcat_cache_dtype`，`.NET` 侧对应 `VideoFrameOffset` / `LongCatCache` /
+`LongCatCacheDtype`。
 
 ## 6. 已知边界与未收敛项（非验收通过项）
 
@@ -174,8 +197,8 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
    每层权重 4.1 s → **0.55 s**，逐层总耗时 4.8 s → 0.99 s，输出 rms 与改前
    逐位相同。按 48 层 × 8 步外推，权重部分从 ~26 min 降到 ~3.5 min。
    仍未做：DiT 每步每层仍重新反量化 + 上传，没有 int8 常驻显存（13 GB）或跨步
-   缓存；cond 流 K/V 缓存已实现但生产路径未启用（`k5_predict` 未设
-   `opts.cond_cache`）。**真正的瓶颈是注意力，已修一轮**：把 latent 尺寸做成
+   缓存。（cond 流 K/V 缓存已在 M9 接入生产路径，见 5.2。）
+   **真正的瓶颈是注意力，已修一轮**：把 latent 尺寸做成
    可配（`DIT_T/DIT_H/DIT_W`）后实测单层 compute，256 token 0.34 s、
    1024 token 0.94 s→**0.57 s**、4096 token 10.0 s→**1.64 s**、8192 token
    6.0 s。旧核每个 (query, head) 一个 block，为 max/sum/加权和把 `q·k` 重算
@@ -204,9 +227,9 @@ dotnet build dotnet/src/LongCatNetRuntime.WebUI -c Release
 7. **外部预处理边界**：模式 4 的 68 点关键点、BiSeNet jaw mask、底片 latent 由
    仓库外脚本产出 `LCFACE1` 缓存；模式 3 双人 SAM3 文本掩码由外部检测器产出，
    native 端只消费 mask，不声称实现检测器。
-8. **近似实现**：模式 1/2/3 结果 JSON 如实标注 VAE encoder 近似与
-   sol_attn 编译核的 F32 近似；MuseTalk/SD-VAE/RealESRGAN 当前为 F32，未启用
-   FP16 tensor-core 与批量流式管道。
+8. **近似实现**：模式 1/2/3 结果 JSON 如实标注 sol_attn 编译核的 F32 近似；
+   MuseTalk/SD-VAE/RealESRGAN 当前为 F32，未启用 FP16 tensor-core 与批量流式
+   管道。VAE encoder 已不再是近似实现（M9，见 5.2）。
 9. **显存规划**：K6 的 `vram_plan` 按权重文件大小与文档化运行时张力估算，
    非实时 allocator 计数；实测 4090 上换入换出后峰值驻留估算 17282 MB < 24564 MB。
 10. **回归规模**：端到端测试为 0.4 s / 10 帧小样本，用于验证链路与封装正确性，

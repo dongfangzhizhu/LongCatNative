@@ -1716,3 +1716,75 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     数量级收益只剩两条路：真正的手写 flash attention（self 仍占 77%），
     以及把 audio block 设备化以把激活接力从两跳压到一跳。两者都需要新的
     kernel，不建议在没有分桶数据的前提下动手。
+
+## M9. 收口对齐残余差异（VAE encoder / LongCatCache / video_frame_offset）
+
+目标：把 `docs/PARITY.md` §3 里三项"已知算术差异"变成等价实现。顺序上
+先做 VAE encoder（唯一会改变出片条件的项），再补缓存与音频偏移。
+
+### M9a. Wan2.1 VAE encoder
+
+参考实现 `WanVAE.encode` 不是一次性卷积整段，而是把输入切成 `1 + 2 + 2 + …`
+帧的分块，逐块跑 `Encoder3d` 并带 `feat_cache`；`Resample(downsample3d)` 还会
+把自己的输出**延迟一块**交接给下一块。因此整段卷积**并不等价**：首帧输出看到
+的是"两个零填充 + 第 0 帧"的三帧窗口，而后续帧每次只吃两帧输入。
+
+- `native/engine/lcat_vae_encoder.c` 完整复刻该调度：
+  - `feat_cache` 槽位按遍历顺序编号，只有走缓存路径的 `CausalConv3d` 占槽；
+    1×1 `shortcut` 在参考里是 `self.shortcut(old_x)` 调用、不带缓存，**不占槽**。
+    `downsample3d` 占连续两槽（time_conv 缓存 + 延迟输出）。
+    全量一趟推进到 26；在 `downsamples.5` 中断停在 11、在 `downsamples.8`
+    中断停在 17——与参考插桩值一致。
+  - 缓存统一存"两帧、前面补零"：参考的 `padding_needed = max(0, 2-cache_frames)`
+    总是补在前面，所以定长两帧前补零与变长缓存逐位等价。
+  - `downsample3d` 的 `x.shape[2]==1 and not final` 会 stash 并返回 `None`，
+    `Encoder3d.forward` 随即整体返回 `None`——该块不产出任何帧，且后续层
+    不再推进 `feat_idx`。这条"整块作废"语义是 t=9→3、t=13→4 的关键。
+  - 空间下采样是 `ZeroPad2d((0,1,0,1))`（**只补右/下**）再 3×3 stride2，
+    不是对称填充；`time_conv` 的 `padding=(0,0,0)` 意味着 `pad_front=0`。
+    这两处若沿用 `read_conv` 的默认（对称 pad / `pad_front=2`）会整体错位。
+- `k5` 改为：加载 encoder → 把 ffmpeg 的 interleaved RGB 反交错成 `[3,1,H,W]`
+  → `lcat_wan21_vae_encode` → 释放；结果作为 `cond_latents` 传入
+  `lcat_dit_forward`（此前传 `NULL`）。删除 `k5_make_image_latent` /
+  `k5_blend_image`。
+- 采样器约定：DiT 用 `cond` 覆盖 x 的前导帧并只预测 `T-Tc` 帧，条件帧上的
+  速度恒为 0，所以采样结束后要把条件帧**写回**参考 latent（ComfyUI 的
+  `denoised[:, :, :Tc] = cond_latents` 在最后一步自然收敛到同一结果）。
+- 校验：`work/vae_encoder_reference.py` 用真实 `WanVAE` 生成 golden，
+  `lcat_vae_encoder_test` 三例（t=1 / t=13 / t=5，含非方形）
+  **max 3.4e-6、rms 4.4e-7、cos 1.000000000**；`LCAT_VAE_CPU=1` 亦通过。
+
+### M9b. LongCatCache 等价能力
+
+先纠正一处文档错误：参考侧 `LongCatCache` **没有任何磁盘持久化**，它只是把
+`{"device": ..., "dtype": ...}` 塞进 `transformer_options`，用显存/内存复用
+干净条件帧的逐块输入。真正的缺口是——本侧虽有 `lcat_dit_cond_cache`
+（跨步复用、`diff = 0`），但 `k5` 从未创建它，等于一直跑参考的 `off`。
+
+- `k5` 按 `lat_h/2 * lat_w/2` 建缓存并挂到 `lcat_dit_forward`；新增请求字段
+  `longcat_cache`（`auto`/`gpu`/`cpu`/`off`）与 `longcat_cache_dtype`
+  （`default`/`int8`/`int4`）。本侧缓存统一驻留主机内存，三个驻留取值等价，
+  只有 `off` 改变行为（每步重算条件流）。
+- `dtype` 真正落地：K/V 行宽 4096，按 256 元素分块做 Hadamard 旋转 + 分块
+  absmax 缩放，存 int8 或打包 int4，读出时逐层反量化到单层 scratch（因此
+  常驻成本就是量化后的大小）。Hadamard 四次 4 点蝶形在 256 元素上自乘为
+  `256*I`，所以反量化后再做一次同样的旋转并除以 256 即可还原。
+- 校验：`lcat_dit_full_test` 新增两条用例，int8 相对 rms 偏差 **0.0016**、
+  int4 **0.0067**；F32 路径仍为 **diff 0**。
+
+### M9c. video_frame_offset
+
+参考侧 `get_audio_embeds(encoded, off, off+length)`，并把音轨用**末帧重复**
+补到 `max([off+length] + [e.shape[0] …])`。本侧原先反其道而行：窗口越界时把
+`start` 往回挪到 `total-frames`，等于换了音频内容。
+
+- 请求新增 `video_frame_offset`，叠加到分段 `frame_offset`（`i * (segment -
+  overlap)`，与参考的 `iteration * (length - overlap)` 一致）。
+- `lcat_whisper_planes_window` 允许 `frame_end > total`；逐帧取样本来就把
+  `src` 钳在 `[0, total-1]`，正好就是"末帧重复"。
+
+### 回归
+
+`lcat_vae_encoder_test` ALL PASS（CUDA / CPU 双路径）；`lcat_dit_full_test`
+ALL PASS（F32 diff 0、int8 0.0016、int4 0.0067）；`lcat_k5_test` 模式 1 真实
+MP4 通过；`.NET` Release 0 warning / 0 error。

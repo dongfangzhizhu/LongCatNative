@@ -102,6 +102,9 @@
 - [x] M8 DiT 性能（权重设备端反量化 / staging pool / scratch 池化 /
       融合归一化 / 预算化权重常驻 / 设备内激活接力 / 单遍 softmax；
       参考几何单层 1680.7 ms → 778.2 ms，2.16×，数值逐位不变）
+- [x] M9 对齐收口（真实 Wan2.1 `Encoder3d` 编码参考帧作 `cond_latents` /
+      `LongCatCache` 等价缓存 + int8·int4 存储精度 / `video_frame_offset`
+      音频窗口偏移；`lcat_vae_encoder_test` cos 1.000000000）
 
 对应逐任务验证记录与剩余质量缺口见 `plan.md`；发布说明与验收清单见
 `docs/RELEASE_NOTES.md`。

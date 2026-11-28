@@ -684,11 +684,10 @@ int lcat_whisper_planes_window(const lcat_f32_tensor *planes,
         return 0;
     }
     int total = (int)planes->shape[1];
-    if (frame_end > total) {
-        failf(error, error_size, "audio_window: frame_end %d > %d", frame_end,
-              total);
-        return 0;
-    }
+    /* M9: nodes_wan.py extends the audio track by repeating its last frame
+     * until `video_frame_offset + length` fits, so a window that runs past the
+     * end is valid and reads the final frame.  Every tap below already clamps
+     * to [0, total-1], which is exactly that padding. */
     int frames = frame_end - frame_start;
     int64_t shape[4] = {frames, 5, 5, WH_DIM};
     if (!alloc_tensor(out, 4, shape)) {

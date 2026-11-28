@@ -3554,6 +3554,14 @@ int lcat_cuda_dev_copy(float *dst, const float *src, size_t n) {
 
 int lcat_cuda_dev_sync(void) { return finish_kernel(); }
 
+/* M9: zero a device buffer (the padded sol_attn query block needs cond_len
+ * zero rows in front so query and key blocks line up). */
+int lcat_cuda_dev_zero(float *dst, size_t n) {
+    if (!dst || !n) return set_error_msg("dev_zero: bad arguments");
+    return set_cuda_error("cudaMemset(dev_zero)",
+                          cudaMemset(dst, 0, n * sizeof(float)));
+}
+
 /* y[m,n] = x[m,k] * w[k,n] + bias, all device-resident. */
 int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k,
                          const float *w, int64_t n, const float *bias,

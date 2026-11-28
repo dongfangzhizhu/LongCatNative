@@ -10,6 +10,7 @@
 #include "lcat_umt5.h"
 #include "lcat_whisper.h"
 #include "lcat_vae_decoder.h"
+#include "lcat_vae_encoder.h"
 #include "lcat_realesrgan.h"
 #include "lcat_musetalk.h"
 #include "lcat_sd_vae.h"
@@ -292,39 +293,38 @@ static void k5_fill_noise(float *dst, size_t n, uint64_t seed) {
     for (size_t i = 0; i < n; ++i) dst[i] = k5_normal(&seed);
 }
 
-/* K5 uses a deterministic downsampled-image latent as the visual seed until
- * the Wan2.1 VAE encoder is ported. It is intentionally a small blend, so the
- * sampler still governs the output while the reference image has real influence. */
-static void k5_make_image_latent(const float *rgb, int width, int height,
-                                 int lat_h, int lat_w, float *out) {
-    size_t plane = (size_t)lat_h * (size_t)lat_w;
-    for (int c = 0; c < 16; ++c) {
-        for (int y = 0; y < lat_h; ++y) {
-            int y0 = y * height / lat_h;
-            int y1 = (y + 1) * height / lat_h;
-            if (y1 <= y0) y1 = y0 + 1;
-            for (int x = 0; x < lat_w; ++x) {
-                int x0 = x * width / lat_w;
-                int x1 = (x + 1) * width / lat_w;
-                double sum = 0.0;
-                int count = 0;
-                if (x1 <= x0) x1 = x0 + 1;
-                for (int sy = y0; sy < y1; ++sy) {
-                    for (int sx = x0; sx < x1; ++sx) {
-                        size_t i = ((size_t)sy * (size_t)width + (size_t)sx) * 3;
-                        sum += (rgb[i] + rgb[i + 1] + rgb[i + 2]) / 3.0;
-                        ++count;
-                    }
-                }
-                float v = (float)(sum / (double)(count > 0 ? count : 1));
-                float gain = (c < 3) ? 1.0f : 0.25f * ((c % 7) - 3) / 3.0f;
-                float value = v * gain;
-                if (value < -2.0f) value = -2.0f;
-                else if (value > 2.0f) value = 2.0f;
-                out[(size_t)c * plane + (size_t)y * (size_t)lat_w + (size_t)x] = value;
-            }
-        }
+/* M9: the reference seeds every segment with `cond_latents`, the real
+ * Wan2.1 VAE encoding of the start image (nodes_wan.py: `cond =
+ * encode_ref_cached(start_image)`).  `lcat_media_decode_image` hands back
+ * interleaved RGB already in [-1,1] -- which is exactly VAE.process_input
+ * applied to [0,1] pixels -- so it only has to be de-interleaved into the
+ * channel-major [3,t,h,w] the encoder wants. */
+static int k5_encode_ref_image(lcat_wan21_vae_encoder *enc, const float *rgb,
+                               int width, int height, int lat_h, int lat_w,
+                               float *out, char *error, size_t error_size) {
+    const size_t frame = (size_t)width * (size_t)height;
+    float *plane = (float *)malloc(3 * frame * sizeof(float));
+    int out_t = 0, out_h = 0, out_w = 0;
+    int ok;
+    if (!plane) {
+        snprintf(error, error_size, "reference latent OOM");
+        return 0;
     }
+    for (int c = 0; c < 3; ++c)
+        for (size_t i = 0; i < frame; ++i)
+            plane[(size_t)c * frame + i] = rgb[i * 3 + (size_t)c];
+    lcat_wan21_vae_encode_shape(1, height, width, &out_t, &out_h, &out_w);
+    if (out_t != 1 || out_h != lat_h || out_w != lat_w) {
+        snprintf(error, error_size,
+                 "VAE encoder grid %dx%dx%d != latent %dx%d",
+                 out_t, out_h, out_w, lat_h, lat_w);
+        free(plane);
+        return 0;
+    }
+    ok = lcat_wan21_vae_encode(enc, plane, 1, height, width, out,
+                               error, error_size);
+    free(plane);
+    return ok;
 }
 
 /* ComfyUI ModelSamplingFLOW.percent_to_sigma with LongCat's shift=7:
@@ -334,19 +334,6 @@ static float k5_percent_to_sigma(float percent) {
     if (percent >= 1.0f) return 0.0f;
     float t = 1.0f - percent;
     return 7.0f * t / (1.0f + 6.0f * t);
-}
-
-static void k5_blend_image(float *latent, int frames, int lat_h, int lat_w,
-                           const float *image) {
-    size_t plane = (size_t)lat_h * (size_t)lat_w;
-    for (int c = 0; c < 16; ++c) {
-        for (int f = 0; f < frames; ++f) {
-            float decay = 1.0f - (float)f / (float)frames;
-            size_t base = (size_t)c * (size_t)frames * plane + (size_t)f * plane;
-            for (size_t s = 0; s < plane; ++s)
-                latent[base + s] = 0.82f * latent[base + s] + 0.18f * decay * image[(size_t)c * plane + s];
-        }
-    }
 }
 
 typedef struct {
@@ -361,6 +348,8 @@ typedef struct {
     float audio_strength;
     int ref_frame_index;                /* continuation identity slot */
     int ref_mask_range;                 /* latent frames that skip the ref */
+    const lcat_f32_tensor *cond;        /* M9: [16,Tc,H,W] clean cond latents */
+    lcat_dit_cond_cache *cond_cache;    /* M9: LongCatCache equivalent */
     const lcat_lora_ctx *lora;          /* M8a: NULL keeps the base weights */
 } k5_predict_ctx;
 
@@ -386,7 +375,11 @@ static int k5_predict(const lcat_f32_tensor *x, float sigma,
     opts.speaker_masks = p->speaker_masks;
     opts.speaker_masks_count = p->speaker_masks_count;
     opts.lora = p->lora;
-    return lcat_dit_forward(p->model, x, sigma, p->context, NULL, NULL,
+    /* M9: cond_latents replace the leading frames of x and stay clean, so the
+     * DiT only predicts T - Tc frames (model_longcat.py: `x =
+     * cat([cond_latents, x[:, :, num_cond_latents:]])`). */
+    opts.cond_cache = p->cond_cache;
+    return lcat_dit_forward(p->model, x, sigma, p->context, p->cond, NULL,
                             &opts, out, error, error_size);
 }
 
@@ -461,6 +454,9 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     float strength = (float)lcat_json_double(req, "audio_strength", 1.0);
     int ref_index = lcat_json_int(req, "ref_frame_index", 10);
     int ref_range = lcat_json_int(req, "ref_mask_frame_range", 0);
+    /* M9: nodes_wan.py's video_frame_offset picks the audio window of the full
+     * video; each segment adds its own stride to it. */
+    int video_frame_offset = lcat_json_int(req, "video_frame_offset", 0);
     int status = LCATRT_ERR_GENERATE;
     int rc = 0, i = 0, segments_ready = 0, write_frames = 0;
     int lat_h = 0, lat_w = 0, seg_frames = 0;
@@ -484,11 +480,15 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     lcat_f32_tensor multi_feat[3] = {{0}, {0}, {0}};
     lcat_f32_tensor audio_proj = {0};
     lcat_f32_tensor latent = {0}, noise = {0}, opsd = {0}, final = {0};
+    lcat_f32_tensor cond = {0};   /* M9: borrows image_lat, never freed here */
+    lcat_dit_cond_cache cond_cache;
+    int cond_cache_on = 0;
     float *seg_rgb = NULL, *trimmed = NULL;
     lcat_segment_options segopt;
     lcat_segment_schedule sched;
     lcat_whisper_options whisper_opts;
     lcat_wan21_vae_decoder *decoder = NULL;
+    lcat_wan21_vae_encoder *encoder = NULL;
     k5_predict_ctx pctx;
     lcat_lora_ctx lora_ctx;
     int lora_loaded = 0;
@@ -500,6 +500,7 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     memset(&whisper_opts, 0, sizeof(whisper_opts));
     memset(&pctx, 0, sizeof(pctx));
     memset(&lora_ctx, 0, sizeof(lora_ctx));
+    memset(&cond_cache, 0, sizeof(cond_cache));
     memset(&spk, 0, sizeof(spk));
     /* L1: LongCatSolAttention node parameters (mode 2 only).  start_percent
      * is 0.15 in the WebUI; ComfyUI converts it to sigma(0.85)=0.975409836,
@@ -659,7 +660,21 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     plane = (size_t)lat_h * (size_t)lat_w;
     image_lat = (float *)malloc(16 * plane * sizeof(float));
     if (!image_lat) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
-    k5_make_image_latent(image_rgb, width, height, lat_h, lat_w, image_lat);
+    /* M9: encode the reference frame with the real Wan2.1 VAE encoder.  The
+     * encoder working set is ~250 MB of host weights, so it is loaded for this
+     * single encode and released before sampling starts. */
+    gen_progress(job, "vae_encode_ref", 0, 100);
+    encoder = lcat_wan21_vae_encoder_load(h->models.vae.path,
+                                          job->error, sizeof(job->error));
+    if (!encoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
+    if (!k5_encode_ref_image(encoder, image_rgb, width, height, lat_h, lat_w,
+                             image_lat, job->error, sizeof(job->error))) {
+        status = LCATRT_ERR_GENERATE; goto cleanup;
+    }
+    lcat_wan21_vae_encoder_free(encoder);
+    encoder = NULL;
+    gen_progress(job, "vae_encode_ref", 100, 100);
+    k5_phase(job, "vae_encode_ref", ((double)clock() / CLOCKS_PER_SEC - t0) * 1000.0);
 
     if (speakers > 1) {
         mask_w = lat_w / 2;
@@ -750,21 +765,55 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         ? (size_t)(speakers + 1) * (size_t)mask_w * (size_t)mask_h : 0;
     pctx.ref_frame_index = ref_index;
     pctx.ref_mask_range = ref_range;
+    /* M9: one latent frame of clean conditioning; the DiT replaces x's leading
+     * frames with it and only predicts the rest. */
+    cond.ndim = 4;
+    cond.shape[0] = 16;
+    cond.shape[1] = 1;
+    cond.shape[2] = lat_h;
+    cond.shape[3] = lat_w;
+    cond.data = image_lat;
+    pctx.cond = &cond;
+    /* M9: LongCatCache equivalent.  The reference node's `device` knob picks
+     * where the clean-frame cache lives (auto/gpu/cpu) or turns it off so the
+     * condition stream is recomputed every step; nothing is persisted to disk.
+     * Our cache is host-resident, so auto/gpu/cpu all mean "keep it in RAM"
+     * and only `off` changes behaviour.  `dtype` is the storage precision. */
+    {
+        const char *cdev = lcat_json_str(req, "longcat_cache", "auto");
+        const char *cdt = lcat_json_str(req, "longcat_cache_dtype", "default");
+        int dtype = LCAT_DIT_CACHE_F32;
+        int use = !(cdev && (!strcmp(cdev, "off") || !strcmp(cdev, "0") ||
+                             !strcmp(cdev, "false")));
+        if (cdt && !strcmp(cdt, "int8")) dtype = LCAT_DIT_CACHE_I8;
+        else if (cdt && !strcmp(cdt, "int4")) dtype = LCAT_DIT_CACHE_I4;
+        if (use && lat_h >= 2 && lat_w >= 2) {
+            const int dit_hw = (lat_h / 2) * (lat_w / 2);
+            if (!lcat_dit_cache_init_dtype(&cond_cache, layers, dit_hw, dtype)) {
+                status = k5_fail(job, LCATRT_ERR_OUT_OF_MEMORY,
+                                 "LongCatCache init failed (layers=%d hw=%d)",
+                                 layers, dit_hw);
+                goto cleanup;
+            }
+            cond_cache_on = 1;
+        }
+    }
 
     for (i = 0; i < sched.count; ++i) {
         int frames = sched.items[i].frames;
-        int start = (int)sched.items[i].frame_offset;
+        int start = (int)sched.items[i].frame_offset + video_frame_offset;
         int dec_frames = 0;
         if (h->cancelled) {
             status = LCATRT_ERR_CANCELLED;
             snprintf(job->error, sizeof(job->error), "generation cancelled");
             goto cleanup;
         }
-        /* The 25 Hz audio axis is as long as the encoded audio; the reference
-         * graph clamps the window to the last available frame, so a segment
-         * past the end of the track repeats the final (silent) frame instead
-         * of failing. */
-        if (start > audio_frames_total - frames) start = audio_frames_total - frames;
+        /* M9: nodes_wan.py selects the audio window as
+         * `get_audio_embeds(encoded, video_frame_offset,
+         * video_frame_offset + length)` and pads the track by repeating its
+         * last frame until the window fits, so the window start is never
+         * shifted back -- a segment past the end of the track keeps its true
+         * offset and reads the final (silent) frame. */
         if (start < 0) start = 0;
 
         /* [frames,5,5,1280] per speaker, viewed as [1,frames,5,5*1280] for the
@@ -836,7 +885,17 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         k5_fill_noise(noise.data, latent_elems, sched.items[i].noise_seed);
         k5_fill_noise(latent.data, latent_elems,
                       sched.items[i].noise_seed ^ 0x9e3779b97f4a7c15ULL);
-        k5_blend_image(latent.data, t, lat_h, lat_w, image_lat);
+        /* M9: the reference passes cond_latents as a clean prefix, so the
+         * model never touches these frames; the sampler leaves whatever the
+         * initial value was there, and `final` gets the real latent back
+         * below (ComfyUI's sampler lands on cond_latents by construction). */
+        if (t > 1) {
+            pctx.cond = &cond;
+            pctx.cond_cache = cond_cache_on ? &cond_cache : NULL;
+        } else {
+            pctx.cond = NULL;
+            pctx.cond_cache = NULL;
+        }
 
         if (lora_loaded &&
             !lcat_lora_set_active(&lora_ctx, LCAT_LORA_OPSD, 1.0f,
@@ -855,6 +914,14 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         if (!lcat_sample_dmd4(&opsd, k5_predict, &pctx, &final,
                               job->error, sizeof(job->error))) {
             status = LCATRT_ERR_GENERATE; goto cleanup;
+        }
+        /* M9: restore the clean cond frames the sampler left at their initial
+         * value (the DiT reports zero velocity there). */
+        if (t > 1) {
+            for (int c = 0; c < 16; ++c)
+                memcpy(final.data + (size_t)c * (size_t)t * plane,
+                       image_lat + (size_t)c * plane,
+                       plane * sizeof(float));
         }
         gen_progress(job, "sample_segment", 100, 100);
 
@@ -944,6 +1011,8 @@ cleanup:
     lcat_f32_free(&ctx3);
     lcat_segment_plan_free(&sched);
     lcat_wan21_vae_decoder_free(decoder);
+    lcat_wan21_vae_encoder_free(encoder);
+    lcat_dit_cache_free(&cond_cache);
     return status;
 }
 
@@ -1406,7 +1475,8 @@ static void gen_run(gen_job *job) {
                     "mode 2 native path: sol_attn enabled on noise self-attention "
                     "layers 2..45 within the sigma window; bypass LoRA delta "
                     "injected on the device-resident DiT chains (M8a/M8f); "
-                    "reference image uses a downsampled-latent approximation");
+                    "reference image is encoded with the Wan2.1 VAE encoder (M9) "
+                    "and passed as cond_latents");
             } else if (strcmp(mode, "schema_a") == 0) {
                 cJSON *mt = cJSON_CreateObject();
                 cJSON_AddStringToObject(mt, "backend",
@@ -1439,9 +1509,10 @@ static void gen_run(gen_job *job) {
                     "byte-for-byte on the L2 reference frame");
             } else {
                 cJSON_AddStringToObject(result, "conditioning_note",
-                    "mode 1 native path: reference image uses a downsampled-latent "
-                    "approximation; bypass LoRA delta is injected on the "
-                    "device-resident DiT chains (M8a/M8f)");
+                    "mode 1 native path: reference image is encoded with the "
+                    "Wan2.1 VAE encoder (M9) and passed as cond_latents; bypass "
+                    "LoRA delta is injected on the device-resident DiT chains "
+                    "(M8a/M8f)");
             }
         }
         {

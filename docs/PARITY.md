@@ -21,7 +21,8 @@ ComfyUI 节点 `comfy_extras/nodes_wan.py` 的 `LongCatAvatarToVideo` /
 | UMT5-XXL 文本编码 | 24 层、逐层 relative position bias | 同 | `lcat_umt5_test` cosine 0.999999989 |
 | Whisper large-v3 | 30 s 窗口、1500 token、`encoded_audio_all_layers` → 4×8 层均值 + 末层、50→25 Hz 插值 | 同 | `lcat_i2_test` cos 1.0 |
 | MultiTalk 音频注入 | `[speakers,frames,5,5*1280]` → `[speakers,frames,32,768]` | 同 | `lcat_i2_test` |
-| Wan2.1 VAE | z_dim=16、temporal ×4 / spatial ×8、`Wan21` latent format | 同 | L5 系列 |
+| Wan2.1 VAE | z_dim=16、temporal ×4 / spatial ×8、`Wan21` latent format、`Encoder3d` + `Decoder3d` | 同 | L5 系列、`lcat_vae_encoder_test` |
+| 条件帧缓存 | `LongCatCache`：`device=auto/gpu/cpu/off`、`dtype=default/int8/int4` | 同（主机内存驻留，`off` 等价） | `lcat_dit_full_test` |
 | 双人对话 | `two_speakers`、两路音频 + 两个 SAM3 掩码 | 同（`speakers=2`） | K5 |
 | speaker masks 通道序 | `speaker1..N, background` | 同 | K5 |
 | 负向提示词 | 节点 6 | 不参与计算（cfg=1，参考侧同样不生效） | — |
@@ -37,23 +38,28 @@ ComfyUI 节点 `comfy_extras/nodes_wan.py` 的 `LongCatAvatarToVideo` /
 | 5 | `ref_frame_index` / `ref_mask_frame_range` 未贯通 | `ref_frame_index=10`、`ref_mask_frame_range=0` | 请求字段贯通到 `lcat_dit_forward` |
 | 6 | `audio_strength` 未暴露 | `audio_strength=1.0` | 请求字段 + WebUI 数字输入 |
 | 7 | 长音频分段上限写死 750 帧 | 按音频长度 | 改为按实际 `audio_frames_total` 钳制 |
+| 8 | VAE **encoder** 为灰度投影近似 | `cond = encode_ref_cached(start_image)`，走真实 `WanVAE.encode` | 新增 `native/engine/lcat_vae_encoder.c`：完整 `Encoder3d` + 分块 `feat_cache` 调度 + `downsample3d` 延迟交接 + `mu` 头；`k5` 改为真实编码参考帧并作为 `cond_latents` 传入 DiT，删除 `k5_make_image_latent` / `k5_blend_image` |
+| 9 | `LongCatCache` 未启用 | 默认 `auto` 复用 cond 帧的逐块输入 | `k5` 创建 `lcat_dit_cond_cache` 并挂到 `lcat_dit_forward`；新增请求字段 `longcat_cache`（`auto`/`gpu`/`cpu`/`off`）与 `longcat_cache_dtype`（`default`/`int8`/`int4`） |
+| 10 | `video_frame_offset` 未贯通 | `get_audio_embeds(encoded, off, off+length)`，音轨按末帧重复补齐 | 请求字段 `video_frame_offset` 叠加到分段 `frame_offset`；取消"窗口后移"钳制，改为末帧补齐（`lcat_whisper_planes_window` 允许 `frame_end > total`） |
 
 回归：`lcat_i2_test`（cos 1.0）、`lcat_k5_test`（模式 1/2/3）、`lcat_m3_test`
-（四模式真实出片）全部 `ALL PASS`；WebUI Release 构建 0 warning / 0 error。
+（四模式真实出片）、`lcat_vae_encoder_test`（max 3.4e-6，cos 1.000000000）、
+`lcat_dit_full_test`（F32 缓存 diff 0，int8 0.0016、int4 0.0067 相对 rms）全部
+`ALL PASS`；WebUI Release 构建 0 warning / 0 error。
 
 ## 3. 仍存在的差异（已评估，未在本次落地）
 
 | # | 差异 | 影响 | 现状与结论 |
 |---|---|---|---|
-| 1 | VAE **encoder** 为近似实现 | 首帧参考图的 latent 与参考实现不完全一致 | 参考走真实 `vae.encode`（`concat_latent_image` + `concat_mask`），本侧 `k5_make_image_latent` 用灰度投影 + `k5_blend_image` 近似。数值上 K1–K5 对齐通过，但这是**已知的算术差异**，不是等价实现 |
-| 2 | 无 `LongCatCache` 等价能力 | 无 | 参考侧 `LongCatCache` 把 cond K/V 按 device/dtype 存盘复用。本侧有进程内 `lcat_dit_cond_cache`（跨步复用，`diff = 0`），但没有跨进程/跨次运行存盘 |
-| 3 | `video_frame_offset` 语义 | 续帧模式未实现 | 参考侧用于长视频续接；本侧分段靠 `overlap_frames`，未实现该偏移语义 |
+| 1 | 无 `previous_frames` 续帧输入 | 续接段的首帧条件来自参考图而非上一段末帧 | 参考侧在有 `previous_frames` 时用 `encode(previous_frames[-trim_image:])` 作为 `cond_latents`，并把 `start_image` 降级为 `reference_latents`（`ref` 通道）。本侧分段由 `overlap_frames` 驱动、每段都以同一参考图的 latent 作 `cond`，`ref` 通道仍未使用。这是**唯一的条件链路差异** |
+| 2 | `LongCatCache` 的 `device` 语义 | 无 | 参考侧 `auto`/`gpu`/`cpu` 区分显存与内存驻留；本侧缓存统一驻留主机内存，三个取值等价，只有 `off`（每步重算）有行为差异。参考侧**没有任何磁盘持久化**（此前文档写成"跨进程存盘"是错的） |
+| 3 | `LongCatCache` 的 int8/int4 精度 | 缓存量化引入约 0.16% / 0.67%（相对 rms）偏差 | 已实现：256 元素分块 + Hadamard 旋转 + 分块 absmax 缩放，读出时逐层反量化。参考侧用 convrot 权重旋转，本侧用同族 Hadamard，数值路径不同但目的相同 |
 | 4 | attention 精度路径 | 无 | 参考侧 F32 softmax；本侧同为 F32 softmax（`d_s` F32），未走 bf16 近似，因此不存在精度退化 |
 
 ## 4. 结论
 
-四种生成模式、采样调度、LoRA、音频链路、掩码语义、文本/音频编码、VAE 解码
-均已对齐并有真实出片或数值回归背书。第 2 节列出的 7 项功能缺口已全部补齐并
-通过回归。第 3 节 4 项差异中，只有 VAE encoder 会实际改变首帧条件，其余三项
-要么已有等价能力、要么属于尚未实现的可选特性；这些在 `plan.md` 中保留为
-未收敛项，不作为已对齐能力声明。
+四种生成模式、采样调度、LoRA、音频链路、掩码语义、文本/音频编码、VAE 编码与
+解码、条件帧缓存、音频窗口偏移均已对齐，并有真实出片或数值回归背书。第 2 节
+列出的 10 项功能缺口已全部补齐。第 3 节 4 项差异中，只有第 1 项（`previous_frames`
+续帧）会实际改变条件链路，其余三项要么已有等价能力、要么属于精度/驻留位置的
+实现选择；这些在 `plan.md` 中保留为未收敛项，不作为已对齐能力声明。

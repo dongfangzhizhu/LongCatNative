@@ -181,6 +181,46 @@ int main(int argc, char **argv) {
     printf("  cond cache reuse max abs diff = %.3g (filled=%d)\n", max_diff, cache.filled);
     /* Cache reuses post-RoPE K/V from step 1; outputs should match closely. */
     int cache_ok = max_diff < 1e-3;
+
+    /* M9: the LongCatCache dtype knob stores the cache as int8 / packed int4
+     * with a Hadamard rotation and per-block scales, so the first step already
+     * consumes the dequantized K/V.  Both must land near the lossless run. */
+    {
+        static const int kinds[2] = {LCAT_DIT_CACHE_I8, LCAT_DIT_CACHE_I4};
+        static const char *names[2] = {"int8", "int4"};
+        static const double tols[2] = {0.05, 0.25};
+        const double base_rms = tensor_rms(&out);
+        for (int k = 0; k < 2; ++k) {
+            lcat_dit_cond_cache qc;
+            lcat_f32_tensor qout = {0};
+            double rel = 0.0;
+            memset(&qc, 0, sizeof(qc));
+            if (!lcat_dit_cache_init_dtype(&qc, layers, (lat_h / 2) * (lat_w / 2),
+                                           kinds[k])) {
+                printf("  cache dtype %-4s FAIL init\n", names[k]);
+                cache_ok = 0;
+                continue;
+            }
+            opts.cond_cache = &qc;
+            if (!lcat_dit_forward(model, &x, 1.0f, &context, &cond, NULL,
+                                  &opts, &qout, error, sizeof(error))) {
+                printf("  cache dtype %-4s FAIL forward: %s\n", names[k], error);
+                cache_ok = 0;
+                lcat_dit_cache_free(&qc);
+                continue;
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                double d = fabs((double)qout.data[i] - (double)out.data[i]);
+                if (d > rel) rel = d;
+            }
+            rel = base_rms > 0.0 ? rel / base_rms : rel;
+            printf("  cache dtype %-4s max abs diff / rms = %.4f %s\n", names[k],
+                   rel, rel <= tols[k] ? "ok" : "FAIL");
+            if (rel > tols[k]) cache_ok = 0;
+            lcat_f32_free(&qout);
+            lcat_dit_cache_free(&qc);
+        }
+    }
     lcat_dit_cache_free(&cache);
 
     lcat_f32_free(&x); lcat_f32_free(&cond); lcat_f32_free(&context);

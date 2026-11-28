@@ -41,6 +41,7 @@ int lcat_cuda_dev_download(float *h, const float *d, size_t n) {
 int lcat_cuda_dev_copy(float *d, const float *s, size_t n) {
     (void)d; (void)s; (void)n; return 0;
 }
+int lcat_cuda_dev_zero(float *d, size_t n) { (void)d; (void)n; return 0; }
 int lcat_cuda_dev_sync(void) { return 0; }
 void lcat_cuda_xfer_stat_reset(void) {}
 void lcat_cuda_xfer_stat_dump(const char *tag) { (void)tag; }

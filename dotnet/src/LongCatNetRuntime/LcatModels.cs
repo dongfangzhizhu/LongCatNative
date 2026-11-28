@@ -51,6 +51,18 @@ public sealed class LcatGenerateRequest
     public double AudioStrength { get; set; } = 1.0;
     public int RefFrameIndex { get; set; } = 10;
     public int RefMaskFrameRange { get; set; }
+    /// <summary>Frame of the full video this request starts at; it selects the
+    /// audio window (<c>get_audio_embeds(encoded, off, off + length)</c>), so a
+    /// caller driving an outer loop passes <c>iteration * (segment - overlap)</c>.</summary>
+    public int VideoFrameOffset { get; set; }
+    /// <summary>LongCatCache equivalent: <c>auto</c> | <c>gpu</c> | <c>cpu</c> |
+    /// <c>off</c>.  The clean condition frames' K/V are cached across sampling
+    /// steps; <c>off</c> recomputes them every step.  Nothing is written to
+    /// disk, so the residency options only differ in where the cache lives.</summary>
+    public string? LongCatCache { get; set; }
+    /// <summary><c>default</c> (lossless F32) | <c>int8</c> | <c>int4</c> cache
+    /// storage precision.  int8 halves and int4 quarters the footprint.</summary>
+    public string? LongCatCacheDtype { get; set; }
     public string? BaseVideoPath { get; set; }
     /* L5c: external face preprocessing artifact (68pt + jaw mask + SD-VAE
      * base latents) produced by work/reference_l5c.py. */
@@ -94,6 +106,7 @@ public sealed class LcatGenerateRequest
             ["audio_strength"] = AudioStrength,
             ["ref_frame_index"] = RefFrameIndex,
             ["ref_mask_frame_range"] = RefMaskFrameRange,
+            ["video_frame_offset"] = VideoFrameOffset,
             ["dry_run"] = DryRun
         };
         if (ImagePath is not null) d["image_path"] = ImagePath;
@@ -104,6 +117,8 @@ public sealed class LcatGenerateRequest
         if (Mask2Path is not null) d["mask_2_path"] = Mask2Path;
         if (Mask3Path is not null) d["mask_3_path"] = Mask3Path;
         if (Prompt is not null) d["prompt"] = Prompt;
+        if (LongCatCache is not null) d["longcat_cache"] = LongCatCache;
+        if (LongCatCacheDtype is not null) d["longcat_cache_dtype"] = LongCatCacheDtype;
         if (Speakers is int sp) d["speakers"] = sp;
         if (BaseVideoPath is not null) d["base_video_path"] = BaseVideoPath;
         if (FaceCachePath is not null) d["face_cache_path"] = FaceCachePath;

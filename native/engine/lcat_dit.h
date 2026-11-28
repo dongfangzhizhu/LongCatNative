@@ -47,17 +47,51 @@ int lcat_dit_block_forward(const char *model_path, int layer,
 /* Cache of condition-stream K/V, reused across sampling steps. The clean
  * condition frames are computed once at t=0 and stay constant, so their
  * self-attention keys/values can be cached for the whole sampling run.
- * All tensors are [cond_len, heads, head_dim] = [cond_len, 32, 128]. */
+ * All tensors are [cond_len, heads, head_dim] = [cond_len, 32, 128].
+ *
+ * This is the equivalent of the reference's LongCatCache node
+ * (`model_options["transformer_options"]["longcat_cache"]`): the reference
+ * caches each block's clean-frame *input* and only re-projects K/V from it,
+ * this one caches the post-RoPE K/V directly, which skips both.  Nothing is
+ * written to disk on either side -- `device` only chooses where the cache
+ * lives and `dtype` its storage precision. */
+typedef enum {
+    LCAT_DIT_CACHE_F32 = 0,   /* "default": lossless */
+    LCAT_DIT_CACHE_I8 = 1,    /* "int8": half the footprint */
+    LCAT_DIT_CACHE_I4 = 2     /* "int4": a quarter */
+} lcat_dit_cache_dtype;
+
 typedef struct {
     lcat_f32_tensor *k;        /* array of num_layers tensors, NULL if unfilled */
     lcat_f32_tensor *v;
     int num_layers;
     int cond_len;
     int filled;                /* 1 once all layers have been written */
+    /* M9 quantized storage: 256-element blocks are Hadamard-rotated and scaled
+     * by their absmax, which is the same "convrot" trick the reference uses to
+     * keep int8/int4 accurate.  One layer is dequantized at a time into
+     * `scratch_*`, so the resident cost stays at the quantized size. */
+    int dtype;
+    int dim;                   /* LCAT_DIT_DIM, 4096 */
+    int8_t *qk, *qv;
+    float *scale_k, *scale_v;
+    lcat_f32_tensor scratch_k, scratch_v;
+    int scratch_layer;         /* layer held by scratch_*, -1 when stale */
 } lcat_dit_cond_cache;
 
 int lcat_dit_cache_init(lcat_dit_cond_cache *cache, int num_layers, int cond_len);
+/* M9: same, but with a storage precision (the LongCatCache dtype knob). */
+int lcat_dit_cache_init_dtype(lcat_dit_cond_cache *cache, int num_layers,
+                              int cond_len, int dtype);
 void lcat_dit_cache_free(lcat_dit_cond_cache *cache);
+/* M9: 1 when `layer` can be read back. */
+int lcat_dit_cache_ready(const lcat_dit_cond_cache *cache, int layer);
+/* M9: store one layer's post-RoPE K/V, consuming both tensors. */
+int lcat_dit_cache_put(lcat_dit_cond_cache *cache, int layer,
+                       lcat_f32_tensor *k, lcat_f32_tensor *v);
+/* M9: read one layer back; quantized storage dequantizes into scratch. */
+int lcat_dit_cache_get(lcat_dit_cond_cache *cache, int layer,
+                       lcat_f32_tensor **k, lcat_f32_tensor **v);
 
 /* Options for lcat_dit_forward. Zero-initialise for sensible defaults. */
 typedef struct {

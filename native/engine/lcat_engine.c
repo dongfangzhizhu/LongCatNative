@@ -108,7 +108,7 @@ cJSON *lcat_engine_selftest(void) {
 
 static const char *kModes12Todo =
     "["
-    "{\"op\":\"wan_vae_encode\",\"why\":\"reference frame uses a downsampled-image latent approximation; VAE encoder port pending\"},"
+    "{\"op\":\"wan_vae_encode_ref_frames\",\"why\":\"the start image is encoded with the real Wan2.1 Encoder3d (M9) and passed as cond_latents; re-encoding previous_frames for overlap continuation is still driven by the segment schedule instead of a previous_frames input\"},"
     "{\"op\":\"sol_attn_exact_token_aug\",\"why\":\"block-sparse sol_attn is live; F32 token_aug uses whole-block routing while the compiled INT8 kernel uses per-row histogram bins\"},"
     "{\"op\":\"whisper_long_audio\",\"why\":\"audio conditioning is capped at one 30 s Whisper window\"},"
     "{\"op\":\"sam3_text_detector\",\"why\":\"SAM3 text-prompt segmentation is an external preprocessing boundary; native dual-speaker path consumes generated mask_1_path/mask_2_path\"}"

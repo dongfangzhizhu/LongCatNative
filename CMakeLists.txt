@@ -64,6 +64,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_vae.c"
     "${E}/native/engine/lcat_vae_ops.c"
     "${E}/native/engine/lcat_vae_decoder.c"
+    "${E}/native/engine/lcat_vae_encoder.c"
     "${E}/native/engine/lcat_sd_vae.c"
     "${E}/native/engine/lcat_whisper_tiny.c"
     "${E}/native/engine/lcat_face_blend.c"
@@ -346,6 +347,12 @@ set_target_properties(lcat_k2_test PROPERTIES
 add_executable(lcat_k3_test "${E}/native/tests/lcat_k3_test.c")
 target_link_libraries(lcat_k3_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_k3_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- M9 Wan2.1 VAE encoder alignment test ----------------------------------
+add_executable(lcat_vae_encoder_test "${E}/native/tests/lcat_vae_encoder_test.c")
+target_link_libraries(lcat_vae_encoder_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_vae_encoder_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- M8c VAE decode benchmark (real latent shapes, timing only) -------------

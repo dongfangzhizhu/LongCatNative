@@ -109,6 +109,11 @@ static int dit_integration_check(void) {
     lcat_sol_attn_defaults(&sol);
     sol.tau = 3.0f;                 /* force most blocks into the pooled tail */
     sol.min_tokens = 0;             /* small test latent (256 tokens) */
+    /* token_aug is the number of tokens routed exactly; the default 256 equals
+     * this latent's whole token count, which would route every block and make
+     * the sparse path bit-identical to dense.  One block (64 tokens) leaves the
+     * other three pooled, which is what the routing check below needs. */
+    sol.token_aug = 64;
     sol.dense_blocks = 1ULL << 0;   /* layer 0 forced dense -> exact match */
     opts.sol_attn = &sol;
     if (!lcat_dit_forward(model, &x, 0.9f, &ctx, NULL, NULL, &opts,

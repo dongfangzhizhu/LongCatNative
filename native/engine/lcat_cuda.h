@@ -43,6 +43,11 @@ int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
  * of them.  These entry points keep the activation on the device; a block only
  * needs one H2D at its entrance and one D2H at its exit. */
 float *lcat_cuda_dev_alloc(size_t n_floats);
+/* M8r: device scratch is recycled by a pointer-stable pool by default;
+ * LCAT_DEV_POOL=0 restores per-scratch cudaMalloc/free, and
+ * LCAT_DEV_POOL_CAP_MB bounds retained idle scratch (default 4096).
+ * LCAT_ALLOC_STAT=1 prints cumulative allocation/free/pool host cost. */
+void lcat_cuda_alloc_stat_dump(void);
 void *lcat_cuda_dev_alloc_bytes(size_t n_bytes);
 void lcat_cuda_dev_free(float *p);
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);

@@ -1608,3 +1608,48 @@ ComfyUI 参考都是 cosine 1.000000000；64×64 上 845× 加速（0.5 s vs
     只有 53 TFLOPS）与逐层约 45 个小 kernel 的串行调度。要再数量级提速
     需重写为 warp-level flash attention（MMA + 片上 softmax），属独立大
     改造，未在 M8q 实施。当前优化已达现有 cublas 路径的硬件上限。
+
+## M8r. 设备 scratch 池化与剩余调度开销收敛
+
+- [x] M8r **评估 warp-level flash attention 的收益上限，定位并消除
+  device 链剩余的 cudaMalloc/cudaFree 开销；默认启用有上限的 pointer-stable
+  scratch pool**。
+  - **flash attention 路线评估（未落地，不提交半成品）**：本机同时存在
+    cuDNN 9.17/9.8，但 Graph SDPA 的部署依赖与 API 成本较高；手写 wmma
+    原型的 accumulator rescale / fragment row 映射风险高，两个原型均未提交。
+    用 `lcat_gemm_bench` 实测 QK `m=2048,k=128,n=2048` 66.7 TFLOPS、
+    PV `m=2048,k=2048,n=128` 66.0 TFLOPS；结合 M8q 的 613 ms attention
+    中约 414 ms 是 GEMM、约 200 ms 是 softmax/HBM 中转，融合的理论上限
+    约 1.5×，不是数量级收益。因此本次不引入高风险 kernel。
+  - **分配开销实测**：新增 `LCAT_ALLOC_STAT=1`，累计
+    `lcat_cuda_dev_alloc` / `lcat_cuda_dev_alloc_bytes` /
+    `lcat_cuda_dev_free` 的 host 时间与调用次数。参考几何
+    （24×64×96、6 层、dmd、WRESIDENT=1、3 次 forward）关闭池时：
+    `malloc 701.6 ms / 3210 calls`、`free 2072.4 ms / 3177 calls`，
+    合计约 2.77 s。
+  - **pointer-stable scratch pool**：`lcat_cuda.cu` 用 host 侧
+    `ptr -> {bytes, in_use}` 表复用设备缓冲，**不改变返回的指针**，
+    修正 M8q 失败的“header 偏移”方案；未知指针仍直走 `cudaFree`。
+    `LCAT_DEV_POOL=0/off/false/no` 可恢复旧行为。6 层 A/B：
+    `malloc 110.7 ms / 192 calls`、`free 0 ms / 0 calls`，
+    `hit 3018 / miss 192 / recycle 3177`；harness mean
+    **15.76 s → 13.49 s（约 14.4%）**，输出 rms 18950.737124、
+    cond cache diff 0，与基线逐位一致。
+  - **显存上限与 WDDM 分页问题**：无上限池在 38/44/48 层 +
+    WRESIDENT=1 下会与常驻权重、cond cache 叠加触发 WDDM 分页
+    （38 层第 2 次 forward 从约 2.0 s/层升到 4.3 s/层）。新增
+    `LCAT_DEV_POOL_CAP_MB`（默认 **4096**，0 = 不限），在归还缓冲时
+    释放最大的空闲块直到 idle 回到上限内。修复后 38 层第 2 次 forward
+    回到 2.06 s/层；48 层最终 A/B（同构建、4 GB 上限）：
+    池开启 131.9 s/步 vs 关闭 132.8 s/步，无回归；短链/默认路径收益
+    来自 6 层的 14% 与 K5 小几何。
+  - **验证**：参考几何 6 层 `ALL PASS`；48 层 4 GB 上限输出
+    rms 656.614216、cond cache diff 0、`ALL PASS`；K3
+    `max 2.62e-06 / rms 3.63e-07 / cos 1.0`、K2 ALL PASS、
+    dev-ops/convrot-bf16/attn-bench 全 PASS；K5 模式 1 默认池模式
+    MP4 SHA256 `bc39522812e953fbfe6853a0712d77a5d75811b48256147d000e0f027aa781ce`
+    与池关闭时逐字节一致；CPU stub `gcc -fsyntax-only` 通过。
+  - **结论**：当前 cublas 路径下，能安全落地的调度收益已收敛；更大的
+    加速必须来自算法级改造（完整 warp-level flash attention 或非
+    O(N²) 注意力），不应为有限收益引入高风险 kernel。常用诊断开关：
+    `LCAT_ALLOC_STAT=1`、`LCAT_DEV_POOL_CAP_MB`、`LCAT_DIT_FINE=1`。

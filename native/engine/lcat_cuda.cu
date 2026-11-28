@@ -3204,27 +3204,215 @@ fail:
 /* exit -- which is what the reference's dynamic VRAM loading does.          */
 /* ======================================================================== */
 
-float *lcat_cuda_dev_alloc(size_t n_floats) {
-    float *p = NULL;
-    if (!n_floats) return NULL;
-    if (!set_cuda_error("cudaMalloc(dev_alloc)",
-                        cudaMalloc((void **)&p, n_floats * sizeof(float))))
-        return NULL;
+/* M8r: pointer-stable scratch pool plus allocation-cost diagnostics.
+ *
+ * The earlier M8q pool attempt stored a size header immediately before each
+ * device pointer.  Several call sites do their own pointer arithmetic, so that
+ * layout corrupted unrelated allocations.  This version never changes the
+ * pointer returned to a caller: a host-side table maps each pooled pointer to
+ * its byte capacity and in-use bit.  Unknown pointers still go straight to
+ * cudaFree(), so the pool cannot break paths that allocate directly. */
+static int g_alloc_stat = -1;
+static double g_alloc_ms = 0.0, g_free_ms = 0.0;
+static long g_alloc_calls = 0, g_free_calls = 0;
+static long g_pool_hits = 0, g_pool_misses = 0;
+static long g_pool_recycles = 0, g_pool_unknown_frees = 0, g_pool_double_frees = 0;
+static long g_pool_oom_purges = 0, g_pool_oom_retries = 0, g_pool_purged = 0;
+static long g_pool_cap_frees = 0;
+static size_t g_pool_idle_bytes = 0, g_pool_cap_bytes = 0;
+static int g_pool_cap_init = 0;
+
+static int g_dev_pool = -1;
+typedef struct {
+    void *ptr;
+    size_t bytes;
+    unsigned char in_use;
+} dev_pool_block;
+static dev_pool_block *g_dev_pool_blocks = NULL;
+static size_t g_dev_pool_count = 0, g_dev_pool_cap = 0;
+
+static int m8r_env_disabled(const char *e) {
+    if (!e || !*e) return 0;
+    return *e == '0' || *e == 'o' || *e == 'O' ||
+           *e == 'f' || *e == 'F' || *e == 'n' || *e == 'N';
+}
+
+static int dev_pool_enabled(void) {
+    /* Default on after M8r A/B; LCAT_DEV_POOL=0/off/false/no restores the
+     * original cudaMalloc/free-per-scratch behaviour for debugging. */
+    if (g_dev_pool < 0)
+        g_dev_pool = !m8r_env_disabled(getenv("LCAT_DEV_POOL"));
+    return g_dev_pool;
+}
+
+static int dev_pool_reserve(size_t need) {
+    if (g_dev_pool_cap >= need) return 1;
+    size_t cap = g_dev_pool_cap ? g_dev_pool_cap : 64;
+    while (cap < need) cap *= 2;
+    dev_pool_block *next = (dev_pool_block *)realloc(g_dev_pool_blocks,
+                                                     cap * sizeof(*next));
+    if (!next) return 0;
+    g_dev_pool_blocks = next;
+    g_dev_pool_cap = cap;
+    return 1;
+}
+
+static void dev_free_raw(void *p) {
+    if (!p) return;
+    if (g_alloc_stat < 0) g_alloc_stat = getenv("LCAT_ALLOC_STAT") ? 1 : 0;
+    double t0 = g_alloc_stat ? lcat_now_ms() : 0.0;
+    cudaFree(p);
+    if (g_alloc_stat) { g_free_ms += lcat_now_ms() - t0; g_free_calls++; }
+}
+
+static size_t dev_pool_cap_bytes_get(void) {
+    if (!g_pool_cap_init) {
+        const char *e = getenv("LCAT_DEV_POOL_CAP_MB");
+        unsigned long long mb = e && *e ? strtoull(e, NULL, 10) : 4096ULL;
+        /* 0 means unlimited; otherwise cap retained idle scratch. */
+        g_pool_cap_bytes = mb ? (size_t)(mb * 1024ULL * 1024ULL)
+                              : (size_t)-1;
+        g_pool_cap_init = 1;
+    }
+    return g_pool_cap_bytes;
+}
+
+/* WDDM can page out device allocations when resident weights, the cond cache
+ * and pooled scratch collectively exceed VRAM.  Keeping only a bounded amount
+ * of idle scratch avoids that cliff while still recycling the hot per-layer
+ * buffers. */
+static void dev_pool_enforce_cap(void) {
+    size_t cap = dev_pool_cap_bytes_get();
+    if (cap == (size_t)-1) return;
+    while (g_pool_idle_bytes > cap) {
+        size_t best = g_dev_pool_count, i;
+        for (i = 0; i < g_dev_pool_count; ++i) {
+            if (!g_dev_pool_blocks[i].in_use && g_dev_pool_blocks[i].ptr &&
+                (best == g_dev_pool_count ||
+                 g_dev_pool_blocks[i].bytes > g_dev_pool_blocks[best].bytes))
+                best = i;
+        }
+        if (best == g_dev_pool_count) break;
+        dev_free_raw(g_dev_pool_blocks[best].ptr);
+        g_pool_idle_bytes -= g_dev_pool_blocks[best].bytes;
+        g_dev_pool_blocks[best].ptr = NULL;
+        g_dev_pool_blocks[best].bytes = 0;
+        g_pool_cap_frees++;
+    }
+}
+
+static void dev_pool_purge_free(void) {
+    size_t i;
+    g_pool_oom_purges++;
+    for (i = 0; i < g_dev_pool_count; ++i) {
+        if (!g_dev_pool_blocks[i].in_use && g_dev_pool_blocks[i].ptr) {
+            dev_free_raw(g_dev_pool_blocks[i].ptr);
+            g_pool_idle_bytes -= g_dev_pool_blocks[i].bytes;
+            g_dev_pool_blocks[i].ptr = NULL;
+            g_dev_pool_blocks[i].bytes = 0;
+            g_pool_purged++;
+        }
+    }
+}
+
+static void *dev_alloc_impl(size_t bytes, const char *tag) {
+    void *p = NULL;
+    cudaError_t err;
+    if (g_alloc_stat < 0) g_alloc_stat = getenv("LCAT_ALLOC_STAT") ? 1 : 0;
+    if (dev_pool_enabled()) {
+        size_t best = g_dev_pool_count, i;
+        for (i = 0; i < g_dev_pool_count; ++i) {
+            if (!g_dev_pool_blocks[i].in_use && g_dev_pool_blocks[i].ptr &&
+                g_dev_pool_blocks[i].bytes >= bytes &&
+                (best == g_dev_pool_count ||
+                 g_dev_pool_blocks[i].bytes < g_dev_pool_blocks[best].bytes))
+                best = i;
+        }
+        if (best < g_dev_pool_count) {
+            g_dev_pool_blocks[best].in_use = 1;
+            g_pool_idle_bytes -= g_dev_pool_blocks[best].bytes;
+            g_pool_hits++;
+            return g_dev_pool_blocks[best].ptr;
+        }
+    }
+
+    double t0 = g_alloc_stat ? lcat_now_ms() : 0.0;
+    err = cudaMalloc(&p, bytes);
+    if (err != cudaSuccess && dev_pool_enabled()) {
+        dev_pool_purge_free();
+        err = cudaMalloc(&p, bytes);
+        if (err == cudaSuccess) g_pool_oom_retries++;
+    }
+    if (!set_cuda_error(tag, err)) return NULL;
+    if (g_alloc_stat) { g_alloc_ms += lcat_now_ms() - t0; g_alloc_calls++; }
+
+    if (dev_pool_enabled()) {
+        if (!dev_pool_reserve(g_dev_pool_count + 1)) {
+            fprintf(stderr, "alloc-pool: host table OOM, returning untracked %p\n", p);
+            return p;
+        }
+        g_dev_pool_blocks[g_dev_pool_count].ptr = p;
+        g_dev_pool_blocks[g_dev_pool_count].bytes = bytes;
+        g_dev_pool_blocks[g_dev_pool_count].in_use = 1;
+        g_dev_pool_count++;
+        g_pool_misses++;
+    }
     return p;
+}
+
+static void dev_free_impl(void *p) {
+    if (!p) return;
+    if (dev_pool_enabled()) {
+        size_t i;
+        for (i = 0; i < g_dev_pool_count; ++i) {
+            if (g_dev_pool_blocks[i].ptr != p) continue;
+            if (!g_dev_pool_blocks[i].in_use) {
+                g_pool_double_frees++;
+                if (getenv("LCAT_ALLOC_STAT"))
+                    fprintf(stderr, "alloc-pool: double free ignored for %p\n", p);
+                return;
+            }
+            g_dev_pool_blocks[i].in_use = 0;
+            g_pool_idle_bytes += g_dev_pool_blocks[i].bytes;
+            g_pool_recycles++;
+            dev_pool_enforce_cap();
+            return;
+        }
+        g_pool_unknown_frees++;
+    }
+    dev_free_raw(p);
+}
+
+float *lcat_cuda_dev_alloc(size_t n_floats) {
+    if (!n_floats) return NULL;
+    return (float *)dev_alloc_impl(n_floats * sizeof(float),
+                                   "cudaMalloc(dev_alloc)");
 }
 
 /* Byte-granular allocation for bf16 scratch buffers, which are half the size
  * of an equivalent F32 buffer and would otherwise need a rounded-up float
  * count at every call site. */
 void *lcat_cuda_dev_alloc_bytes(size_t n_bytes) {
-    void *p = NULL;
     if (!n_bytes) return NULL;
-    if (!set_cuda_error("cudaMalloc(dev_alloc_bytes)",
-                        cudaMalloc(&p, n_bytes))) return NULL;
-    return p;
+    return dev_alloc_impl(n_bytes, "cudaMalloc(dev_alloc_bytes)");
 }
 
-void lcat_cuda_dev_free(float *p) { if (p) cudaFree(p); }
+void lcat_cuda_dev_free(float *p) { dev_free_impl(p); }
+
+void lcat_cuda_alloc_stat_dump(void) {
+    if (!getenv("LCAT_ALLOC_STAT")) return;
+    fprintf(stderr,
+            "alloc-stat malloc %.1f ms (%ld calls)  free %.1f ms (%ld calls)  "
+            "pool hit %ld miss %ld recycle %ld unknown-free %ld double-free %ld  "
+            "oom-purge %ld retry-ok %ld purged-blocks %ld  "
+            "cap-free %ld idle %llu MB\n",
+            g_alloc_ms, g_alloc_calls, g_free_ms, g_free_calls,
+            g_pool_hits, g_pool_misses, g_pool_recycles,
+            g_pool_unknown_frees, g_pool_double_frees,
+            g_pool_oom_purges, g_pool_oom_retries, g_pool_purged,
+            g_pool_cap_frees,
+            (unsigned long long)(g_pool_idle_bytes / (1024ULL * 1024ULL)));
+}
 
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n) {
     if (!dev || !host || !n) return set_error_msg("dev_upload: bad arguments");

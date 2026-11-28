@@ -187,6 +187,8 @@ int main(int argc, char **argv) {
     lcat_f32_free(&out); lcat_f32_free(&out2);
     if (lora_ctx.adapters[0].loaded || lora_ctx.adapters[1].loaded)
         lcat_lora_free(&lora_ctx);
+    /* M8r diagnostic: opt-in via LCAT_ALLOC_STAT=1, no-op otherwise. */
+    lcat_cuda_alloc_stat_dump();
     int pass = shape_ok && finite && nonzero > 0 && cache_ok;
     printf("\n%s\n", pass ? "ALL PASS" : "FAILED");
     return pass ? 0 : 1;

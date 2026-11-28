@@ -1,7 +1,7 @@
 # Build artifacts
 build/
 build-*/
-dist/nuget/
+dist/
 *.obj
 *.o
 *.a
@@ -16,24 +16,26 @@ dist/nuget/
 **/bin/
 **/obj/
 *.user
+nupkgs/
 
-# Runtime state (generated at run time)
+# Runtime state & temporary scratch (generated at run time)
 work/
-*.log
 !work/.gitkeep
+tmp_*/
+*.log
 # Root-level outputs from native end-to-end tests run from repo root
-/k5_*.ppm
-/k5_*.wav
-/k5_*.mp4
-/smoke.mp4
+/k4_*
+/k5_*
+/smoke*.mp4
 
-# Editor / OS
+# Editor / AI / OS
 .vs/
 .vscode/
 .idea/
+.workbuddy-ai/
 Thumbs.db
 .DS_Store
 
-# Python caches (reference project is symlinked nearby, not in this repo)
+# Python caches
 __pycache__/
 *.pyc

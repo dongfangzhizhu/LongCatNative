@@ -1,48 +1,63 @@
 # LongCatNetRuntime
 
-Python-free .NET 8 P/Invoke wrapper around `lcatrt.dll` / `liblcatrt.so`, the
-native runtime for the LongCat 1.6 Avatar pipeline.
+Python-free **.NET 8** P/Invoke wrapper around `lcatrt.dll` / `liblcatrt.so`, the native C11/CUDA runtime for the **LongCat 1.6 Video Avatar** pipeline.
 
+```text
+C# / ASP.NET Core ──▶ LongCatNetRuntime.dll ──▶ lcatrt.dll / liblcatrt.so ──▶ CUDA / FFmpeg
+                      (SafeHandle, async)        (C ABI v1: JSON in/out)
 ```
-C# / browser --> LongCatNetRuntime.dll --> lcatrt.dll / liblcatrt.so
-                  (SafeHandle, async)      (C ABI: JSON in / JSON out)
-```
 
-## What works today
+## Capabilities
 
-- Native library lifecycle, ABI version check, device discovery (`nvidia-smi`)
-- Model discovery: locates and parses safetensors headers for the 5 LongCat
-  weights, DMD/OPSD LoRAs, Wan VAE, RealESRGAN and MuseTalk UNet
-- Deterministic four-mode pipeline plan with weighted stages
-- FFmpeg/ffprobe media probes and 24 kHz mono audio trim
-- Cooperative cancellation, progress callbacks, `IProgress<T>`, async API
-
-## What is pending
-
-The heavy tensor kernels (LongCat DiT, UMT5, Whisper, Wan VAE, MuseTalk UNet,
-RealESRGAN) are declared in `lcat_engine.h` but not implemented in this build.
-Calling `Generate` with `DryRun = false` returns `Unsupported` with an explicit
-message; use `DryRun = true` to inspect the full execution plan. See
-`docs/ENGINE_TODO.md` in the source repository.
+- **Four generation modes** aligned with `ComfyUI_LongCat-Video-Avatar`:
+  - `premium` (8-step Dense, DMD → OPSD LoRA)
+  - `sol` (8-step + block-sparse `sol_attn`)
+  - `lowres_sr` (low-res + 2× RealESRGAN RRDBNet)
+  - `schema_a` (LongCat motion base clip + MuseTalk 1.5 lip-sync)
+- **Multi-segment continuation** (`previous_frames` + `reference_latent`) and **1–3 speaker dialogue** (multi-window Whisper large-v3, optional SAM3 masks, `concat`/`amix` audio mixing).
+- **Full native inference stack** (when backed by CUDA-enabled `lcatrt`): SM89 Tensor-Core FlashAttention-2 & Sol-Attn, UMT5-XXL, Whisper large-v3, Wan2.1 3D VAE Encoder/Decoder, RealESRGAN x2, MuseTalk 1.5 UNet/SD-VAE, NVENC streaming MP4 encoding.
+- **Runtime utilities**: device & safetensors weight discovery, FFmpeg/ffprobe media inspection, audio trimming, direct UMT5 text encoding (`EncodeText`), cooperative cancellation, and `IProgress<LcatProgress>`.
 
 ## Usage
 
 ```csharp
 using LongCatNetRuntime;
 
-using var runtime = LcatRuntime.Create(new LcatRuntimeOptions { WorkDir = "./work" });
+using var runtime = LcatRuntime.Create(new LcatRuntimeOptions
+{
+    ModelDir = "C:/AI_Models/LongCat",
+    WorkDir = "./work"
+});
+
 Console.WriteLine(runtime.DeviceInfoJson);
 Console.WriteLine(runtime.ModelInfoJson);
 
-var progress = new Progress<LcatProgress>(p => Console.WriteLine($"{p.Phase} {p.Completed}/{p.Total}"));
+var progress = new Progress<LcatProgress>(p =>
+    Console.WriteLine($"{p.Phase} {p.Completed}/{p.Total}"));
+
 var result = await runtime.GenerateAsync(new LcatGenerateRequest
 {
-    Mode = "sol", Width = 480, Height = 832, Seed = 42,
-    AudioPath = "speech.wav", DryRun = true
+    Mode = "sol",
+    ImagePath = "portrait.png",
+    AudioPath = "speech.wav",
+    Width = 480,
+    Height = 832,
+    Seed = 42,
+    UseBypassLora = true,
+    DryRun = false
 }, progress);
-Console.WriteLine(result.RawJson);
+
+Console.WriteLine(result.Output);
 ```
 
-Native library lookup: `LCATRT_NATIVE_DIR` → app base → `runtimes/<rid>/native/`
-→ `dist/<rid>/` in parent directories → CWD → OS loader. Both `win-x64` and
-`linux-x64` native assets ship in the NuGet package.
+## Native Library Resolution & CUDA Acceleration
+
+Lookup order:
+
+1. `LCATRT_NATIVE_DIR` environment variable
+2. Application base directory (`AppContext.BaseDirectory`)
+3. `runtimes/<rid>/native/` (bundled by this NuGet package for `win-x64` and `linux-x64`)
+4. `dist/<rid>/` in parent directories
+5. Current working directory / OS loader
+
+The NuGet package bundles portable CPU-fallback native libraries (`win-x64` and `linux-x64`) with zero external CUDA runtime dependencies. For full GPU inference, build the CUDA-enabled native library from [LongCatNative](https://github.com/dongfangzhizhu/LongCatNative) (`scripts/build-native-cuda.cmd` on Windows) and set `LCATRT_NATIVE_DIR` or copy `lcatrt.dll` / `liblcatrt.so` next to your application binary.

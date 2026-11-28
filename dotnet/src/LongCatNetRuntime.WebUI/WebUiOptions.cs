@@ -24,11 +24,11 @@ public sealed class WebUiOptions
 
     public static readonly (string Label, int W, int H)[] Resolutions =
     [
-        ("480×832 竖屏 (默认)", 480, 832),
-        ("832×480 横屏", 832, 480),
-        ("768×512 横屏", 768, 512),
-        ("512×768 竖屏", 512, 768),
-        ("384×672 竖屏 (快速)", 384, 672),
-        ("672×384 横屏 (快速)", 672, 384)
+        ("480×832 Portrait (Default)", 480, 832),
+        ("832×480 Landscape", 832, 480),
+        ("768×512 Landscape", 768, 512),
+        ("512×768 Portrait", 512, 768),
+        ("384×672 Portrait (Fast)", 384, 672),
+        ("672×384 Landscape (Fast)", 672, 384)
     ];
 }

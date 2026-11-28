@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -14,10 +14,11 @@
     <span class="sub">Python-free Native Runtime · lcatrt</span>
   </div>
   <div class="topmeta">
-    <span id="gpuName" class="chip">检测中…</span>
+    <span id="gpuName" class="chip" data-i18n="detecting">Detecting...</span>
     <span id="abiBadge" class="chip">ABI -</span>
-    <span id="cudaBadge" class="chip">CUDA 检测中…</span>
-    <button id="btnRefresh" class="btn ghost">刷新状态</button>
+    <span id="cudaBadge" class="chip" data-i18n="cudaDetecting">CUDA Detecting...</span>
+    <button id="btnRefresh" class="btn ghost" data-i18n="btnRefresh">Refresh</button>
+    <button id="btnLang" class="btn ghost" title="Switch Language / 切换语言">中文</button>
   </div>
 </header>
 
@@ -25,28 +26,28 @@
 
 <main class="layout">
   <section class="panel composer">
-    <h1>LongCat Avatar 极速全能版 <span class="native-tag">NATIVE</span></h1>
-    <p class="muted">保留 LongCat 1.6 顶配画质入口 · Bypass LoRA 常驻加速 · sol_attn 稀疏注意力 · 2× 超分 · MuseTalk 1.5 极速口播</p>
+    <h1><span data-i18n="titleMain">LongCat Avatar Ultra-Fast Studio</span> <span class="native-tag">NATIVE</span></h1>
+    <p class="muted" data-i18n="subtitleMain">LongCat 1.6 Premium Quality · Bypass LoRA Resident Acceleration · SM89 FlashAttention-2 &amp; sol_attn · 2× RealESRGAN · MuseTalk 1.5 Ultra-Fast Lip-Sync</p>
 
-    <div id="statusBox" class="status-box">运行环境与引擎状态读取中…</div>
+    <div id="statusBox" class="status-box" data-i18n="statusLoading">Loading runtime environment &amp; engine status...</div>
 
-    <label class="lbl">选择生成模式</label>
+    <label class="lbl" data-i18n="lblMode">Generation Mode</label>
     <div id="modeGroup" class="radio-grid"></div>
 
     <div class="row two">
       <div>
-        <label class="lbl">人物参考图（模式 1/2/3 必选）</label>
+        <label class="lbl" data-i18n="lblRefImage">Reference Portrait (Required for Modes 1/2/3)</label>
         <div class="drop" id="dropImage">
           <input type="file" id="fileImage" accept="image/*" hidden />
-          <span id="imageName">点击或拖拽上传图片</span>
+          <span id="imageName" data-i18n="dropImage">Click or drag to upload image</span>
           <img id="imagePreview" class="thumb hidden" alt="preview" />
         </div>
       </div>
       <div>
-        <label class="lbl">完整语音音频（支持 2 分钟及以上）</label>
+        <label class="lbl" data-i18n="lblAudio">Full Speech Audio (Supports 2+ min)</label>
         <div class="drop" id="dropAudio">
           <input type="file" id="fileAudio" accept="audio/*" hidden />
-          <span id="audioName">点击或拖拽上传音频</span>
+          <span id="audioName" data-i18n="dropAudio">Click or drag to upload audio</span>
           <audio id="audioPreview" controls class="hidden"></audio>
         </div>
       </div>
@@ -54,94 +55,122 @@
 
     <div class="row three">
       <div>
-        <label class="lbl">分辨率</label>
+        <label class="lbl" data-i18n="lblResolution">Resolution</label>
         <select id="res"></select>
       </div>
       <div>
-        <label class="lbl">随机种子</label>
+        <label class="lbl" data-i18n="lblSeed">Seed</label>
         <input id="seed" type="number" value="42" step="1" />
       </div>
       <div>
-        <label class="lbl">底片时长（秒，4~20）</label>
+        <label class="lbl" data-i18n="lblBaseClipSec">Base Clip Duration (s, 4–20)</label>
         <input id="baseClipSec" type="number" value="8" min="4" max="20" step="1" />
       </div>
     </div>
 
     <div class="checks">
-      <label><input type="checkbox" id="bypass" checked /> Bypass LoRA 显存常驻加速</label>
-      <label><input type="checkbox" id="sr" /> 额外开启 2× RealESRGAN 超分</label>
-      <label><input type="checkbox" id="dryRun" /> 仅查看执行计划（dry-run，不推理、不写 MP4）</label>
+      <label><input type="checkbox" id="bypass" checked /> <span data-i18n="chkBypass">Bypass LoRA Resident Acceleration</span></label>
+      <label><input type="checkbox" id="sr" /> <span data-i18n="chkSr">Enable 2× RealESRGAN Super-Resolution</span></label>
+      <label><input type="checkbox" id="dryRun" /> <span data-i18n="chkDryRun">Plan Only (dry-run, no inference or MP4 output)</span></label>
     </div>
 
     <details class="accordion" open>
-      <summary>方案 A（极速口播）专属设置 · 复用底片可 &lt;1 分钟出 2 分钟视频</summary>
+      <summary data-i18n="accSchemaA">Schema A (Ultra-Fast Talking Head) · Reuse Base Clip for &lt;1 min Generation of 2-min Video</summary>
       <div class="row two">
         <div>
-          <label class="lbl">已有动作底片（上传后跳过 LongCat）</label>
-          <div class="drop small" id="dropBase"><input type="file" id="fileBase" accept="video/*" hidden /><span id="baseName">点击上传底片视频</span></div>
+          <label class="lbl" data-i18n="lblBaseVideo">Existing Motion Base Clip (Skips LongCat when uploaded)</label>
+          <div class="drop small" id="dropBase"><input type="file" id="fileBase" accept="video/*" hidden /><span id="baseName" data-i18n="dropBase">Click to upload base video</span></div>
         </div>
-        <div class="hint">若未提供底片，将用 LongCat 1.6 自动生成 4~20 秒短动作底片，再经 MuseTalk 1.5 驱动完整音频。</div>
+        <div class="hint" data-i18n="hintBaseVideo">If omitted, LongCat 1.6 automatically generates a 4–20s short motion clip, then MuseTalk 1.5 drives the full audio.</div>
       </div>
       <div class="row">
         <div>
-          <label class="lbl">人脸预处理缓存（模式 4 必需）</label>
-          <div class="drop small" id="dropFaceCache"><input type="file" id="fileFaceCache" accept=".bin" hidden /><span id="faceCacheName">点击上传 face_cache.bin（外部 68 点 + jaw mask + SD-VAE）</span></div>
+          <label class="lbl" data-i18n="lblFaceCache">Face Preprocess Cache (Required for Mode 4)</label>
+          <div class="drop small" id="dropFaceCache"><input type="file" id="fileFaceCache" accept=".bin" hidden /><span id="faceCacheName" data-i18n="dropFaceCache">Click to upload face_cache.bin (external 68-pt + jaw mask + SD-VAE)</span></div>
         </div>
       </div>
-      <div class="hint">模式 4 的人脸关键点、BiSeNet jaw 掩码与 SD-VAE 底片 latent 由外部预处理生成（work/reference_l5c.py）；原生引擎校验并消费该缓存，完成 Lanczos4 缩放与掩码粘贴。</div>
+      <div class="hint" data-i18n="hintFaceCache">Mode 4 facial landmarks, BiSeNet jaw masks, and SD-VAE base latents are precomputed externally; the native engine validates and consumes this cache for Lanczos4 blending.</div>
     </details>
 
     <details class="accordion" open>
-      <summary>提示词（对齐 Gradio：留空则沿用工作流内置描述）</summary>
-      <label class="lbl" for="prompt">正向提示词 Positive Prompt</label>
-      <textarea id="prompt" rows="4" placeholder="描述画面内容、人物动作与场景，例如：一位女主播端坐在演播室，正对镜头播音，中近景固定机位…（留空使用当前工作流内置提示词）"></textarea>
-      <div class="hint">反向提示词不在此暴露：参考工作流以 cfg=1 采样，无条件分支根本不会被求值，负向提示词对结果没有任何影响。</div>
+      <summary data-i18n="accPrompt">Prompt (Leave blank to use default workflow description)</summary>
+      <label class="lbl" for="prompt" data-i18n="lblPrompt">Positive Prompt</label>
+      <textarea id="prompt" rows="4" data-i18n-placeholder="phPrompt" placeholder="Describe the scene, subject motion, and camera framing, e.g.: A female anchor sitting in a broadcast studio, speaking directly to the camera, medium close-up, fixed camera... (leave blank for default)"></textarea>
+      <div class="hint" data-i18n="hintPrompt">Negative prompt is omitted because the 8-step distilled workflow runs at cfg=1 (unconditional branch is never evaluated).</div>
     </details>
 
     <details class="accordion">
-      <summary>多人对话模式（仅模式 1/2/3 适用）</summary>
-      <label><input type="checkbox" id="dual" /> 启用多人模式（2~3 个音频 + 可选 SAM3 掩码）</label>
-      <div class="drop small" id="dropAudio2"><input type="file" id="fileAudio2" accept="audio/*" hidden /><span id="audio2Name">点击上传第二人语音</span></div>
-      <div class="drop small" id="dropAudio3"><input type="file" id="fileAudio3" accept="audio/*" hidden /><span id="audio3Name">点击上传第三人语音（可选）</span></div>
-      <div class="drop small" id="dropMask1"><input type="file" id="fileMask1" accept="image/*" hidden /><span id="mask1Name">点击上传说话人 1 掩码（SAM3 外部生成，可留空）</span></div>
-      <div class="drop small" id="dropMask2"><input type="file" id="fileMask2" accept="image/*" hidden /><span id="mask2Name">点击上传说话人 2 掩码（SAM3 外部生成，可留空）</span></div>
-      <div class="drop small" id="dropMask3"><input type="file" id="fileMask3" accept="image/*" hidden /><span id="mask3Name">点击上传说话人 3 掩码（SAM3 外部生成，可留空）</span></div>
+      <summary data-i18n="accMulti">Multi-Speaker Dialogue Mode (Modes 1/2/3 only)</summary>
+      <label><input type="checkbox" id="dual" /> <span data-i18n="chkDual">Enable Multi-Speaker Mode (2–3 audio tracks + optional SAM3 masks)</span></label>
+      <label><input type="checkbox" id="dualAudioConcat" /> <span data-i18n="chkDualConcat">Sequential Turn-Taking Audio Concat (matches ComfyUI AudioConcat; unchecked = parallel amix)</span></label>
+      <div class="drop small" id="dropAudio2"><input type="file" id="fileAudio2" accept="audio/*" hidden /><span id="audio2Name" data-i18n="dropAudio2">Click to upload Speaker 2 audio</span></div>
+      <div class="drop small" id="dropAudio3"><input type="file" id="fileAudio3" accept="audio/*" hidden /><span id="audio3Name" data-i18n="dropAudio3">Click to upload Speaker 3 audio (optional)</span></div>
+      <div class="drop small" id="dropMask1"><input type="file" id="fileMask1" accept="image/*" hidden /><span id="mask1Name" data-i18n="dropMask1">Click to upload Speaker 1 mask (external SAM3, optional)</span></div>
+      <div class="drop small" id="dropMask2"><input type="file" id="fileMask2" accept="image/*" hidden /><span id="mask2Name" data-i18n="dropMask2">Click to upload Speaker 2 mask (external SAM3, optional)</span></div>
+      <div class="drop small" id="dropMask3"><input type="file" id="fileMask3" accept="image/*" hidden /><span id="mask3Name" data-i18n="dropMask3">Click to upload Speaker 3 mask (external SAM3, optional)</span></div>
       <div class="row">
         <div>
-          <label class="lbl" for="audioStrength">音频强度 audio_strength（1.0 = 训练行为，0 = 无声状态）</label>
+          <label class="lbl" for="audioStrength" data-i18n="lblAudioStrength">Audio Strength (1.0 = training default, 0 = silent)</label>
           <input type="number" id="audioStrength" value="1" min="0" max="10" step="0.05" />
         </div>
       </div>
-      <div class="hint">掩码留空时按参考实现 nodes_wan.py 的默认区域路由：两人取左右半幅各内缩 10%，三人取垂直三等分各内缩 10%。SAM3 文本提示分割在外部 ComfyUI 预生成，原生引擎只读取、二值化并缩放到 (height/16, width/16)。</div>
+      <div class="hint" data-i18n="hintMulti">When masks are omitted, default spatial routing from nodes_wan.py is used: left/right halves inset 10% for 2 speakers, or vertical thirds inset 10% for 3 speakers.</div>
+    </details>
+
+    <details class="accordion">
+      <summary data-i18n="accAdvanced">Advanced Acceleration (LongCatCache / sol_attn)</summary>
+      <div class="row three">
+        <div>
+          <label class="lbl" for="longCatCache" data-i18n="lblCache">Condition Frame Cache</label>
+          <select id="longCatCache">
+            <option value="auto" selected data-i18n="optCacheAuto">auto (Automatic)</option>
+            <option value="gpu" data-i18n="optCacheGpu">gpu (VRAM Resident)</option>
+            <option value="cpu" data-i18n="optCacheCpu">cpu (RAM Resident)</option>
+            <option value="off" data-i18n="optCacheOff">off (Disabled)</option>
+          </select>
+        </div>
+        <div>
+          <label class="lbl" for="longCatCacheDtype" data-i18n="lblCacheDtype">Cache Precision</label>
+          <select id="longCatCacheDtype">
+            <option value="default" selected data-i18n="optDtypeDefault">default (F32)</option>
+            <option value="int8" data-i18n="optDtypeInt8">int8 (Half Memory)</option>
+            <option value="int4" data-i18n="optDtypeInt4">int4 (Quarter Memory)</option>
+          </select>
+        </div>
+        <div>
+          <label class="lbl" for="solStartPercent" data-i18n="lblSolStart">sol_attn Start Ratio</label>
+          <input type="number" id="solStartPercent" value="0.15" min="0" max="1" step="0.05" />
+        </div>
+      </div>
     </details>
 
     <div class="actions">
-      <button id="btnGenerate" class="btn primary">开始生成视频</button>
-      <button id="btnCancel" class="btn danger" disabled>取消</button>
-      <button id="btnTextSelftest" class="btn ghost" title="用固定提示词跑一遍 UMT5 编码器，输出形状/有限性/RMS/数值对齐报告">M2 编码器自检</button>
+      <button id="btnGenerate" class="btn primary" data-i18n="btnGenerate">Generate Video</button>
+      <button id="btnCancel" class="btn danger" disabled data-i18n="btnCancel">Cancel</button>
+      <button id="btnTextSelftest" class="btn ghost" data-i18n="btnSelftest" data-i18n-title="tipSelftest" title="Run UMT5 encoder on a fixed prompt and display shape, finiteness, RMS, and alignment report">M2 Encoder Self-Test</button>
     </div>
     <div id="selftestView" class="selftest hidden"></div>
   </section>
 
   <section class="panel stage">
     <div class="stage-head">
-      <h2>生成结果</h2>
-      <span id="jobId" class="chip muted">尚无任务</span>
+      <h2 data-i18n="stageTitle">Output</h2>
+      <span id="jobId" class="chip muted" data-i18n="noJob">No job yet</span>
     </div>
     <div class="preview-wrap">
       <video id="resultVideo" controls playsinline class="hidden"></video>
       <div id="planView" class="plan hidden"></div>
-      <div id="placeholder" class="placeholder">等待生成…</div>
+      <div id="placeholder" class="placeholder" data-i18n="placeholder">Waiting for generation...</div>
     </div>
     <div class="progress-block">
       <div class="bar"><div id="barFill" class="bar-fill"></div></div>
       <div class="progress-meta">
-        <span id="phaseText" class="muted">就绪</span>
+        <span id="phaseText" class="muted" data-i18n="ready">Ready</span>
         <span id="progressText" class="muted">0%</span>
       </div>
       <div id="stageStrip" class="stage-strip"></div>
     </div>
-    <label class="lbl">执行日志与耗时统计</label>
+    <label class="lbl" data-i18n="lblLog">Execution Log &amp; Timing</label>
     <textarea id="logBox" class="log" readonly rows="12"></textarea>
   </section>
 </main>

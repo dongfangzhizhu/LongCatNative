@@ -1,0 +1,155 @@
+name: Publish LongCatNetRuntime to NuGet
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version override (e.g. 0.1.0; leave blank to read from .csproj)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Build and pack without pushing to NuGet.org'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-native-win:
+    name: Build Native (win-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & build lcatrt.dll
+        shell: pwsh
+        run: |
+          cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DLCAT_ENABLE_CUDA=OFF
+          cmake --build build-win --config Release --target lcatrt lcatrt_smoke --parallel
+          New-Item -ItemType Directory -Force -Path staging/win-x64 | Out-Null
+          $dll = Get-ChildItem -Path build-win -Recurse -Filter lcatrt.dll | Select-Object -First 1
+          $smoke = Get-ChildItem -Path build-win -Recurse -Filter lcatrt_smoke.exe | Select-Object -First 1
+          if (-not $dll) { throw "lcatrt.dll not found" }
+          Copy-Item $dll.FullName staging/win-x64/lcatrt.dll
+          if ($smoke) {
+            Push-Location $smoke.DirectoryName
+            & $smoke.FullName
+            Pop-Location
+          }
+
+      - name: Upload win-x64 native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-win-x64
+          path: staging/win-x64/lcatrt.dll
+          if-no-files-found: error
+
+  build-native-linux:
+    name: Build Native (linux-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure & build liblcatrt.so
+        run: |
+          cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DLCAT_ENABLE_CUDA=OFF
+          cmake --build build-linux --target lcatrt lcatrt_smoke --parallel "$(nproc)"
+          LD_LIBRARY_PATH="$PWD/build-linux/bin" ./build-linux/bin/lcatrt_smoke
+          mkdir -p staging/linux-x64
+          cp build-linux/bin/liblcatrt.so staging/linux-x64/liblcatrt.so
+
+      - name: Upload linux-x64 native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-x64
+          path: staging/linux-x64/liblcatrt.so
+          if-no-files-found: error
+
+  publish:
+    name: Pack & Publish to NuGet.org
+    runs-on: ubuntu-latest
+    needs:
+      - build-native-win
+      - build-native-linux
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download win-x64 native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-win-x64
+          path: dist/win-x64
+
+      - name: Download linux-x64 native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x64
+          path: dist/linux-x64
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Resolve package version
+        id: ver
+        shell: bash
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          fi
+          if [ -z "$VERSION" ]; then
+            VERSION="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' dotnet/src/LongCatNetRuntime/LongCatNetRuntime.csproj | head -n1)"
+          fi
+          echo "Resolved PackageVersion=$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build solution
+        run: dotnet build dotnet/LongCatNative.sln -c Release
+
+      - name: Pack LongCatNetRuntime NuGet package
+        run: |
+          dotnet pack dotnet/src/LongCatNetRuntime/LongCatNetRuntime.csproj \
+            -c Release \
+            -p:PackageVersion="${{ steps.ver.outputs.version }}" \
+            -p:Version="${{ steps.ver.outputs.version }}" \
+            -o ./nupkgs
+          ls -la ./nupkgs
+          unzip -l ./nupkgs/*.nupkg
+
+      - name: Upload NuGet package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-packages
+          path: ./nupkgs/*
+
+      - name: NuGet Login (Trusted Publishing OIDC)
+        if: ${{ inputs.dry_run != true }}
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER || 'dongfangzhizhu' }}
+
+      - name: Push package to NuGet.org
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          dotnet nuget push ./nupkgs/*.nupkg \
+            --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate

@@ -165,7 +165,7 @@ public sealed class RuntimeHost : IDisposable
                 new { name = "wi_0_dequant", metric = "5.96e-07 max abs", note = "G6a: 41.94M elements, weights are not the bias" },
                 new { name = "block0", metric = "cosine 1.0", note = "G6b: first block matches" },
                 new { name = "single_layer_injection", metric = "cosine 1.0001", note = "G6b: one layer injected into ComfyUI" },
-                new { name = "full_24_layers", metric = "cosine 0.156", note = "G6b: known F32 deep-residual gap" }
+                new { name = "full_24_layers", metric = "cosine 0.999999989", note = "G6c/G6d: full 24-layer alignment (F16 subnormals + per-layer relative bias)" }
             };
 
             return new

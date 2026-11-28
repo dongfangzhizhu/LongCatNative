@@ -53,7 +53,7 @@ public sealed class JobManager : IDisposable
             {
                 Id = id, Status = "queued", Mode = req.Mode, Request = req,
                 CreatedAt = DateTime.UtcNow.ToString("O"),
-                Log = [$"[{DateTime.Now:HH:mm:ss}] 任务已入队 ({req.Mode}, {req.Width}×{req.Height})"]
+                Log = [$"[{DateTime.Now:HH:mm:ss}] Job queued ({req.Mode}, {req.Width}×{req.Height})"]
             },
             ApiRequest = req,
             Cts = new CancellationTokenSource()
@@ -108,7 +108,7 @@ public sealed class JobManager : IDisposable
         await foreach (var job in _queue.Reader.ReadAllAsync(_shutdown.Token))
         {
             try { await RunJob(job); }
-            catch (OperationCanceledException) { Finish(job, "cancelled", "已取消"); }
+            catch (OperationCanceledException) { Finish(job, "cancelled", "Cancelled"); }
             catch (Exception ex) { Finish(job, "failed", ex.Message); }
         }
     }
@@ -126,7 +126,7 @@ public sealed class JobManager : IDisposable
             job.View.Status = "running";
             job.View.StartedAt = DateTime.UtcNow.ToString("O");
             job.View.QueuePosition = 0;
-            Log(job, $"开始生成 [{req.Mode}] {req.Width}×{req.Height}, seed={req.Seed}");
+            Log(job, $"Started [{req.Mode}] {req.Width}×{req.Height}, seed={req.Seed}");
         }
         _history.Update(job.View.Id, "running", null);
 
@@ -151,7 +151,7 @@ public sealed class JobManager : IDisposable
                     Fraction = stageFrac, Overall = job.Overall,
                     ElapsedMs = elapsed, EtaMs = eta
                 };
-                if (p.Completed == 100) Log(job, $"阶段完成: {p.Phase}");
+                if (p.Completed == 100) Log(job, $"Stage completed: {p.Phase}");
             }
         });
 
@@ -169,8 +169,8 @@ public sealed class JobManager : IDisposable
             job.View.Progress = new JobProgressView { Phase = "done", Completed = 100, Total = 100, Fraction = 1, Overall = 1, ElapsedMs = Environment.TickCount64 - job.StartedMs };
             job.View.VideoUrl = result.DryRun ? null : $"/files/outputs/{job.View.Id}/{Path.GetFileName(result.Output)}";
             Log(job, result.DryRun
-                ? $"计划生成完成（dry-run，{result.Stages.Count} 个阶段）；内核尚未实现，未产出视频"
-                : $"生成完成: {result.Output}");
+                ? $"Plan generated (dry-run, {result.Stages.Count} stages); no video written"
+                : $"Completed: {result.Output}");
         }
         _history.Update(job.View.Id, "completed", job.View.VideoUrl);
     }

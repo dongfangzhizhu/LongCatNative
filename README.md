@@ -1,201 +1,230 @@
 # LongCatNative (`lcatrt`)
 
-参照 [`h3-dotnet-runtime`](../h3-dotnet-runtime) 的架构，把 `ComfyUI_LongCat-Video-Avatar`
-重新实现为 **不依赖 Python 的原生 C 动态库 + .NET P/Invoke 封装 + ASP.NET Core WebUI**。
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
+<p align="center">
+  <a href="https://www.nuget.org/packages/LongCatNetRuntime"><img src="https://img.shields.io/nuget/v/LongCatNetRuntime?label=NuGet&logo=nuget" alt="NuGet Version" /></a>
+  <a href="https://github.com/dongfangzhizhu/LongCatNative/actions/workflows/publish-nuget.yml"><img src="https://github.com/dongfangzhizhu/LongCatNative/actions/workflows/publish-nuget.yml/badge.svg" alt="Publish NuGet" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" /></a>
+</p>
+
+**LongCatNative** is a **Python-free** native C11/CUDA inference engine, **.NET 8 P/Invoke SDK (`LongCatNetRuntime`)**, and **ASP.NET Core WebUI** implementing full functional parity with [`ComfyUI_LongCat-Video-Avatar`](https://github.com/meituan-longcat/LongCat-Video) (LongCat 1.6 Avatar + RealESRGAN x2 + MuseTalk 1.5).
+
+```text
+Browser ──HTTP──▶ ASP.NET Core WebUI ──P/Invoke──▶ lcatrt.dll / liblcatrt.so ──▶ CUDA (SM89) / FFmpeg (NVENC)
+                  (EN/ZH Auto i18n)     (JSON ABI)   (C11 + CUDA, Zero Python/PyTorch)
 ```
-浏览器 ──HTTP──▶ ASP.NET Core WebUI ──P/Invoke──▶ lcatrt.dll / liblcatrt.so ──▶ CUDA / FFmpeg
-              (四模式表单/作业队列)   (JSON ABI)   (C11, 无 Python/PyTorch/Gradio)
+
+---
+
+## Highlights
+
+- **Zero Python / Zero PyTorch Runtime**: Single native shared library (`lcatrt.dll` / `liblcatrt.so`) with a stable versioned C ABI (`LCATRT_ABI_VERSION = 1`).
+- **Full Functional Parity with `ComfyUI_LongCat-Video-Avatar`**:
+  - **4 Generation Modes**:
+    1. `premium` — LongCat 1.6 Premium Quality (8-step Dense, `Shift=7`, `SplitSigmas(4)`, DMD high-4 → OPSD low-4 LoRA)
+    2. `sol` — LongCat 1.6 Balanced Acceleration (8-step + block-sparse `sol_attn`)
+    3. `lowres_sr` — Fast Low-Res + 2× RealESRGAN RRDBNet Super-Resolution (`enable_sr_after` supported across all modes)
+    4. `schema_a` — Ultra-Fast Lip-Sync (reusable LongCat motion base clip + MuseTalk 1.5 UNet & SD-VAE)
+  - **Multi-Segment Continuation**: True `previous_frames` + `reference_latent` continuation (re-encodes trailing frames via Wan2.1 VAE encoder as `cond_latents`, passes reference portrait via `ref` channel).
+  - **1–3 Speaker Dialogue**: Multi-window Whisper large-v3 (>30 s), MultiTalk audio injection, 1–3 speaker masks (`[s1, s2, bg, s3]`, automatic fallback spatial regions when SAM3 masks are omitted), GPU `speaker_attn_map` & `ref_mask_frame_range`, and `concat` / `amix` soundtrack merging.
+  - **Full Native Model Stack**: UMT5-XXL (`cosine = 0.999999989`), Whisper large-v3, LongCat 48-layer INT8 ConvRot DiT + BF16 LoRA, Wan2.1 3D VAE Encoder & Decoder, RealESRGAN x2, MuseTalk 1.5 UNet & SD-VAE.
+- **Extreme Performance Engineering (Windows-First + Linux)**:
+  - Hand-written **SM89 Tensor-Core FlashAttention-2** (`mma.sync.aligned.m16n8k16`, `ldmatrix.x4`, `cp.async`, XOR-swizzled SMEM, online F32 softmax) — **4.19× speedup** (~155 TFLOPS on RTX 4090, >90% of hardware peak).
+  - **SM89 Tensor-Core Block-Sparse `sol_attn`** with CTA-level pooled accumulation and persistent GPU scratch.
+  - **Cross-Step DiT Weight Pool Persistence** (12–15 GB resident INT8 layers across all 8 steps, auto-released before VAE load) & cross-block GPU activation residency (eliminates ~58 GB/step PCIe traffic and ~120 GB weight reloads).
+  - **GPU-Cached Raw BF16 Tensor-Core LoRA** (`CUBLAS_OP_T` fused `beta=1.0`, zero CPU dequant/transpose).
+  - **Full GPU-Resident RealESRGAN x2** (all 351 conv layers resident in VRAM, single zero-copy RDB buffer, exact F32 match with spandrel) & **GPU-Resident MuseTalk UNet / SD-VAE** + **NVENC streaming RGB24 MP4 encoding**.
+- **Bilingual WebUI**: Defaults to **English** and automatically switches to **Simplified Chinese** when the browser/OS language is Chinese, with an instant `EN / 中文` toggle in the top bar.
+
+---
+
+## Performance Benchmarks (RTX 4090, Windows, SM89)
+
+| Component / Benchmark | Reference / Legacy | Optimized | Speedup / Accuracy | Fallback Toggle |
+|---|---|---|---|---|
+| Self-Attention (`seq=8192, H=32, D=128`) | `31.0 ms` (cuBLAS tiled) | **`7.4 ms`** (SM89 FA2) | **4.19×** (~150 TFLOPS) | `LCAT_ATTN_FLASH=0` |
+| Self-Attention (`seq=16384, H=32, D=128`) | `100.6 ms` | **`28.6 ms`** | **3.52×** (~155 TFLOPS) | `LCAT_DIT_ATTN=f32` |
+| Block-Sparse `sol_attn` (`lcat_l1_test`) | F32 reference | SM89 TC `sol_fa2` | `cos = 0.9999985` | `LCAT_SOL_F32=1` |
+| DiT Multi-Step Persistence (2-layer bench) | `3384.0 ms` | **`2752.5 ms`** | **1.23×** (scales hugely on 48L × 8 steps) | `LCAT_DIT_PERSIST_CACHE=0` |
+| BF16 Tensor-Core LoRA (`lcat_j3_test`) | CPU F32 + H2D | GPU raw BF16 TC | `max ≤ 1.08e-5` | `LCAT_LORA_F32=1` |
+| Wan2.1 VAE Decoder (`lcat_k3_test`) | Per-conv alloc F32 | Persistent scratch + TF32 | `cos = 0.999999991` | `LCAT_VAE_F32=1` |
+| RealESRGAN x2 (`lcat_l2_test`, incl. load) | `445.4 ms` (per-conv PCIe) | **`321.7 ms`** (all-GPU) | **1.38×**, `cos = 1.000000000` | `LCAT_SR_LEGACY=1` |
+| Video Encoding (`src/lcat_media.c`) | `libx264` CPU | Auto `h264_nvenc` streaming | Zero giant F32 frame buffers | `LCAT_FFMPEG_CPU=1` |
+
+See [docs/PARITY.md](docs/PARITY.md) for the complete parity audit and verification numbers.
+
+---
+
+## Quick Start
+
+### 1. Install the .NET SDK via NuGet
+
+```bash
+dotnet add package LongCatNetRuntime
 ```
 
-## 交付状态（务必先读）
+```csharp
+using LongCatNetRuntime;
 
-本项目是 **Python-free 的原生运行时**：C/CUDA 推理引擎 + .NET P/Invoke 封装 +
-ASP.NET Core WebUI。四种模式的 `Generate(dry_run=false)` 都能产出真实 H.264/AAC MP4；
-平台编译仍覆盖 MSVC/MinGW 与 Linux，但真实推理依赖 CUDA kernel。
+using var runtime = LcatRuntime.Create(new LcatRuntimeOptions
+{
+    ModelDir = "C:/AI_Models/LongCat",
+    WorkDir = "./work"
+});
 
-| 层 | 状态 |
-|---|---|
-| C ABI (`include/lcatrt.h`) | ✅ 完成，稳定 JSON 契约（v1，新增字段均为 additive） |
-| 跨平台构建（Win MSVC/MinGW + Linux gcc） | ✅ 双平台实测编译 + smoke 通过 |
-| 生命周期 / 设备发现（nvidia-smi） | ✅ 真实可用（实测识别 RTX 4090 24GB） |
-| safetensors 头部解析 / 权重清单 / mmap | ✅ 真实可用（实测列出 15.97GB 主模型等 9 项） |
-| FFmpeg 探测 / 音频裁剪 / H.264+AAC 封装 | ✅ 真实可用 |
-| 四模式阶段编排 + 进度回调 + 取消 | ✅ 真实可用 |
-| .NET P/Invoke 封装（SafeHandle/async） | ✅ 完成，smoke 通过 |
-| WebUI（对齐 Gradio 四模式六分辨率） | ✅ 完成，默认真实出片（D7） |
-| M1 基础算子层 + M1.5 CUDA 算子层 | ✅ 完成（GPU↔CPU 数值对齐） |
-| M2a UMT5 SentencePiece tokenizer | ✅ 完成（token ID 与 sentencepiece 0.2.0 一致） |
-| DiT 48 层 / Whisper large-v3 / Wan2.1 VAE / 采样器 | ✅ 完成，已接入端到端出片 |
-| MuseTalk 1.5 UNet / SD-VAE / RealESRGAN x2 | ✅ 完成，模式 3/4 真实出片 |
-| 24GB 显存调度（DiT 常驻 + VAE 用完即释） | ✅ 完成（K6） |
+Console.WriteLine(runtime.DeviceInfoJson);
+Console.WriteLine(runtime.ModelInfoJson);
 
-> 开发路线与 h3 算子复用审计见 [`docs/ROADMAP.md`](docs/ROADMAP.md)；
-> M1 之前需移植的完整算子清单见 [`docs/ENGINE_TODO.md`](docs/ENGINE_TODO.md)；
-> 发布说明与验收清单见 [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md)；
-> **人工测试怎么跑、该看到什么见 [`docs/MANUAL_TEST.md`](docs/MANUAL_TEST.md)**。
+var progress = new Progress<LcatProgress>(p =>
+    Console.WriteLine($"[{p.Phase}] {p.Completed}/{p.Total}"));
 
-**已知边界**：UMT5 完整 24 层对 ComfyUI 的全局 cosine 已收敛至 0.999999989
-（24 层逐层 1.000000000；G6c 修 F16 subnormal 解码、G6d 修逐层 relative
-attention bias）；CPU-only 构建可通过大部分算子与边界测试，但 Whisper 编码
-依赖 CUDA kernel，模式 4 与音频相关链路只在 CUDA 构建上运行；模式 4 所需的 68 点、
-BiSeNet jaw mask、底片 latent 以及模式 3 双人 SAM3 文本掩码属于外部预处理边界，
-native 侧只消费版本化缓存。所有边界都会在结果 JSON 中如实声明，不伪造对齐或出片。
+var result = await runtime.GenerateAsync(new LcatGenerateRequest
+{
+    Mode = "sol",
+    ImagePath = "portrait.png",
+    AudioPath = "speech.wav",
+    Width = 480,
+    Height = 832,
+    Seed = 42,
+    UseBypassLora = true,
+    DryRun = false
+}, progress);
 
-## 目录
+Console.WriteLine($"Output: {result.Output}");
+```
 
-| 路径 | 内容 |
-|---|---|
-| `include/lcatrt.h` | 稳定 C ABI：JSON 进/出、进度回调、取消、媒体工具 |
-| `src/` | ABI 实现、模型发现、设备查询、FFmpeg 工具、流水线规划 |
-| `native/engine/lcat_engine.h` | **算子契约**：DiT/编码器/VAE/超分/基础 kernel 的函数表 |
-| `native/engine/lcat_engine.c` | 算子 TODO 清单（诚实标注） |
-| `native/third_party/cJSON` | MIT 许可 JSON 库 |
-| `dotnet/src/LongCatNetRuntime` | P/Invoke 封装 + NuGet 包 |
-| `dotnet/src/LongCatNetRuntime.WebUI` | ASP.NET Core WebUI + 原生 JS 前端 |
-| `scripts/` | Windows / Linux 构建与启动脚本 |
-| `dist/win-x64`, `dist/linux-x64` | 平台原生产物 |
+> **Native library resolution order**: `LCATRT_NATIVE_DIR` → application directory → `runtimes/<rid>/native/` → `dist/<rid>/` in parent directories → CWD → OS loader.
+> The NuGet package ships portable CPU-fallback native libraries (`win-x64`, `linux-x64`) out of the box. For full GPU inference, build the CUDA native library below and point `LCATRT_NATIVE_DIR` to `dist/win-x64-cuda` (or place `lcatrt.dll` / `liblcatrt.so` beside your executable).
 
-## 快速开始
+### 2. Build from Source & Launch WebUI
 
-### Windows
+#### Windows (CUDA — Recommended)
+
+Requires Visual Studio 2022 (MSVC + Windows SDK), CUDA Toolkit (12.x / 13.x), CMake, Ninja, .NET 8 SDK, and FFmpeg on `PATH`.
+
+```bat
+:: Build CUDA native runtime (outputs to dist\win-x64-cuda\lcatrt.dll)
+scripts\build-native-cuda.cmd
+
+:: Incremental CUDA rebuild during development
+scripts\build-native-cuda-inc.cmd all
+
+:: Run ASP.NET Core WebUI (http://127.0.0.1:7868/)
+scripts\run-webui.cmd
+```
+
+For CPU-only Windows build (no CUDA toolkit required):
 
 ```bat
 scripts\build.cmd
 scripts\run-webui.cmd
 ```
 
-带 CUDA kernel 的 Windows 构建（MSVC + nvcc，输出到 `dist/win-x64-cuda`）：
-
-```bat
-scripts\build-native-cuda.cmd
-```
-
-该脚本会显式组装 MSVC/SDK 环境并运行 GPU↔CPU 对齐测试；若安全策略拦截
-`reg.exe`，需在安全中心放行后重试，或手工运行同一脚本。
-
-四模式真实出片回归（需先完成 CUDA 构建，并准备仓库外的 MuseTalk face cache）：
-
-```bat
-scripts\test-all-modes.cmd
-```
-
-该测试在单个进程内以 `dry_run=false` 跑完模式 1/2/3/4，并逐模式用 ffprobe
-校验 codec、分辨率、帧数与时长；可用 `LCAT_M3_FACE_DIR` 指向 face cache 目录，
-`LCAT_M3_ONLY=4` 只跑指定模式。
-
-### Linux / WSL
+#### Linux / WSL
 
 ```bash
 bash scripts/build.sh
 bash scripts/run-webui.sh
 ```
 
-WebUI 默认 `http://127.0.0.1:7868/`。命令行参数：`--port`、`--host`、`--model-dir`、
-`--musetalk-dir`、`--work-dir`、`--ffmpeg`。
+WebUI defaults to `http://127.0.0.1:7868/`. Supported CLI options: `--port`, `--host`, `--model-dir`, `--musetalk-dir`, `--work-dir`, `--ffmpeg`, `--verbose`.
 
-### 权重发现
+---
 
-默认查找 `C:/AI_Models/LongCat`，缺失时回退到
-`D:/AI/convert/digitalhuman/ComfyUI_LongCat-Video-Avatar/ComfyUI/models`。
-可用 `--model-dir` 或环境变量 `LCATRT_MODEL_DIR` 覆盖。必需组件：
+## Model Weights Layout
 
+By default `lcatrt` searches `LCATRT_MODEL_DIR`, `--model-dir`, or `C:/AI_Models/LongCat`:
+
+```text
+<model_dir>/
+├── diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors   (~15.9 GB)
+├── text_encoders/umt5_xxl_int8_convrot.safetensors                 (~5.3 GB)
+├── audio_encoders/whisper_large_v3_encoder_fp16.safetensors        (~1.2 GB)
+├── loras/longcat-avatar-1.6_dmd_lora_rank128_bf16.safetensors      (~1.2 GB)
+├── loras/longcat-avatar-1.6_opsd_lora_rank128_bf16.safetensors     (~1.2 GB)
+├── vae/wan_2.1_vae.safetensors                                     (~243 MB)
+└── upscale_models/RealESRGAN_x2plus.pth                            (optional, 2× SR)
 ```
-diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors   15.9 GB
-text_encoders/umt5_xxl_int8_convrot.safetensors                 5.3 GB
-audio_encoders/whisper_large_v3_encoder_fp16.safetensors         1.2 GB
-loras/longcat-avatar-1.6_{dmd,opsd}_lora_rank128_bf16           各 1.2 GB
-vae/wan_2.1_vae.safetensors                                      243 MB
-```
 
-运行时会逐项打印解析路径与大小。MuseTalk 与 RealESRGAN 模型用各自目录。
+MuseTalk 1.5 weights (`unet`, `sd-vae`) are located via `--musetalk-dir` / `LCATRT_MUSETALK_DIR`. Model weights are **not** included in this repository and remain subject to their respective upstream licenses.
 
-## WebUI（对齐现有 Gradio）
+---
 
-四模式（与 `webui_fast.py` 一一对应）：
-
-1. 模式 1：LongCat 1.6 顶配画质（8 步 Dense）
-2. 模式 2：LongCat 1.6 均衡加速（8 步 + sol_attn）
-3. 模式 3：低分极速 + 2× 超分（自动降 384×672 / 672×384）
-4. 模式 4：极速口播（LongCat 短底片 + MuseTalk 1.5）
-
-六分辨率、种子、Bypass LoRA、2× 超分、方案 A 底片复用/时长、双人双音频、
-日志区全部对齐。同时具备 h3 风格的作业队列、进度/ETA、取消、历史、上传 API。
-
-### JSON API
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/health`、`/api/config`、`/api/status` | 健康/配置/设备+模型+流水线 |
-| POST | `/api/generate` | 入队，返回 `JobView`（202） |
-| GET | `/api/jobs`、`/api/jobs/{id}` | 作业列表/详情（进度、日志、阶段） |
-| POST | `/api/jobs/{id}/cancel` | 取消 |
-| GET | `/api/history` | 历史（最多 60 条） |
-| POST | `/api/upload` | 上传参考图/音频/底片（≤512MB） |
-| POST | `/api/media/probe` | ffprobe 媒体信息 |
-| POST | `/api/tensor/info` | 检查 safetensors 并验证张量可加载（M1 ConvRot 诊断） |
-| POST | `/api/text/encode` | 原生 UMT5-XXL 文本编码（`{"text":...,"maxLen":512}`，返回形状/统计） |
-| GET | `/api/config` 的 `kernel_selftest` / `cuda_info` | 原生算子自检与 CUDA 编译/设备状态 |
-
-## C ABI 用法
+## C ABI Example
 
 ```c
+#include "lcatrt.h"
+
 lcatrt_handle *h = NULL;
+char err[512] = {0};
 lcatrt_create("{\"work_dir\":\"./work\"}", &h, err, sizeof(err));
-char *dev = lcatrt_device_info(h);   // 真实 GPU 信息
-char *mdl = lcatrt_model_info(h);    // 权重清单
-char *plan = lcatrt_pipeline_info(h);// 四模式阶段计划
-lcatrt_callbacks cb = {on_progress, NULL, NULL};
+
+char *dev = lcatrt_device_info(h);
+char *mdl = lcatrt_model_info(h);
+
+lcatrt_callbacks cb = { on_progress, NULL, NULL };
 char *out = NULL;
-lcatrt_generate(h, "{\"mode\":\"sol\",\"dry_run\":true}", &cb, &out);
-lcatrt_free_string(out); lcatrt_free_string(plan);
+lcatrt_generate(h, "{\"mode\":\"sol\",\"image_path\":\"ref.png\",\"audio_path\":\"speech.wav\"}", &cb, &out);
+
+lcatrt_free_string(out);
+lcatrt_free_string(mdl);
+lcatrt_free_string(dev);
 lcatrt_destroy(h);
 ```
 
-## .NET 用法
+---
 
-```csharp
-using var rt = LcatRuntime.Create(new LcatRuntimeOptions { WorkDir = "./work" });
-Console.WriteLine(rt.DeviceInfoJson);
-var progress = new Progress<LcatProgress>(p => Console.WriteLine($"{p.Phase} {p.Completed}/{p.Total}"));
-var result = await rt.GenerateAsync(new LcatGenerateRequest
-{
-    Mode = "schema_a", Width = 480, Height = 832,
-    AudioPath = "speech.wav", DryRun = true
-}, progress);
-Console.WriteLine(result.RawJson);   // 含 stages / todo
+## WebUI JSON API
 
-// M2：CUDA 构建上可用原生 UMT5 编码器（CPU fallback 返回 UNSUPPORTED）
-float[] cond = rt.EncodeText(
-    "C:/AI_Models/LongCat/text_encoders/umt5_xxl_int8_convrot.safetensors",
-    "a smiling woman in a red dress", maxLen: 512);   // [512,4096]
-```
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/health`, `/api/config`, `/api/status` | Health, build/CUDA capabilities, device & discovered models |
+| `POST` | `/api/generate` | Enqueue generation job (returns `202 Accepted` + `JobView`) |
+| `GET` | `/api/jobs`, `/api/jobs/{id}` | Job list / live progress, phase, and logs |
+| `POST` | `/api/jobs/{id}/cancel` | Cooperatively cancel queued or running job |
+| `GET` | `/api/history` | Recent job history (up to 60 items) |
+| `POST` | `/api/upload` | Upload image, audio, mask, base video, or `face_cache.bin` (≤512 MB) |
+| `POST` | `/api/media/probe` | FFprobe media metadata |
+| `POST` | `/api/tensor/info` | Inspect safetensors header & verify ConvRot tensor load |
+| `POST` | `/api/text/encode`, `/api/text/selftest` | Native UMT5-XXL encoding and numeric alignment self-test |
 
-原生库查找顺序：`LCATRT_NATIVE_DIR` → 程序目录 → `runtimes/<rid>/native/` →
-上级 `dist/<rid>/` → CWD → 系统加载器。
+---
 
-## 验证记录
+## Repository Structure
 
-- Windows（MinGW-w64 + Ninja）：`lcatrt.dll` / smoke `ALL PASS`
-- Linux（WSL Debian + gcc）：`liblcatrt.so` / smoke `ALL PASS`
-- Windows CUDA 构建（MSVC + nvcc 13.3，SM89）：`lcatrt.dll` / smoke `ALL PASS`；
-  `lcat_cuda_test` 全部 GPU↔CPU 对齐通过（最大误差 2.86e-06）
-- CPU fallback 构建：`lcat_ops_test` ALL PASS；`lcat_cuda_test` SKIP（明确报告 CUDA 未编译）
-- .NET：`dotnet build` 0 warning / 0 error；`LongCatSmoke` `DOTNET SMOKE ALL PASS`
-  （含 P/Invoke 进度回调、`cuda_info`、诚实 TODO）
-- WebUI：`/`、`/app.css` 200；`/api/config`、`/api/status` 正常；
-  POST `/api/generate` → 作业完成 → 阶段计划/日志/历史全部正确
-- M2：`lcat_tokenizer_test` ALL PASS（token ID 与 SentencePiece 参考一致）；
-  `lcat_umt5_test` 真实权重 ALL PASS（设备端流式权重路径 5.17 s，
-  形状/有限性/padding 检查；G8 优化细节见 `docs/RELEASE_NOTES.md`）；
-  逐层与 ComfyUI 对齐详见 `docs/ROADMAP.md`（完整 24 层数值尚未收敛）
-- 四模式真实出片：`scripts\test-all-modes.cmd`（CUDA 构建）逐模式校验 H.264/AAC、
-  帧数/时长；独立的 `lcat_k5_test`（模式 1/2/3）与 `lcat_l5c_mp4_test`（模式 4）
-  亦为 ALL PASS。完整数据与已知缺口见 `docs/RELEASE_NOTES.md`
+| Path | Description |
+|---|---|
+| `include/lcatrt.h` | Stable C11 ABI (`LCATRT_ABI_VERSION = 1`) |
+| `src/` | Runtime entry point, model discovery, device probe, FFmpeg media pipeline |
+| `native/engine/` | CUDA kernels (SM89 FA2, Sol-Attn), DiT, UMT5, Whisper, Wan2.1 VAE, RealESRGAN, MuseTalk |
+| `native/tests/` | 34+ native alignment, unit, benchmark, and end-to-end MP4 tests |
+| `dotnet/src/LongCatNetRuntime/` | `.NET 8` P/Invoke SDK & NuGet package definition |
+| `dotnet/src/LongCatNetRuntime.WebUI/` | ASP.NET Core WebUI with automatic EN/ZH i18n |
+| `scripts/` | Windows (`cmd`) & Linux (`sh`) build, test, and run scripts |
+| `docs/` | Parity audit ([PARITY.md](docs/PARITY.md)), [ROADMAP.md](docs/ROADMAP.md), [MANUAL_TEST.md](docs/MANUAL_TEST.md), [RELEASE_NOTES.md](docs/RELEASE_NOTES.md) |
+| `.github/workflows/publish-nuget.yml` | Cross-platform native build + NuGet Trusted Publishing (OIDC) workflow |
 
-## 许可与来源
+---
 
-- 本项目代码：Apache-2.0
-- `native/third_party/cJSON.c/.h`：MIT（来自 h3-dotnet-runtime 的 vendored 副本）
-- 架构参考：`h3-dotnet-runtime`；功能参考：`ComfyUI_LongCat-Video-Avatar`
-- 模型权重不在仓库中，遵循各自上游许可
+## NuGet Publishing (Trusted Publishing / OIDC)
+
+`LongCatNetRuntime` is published to NuGet.org via GitHub Actions **Trusted Publishing** (`.github/workflows/publish-nuget.yml`) using `NuGet/login@v1` — no long-lived API keys stored in GitHub Secrets.
+
+1. On [nuget.org](https://www.nuget.org) → **Trusted Publishing**, add a policy with:
+   - **Repository Owner**: `dongfangzhizhu`
+   - **Repository Name**: `LongCatNative`
+   - **Workflow File Name**: `publish-nuget.yml`
+2. (Optional) If your NuGet.org username differs from `dongfangzhizhu`, set the repository variable `NUGET_USER` in GitHub Settings → Actions → Variables.
+3. Push a version tag (`git tag v0.1.0 && git push origin v0.1.0`), publish a GitHub Release, or trigger the workflow manually via `workflow_dispatch`.
+
+---
+
+## License & Acknowledgements
+
+- Project source code: **Apache-2.0** ([LICENSE](LICENSE))
+- Third-party notices: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (`cJSON` MIT, ConvRot Hadamard dequantization)
+- Functional reference: `ComfyUI_LongCat-Video-Avatar`
+- Model weights are not bundled and remain governed by their upstream licenses.

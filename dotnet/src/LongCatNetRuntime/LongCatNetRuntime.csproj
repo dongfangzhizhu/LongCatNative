@@ -8,20 +8,31 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <LangVersion>latest</LangVersion>
+
+    <!-- NuGet Package Metadata -->
     <PackageId>LongCatNetRuntime</PackageId>
     <Version>0.1.0</Version>
-    <Authors>LongCatNative</Authors>
-    <Description>Python-free .NET P/Invoke wrapper for the LongCat 1.6 Avatar native runtime (lcatrt).</Description>
+    <Authors>dongfangzhizhu</Authors>
+    <Company>LongCatNative</Company>
+    <Description>Python-free .NET 8 P/Invoke runtime for the LongCat 1.6 Video Avatar pipeline (lcatrt): SM89 FlashAttention-2, Sol-Attn, UMT5-XXL, Whisper large-v3, Wan2.1 VAE, RealESRGAN x2, and MuseTalk 1.5.</Description>
+    <PackageTags>longcat;avatar;video;digitalhuman;cuda;ai;native;pinvoke;dotnet;musetalk;realesrgan</PackageTags>
+    <PackageProjectUrl>https://github.com/dongfangzhizhu/LongCatNative</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/dongfangzhizhu/LongCatNative.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <PackageReadmeFile>PACKAGE.md</PackageReadmeFile>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
     <PackageOutputPath>$(MSBuildThisFileDirectory)..\..\..\dist\nuget</PackageOutputPath>
   </PropertyGroup>
 
   <ItemGroup>
     <None Include="PACKAGE.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\..\LICENSE" Pack="true" PackagePath="\" Visible="false" Condition="Exists('..\..\..\LICENSE')" />
     <None Include="..\..\..\include\lcatrt.h" Pack="true" PackagePath="build\native\include\lcatrt.h" Visible="false" />
     <None Include="..\..\..\dist\win-x64\lcatrt.dll" Pack="true" PackagePath="runtimes\win-x64\native\lcatrt.dll" Visible="false" Condition="Exists('..\..\..\dist\win-x64\lcatrt.dll')" />
     <None Include="..\..\..\dist\linux-x64\liblcatrt.so" Pack="true" PackagePath="runtimes\linux-x64\native\liblcatrt.so" Visible="false" Condition="Exists('..\..\..\dist\linux-x64\liblcatrt.so')" />

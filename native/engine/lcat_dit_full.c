@@ -20,6 +20,16 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #define LCAT_DIT_EPS 1e-6f
 #define LCAT_DEFAULT_FFN_CHUNK 8192
 
@@ -51,9 +61,17 @@ static double g_dit_audio_ms = 0.0;
 static int dit_dev_enabled(void);    /* defined below the weight-pool helpers */
 
 static double dit_now_ms(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
     struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+#endif
 }
 
 static void failf(char *error, size_t size, const char *fmt, ...) {

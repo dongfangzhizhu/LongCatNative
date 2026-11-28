@@ -5,6 +5,8 @@
 
 #ifdef _WIN32
 #  include <windows.h>
+#else
+#  include <sys/wait.h>
 #endif
 
 char *lcat_strdup(const char *s) {

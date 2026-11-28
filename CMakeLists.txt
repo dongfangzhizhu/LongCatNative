@@ -115,6 +115,10 @@ else()
         target_link_libraries(lcat_engine PUBLIC Threads::Threads)
     endif()
 endif()
+if(NOT WIN32)
+    target_compile_definitions(lcat_engine PRIVATE _GNU_SOURCE)
+    target_link_libraries(lcat_engine PUBLIC m)
+endif()
 
 # --- C ABI shared library --------------------------------------------------
 set(LCAT_SOURCES

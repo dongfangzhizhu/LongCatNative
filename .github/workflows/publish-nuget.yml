@@ -29,16 +29,29 @@ jobs:
       - name: Configure & build lcatrt.dll
         shell: pwsh
         run: |
-          cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DLCAT_ENABLE_CUDA=OFF
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:CMAKE_GENERATOR -ErrorAction SilentlyContinue
+
+          cmake --version
+          cmake -S . -B build-win -A x64 -DLCAT_ENABLE_CUDA=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+
           cmake --build build-win --config Release --target lcatrt lcatrt_smoke --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed with exit code $LASTEXITCODE" }
+
           New-Item -ItemType Directory -Force -Path staging/win-x64 | Out-Null
           $dll = Get-ChildItem -Path build-win -Recurse -Filter lcatrt.dll | Select-Object -First 1
           $smoke = Get-ChildItem -Path build-win -Recurse -Filter lcatrt_smoke.exe | Select-Object -First 1
-          if (-not $dll) { throw "lcatrt.dll not found" }
+          if (-not $dll) { throw "lcatrt.dll not found under build-win" }
+          if (-not $smoke) { throw "lcatrt_smoke.exe not found under build-win" }
+
           Copy-Item $dll.FullName staging/win-x64/lcatrt.dll
-          if ($smoke) {
-            Push-Location $smoke.DirectoryName
+          Push-Location $smoke.DirectoryName
+          try {
             & $smoke.FullName
+            if ($LASTEXITCODE -ne 0) { throw "lcatrt_smoke.exe failed with exit code $LASTEXITCODE" }
+          } finally {
             Pop-Location
           }
 
@@ -61,6 +74,8 @@ jobs:
 
       - name: Configure & build liblcatrt.so
         run: |
+          set -euo pipefail
+          cmake --version
           cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DLCAT_ENABLE_CUDA=OFF
           cmake --build build-linux --target lcatrt lcatrt_smoke --parallel "$(nproc)"
           LD_LIBRARY_PATH="$PWD/build-linux/bin" ./build-linux/bin/lcatrt_smoke
@@ -110,6 +125,7 @@ jobs:
         id: ver
         shell: bash
         run: |
+          set -euo pipefail
           VERSION="${{ inputs.version }}"
           if [ -z "$VERSION" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
@@ -117,21 +133,44 @@ jobs:
           if [ -z "$VERSION" ]; then
             VERSION="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' dotnet/src/LongCatNetRuntime/LongCatNetRuntime.csproj | head -n1)"
           fi
+          VERSION="$(printf '%s' "$VERSION" | tr -d '\r' | xargs)"
+          if [ -z "$VERSION" ]; then
+            echo "Failed to resolve package version" >&2
+            exit 1
+          fi
           echo "Resolved PackageVersion=$VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Verify native artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/win-x64/lcatrt.dll || { echo "Missing dist/win-x64/lcatrt.dll" >&2; exit 1; }
+          test -s dist/linux-x64/liblcatrt.so || { echo "Missing dist/linux-x64/liblcatrt.so" >&2; exit 1; }
+          ls -lh dist/win-x64/lcatrt.dll dist/linux-x64/liblcatrt.so
 
       - name: Build solution
         run: dotnet build dotnet/LongCatNative.sln -c Release
 
       - name: Pack LongCatNetRuntime NuGet package
+        shell: bash
         run: |
+          set -euo pipefail
           dotnet pack dotnet/src/LongCatNetRuntime/LongCatNetRuntime.csproj \
             -c Release \
             -p:PackageVersion="${{ steps.ver.outputs.version }}" \
             -p:Version="${{ steps.ver.outputs.version }}" \
             -o ./nupkgs
           ls -la ./nupkgs
-          unzip -l ./nupkgs/*.nupkg
+          NUPKG=(./nupkgs/*.nupkg)
+          if command -v unzip >/dev/null 2>&1; then
+            LISTING="$(unzip -l "${NUPKG[0]}")"
+          else
+            LISTING="$(python3 -m zipfile -l "${NUPKG[0]}")"
+          fi
+          printf '%s\n' "$LISTING"
+          printf '%s\n' "$LISTING" | grep -q 'runtimes/win-x64/native/lcatrt.dll' || { echo "lcatrt.dll missing from nupkg" >&2; exit 1; }
+          printf '%s\n' "$LISTING" | grep -q 'runtimes/linux-x64/native/liblcatrt.so' || { echo "liblcatrt.so missing from nupkg" >&2; exit 1; }
 
       - name: Upload NuGet package artifacts
         uses: actions/upload-artifact@v4

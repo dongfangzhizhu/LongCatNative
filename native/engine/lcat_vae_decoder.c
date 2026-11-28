@@ -18,6 +18,16 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #define VAE_RES_BLOCKS 3
 #define VAE_UP_BLOCKS 4
 
@@ -64,9 +74,17 @@ static int g_vae_stream_step = 8;       /* cache makes the chunk size free */
 static int g_vae_stream_dev = 1;        /* M8m: whole streaming resblock on device */
 
 static double vae_now_ms(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
     struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+#endif
 }
 
 static void vae_prof_mark(const char *label, double *since) {

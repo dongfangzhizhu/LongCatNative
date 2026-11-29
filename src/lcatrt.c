@@ -1756,6 +1756,12 @@ static void gen_run(gen_job *job) {
     job->phases = NULL;
     cJSON_Delete(job->vram_plan);
     job->vram_plan = NULL;
+
+    /* M0/A4: allocation accounting is only useful if it lands where the
+     * benchmark can read it, i.e. at the end of a real generation rather than
+     * only from a unit test.  Gated by LCAT_ALLOC_STAT, so it is free when the
+     * env var is unset (and a no-op in CPU-only builds). */
+    lcat_cuda_alloc_stat_dump();
 }
 
 #ifdef _WIN32

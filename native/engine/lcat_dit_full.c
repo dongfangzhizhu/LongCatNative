@@ -224,6 +224,40 @@ static const char *const lcat_devw_names[LCAT_DIT_DEVW_COUNT] = {
     "audio_cross_attn.proj.weight", "audio_modulation.1.weight"
 };
 
+/* M1/A3: analytic per-block device working set.
+ *
+ * The three device chains (self-attention, FFN, cross-attention) run one
+ * after another and release their scratch in between, so the pool's live peak
+ * is the largest chain rather than their sum.  The sizes mirror the
+ * allocations in self_attn_dev / ffn_dev_run_normed / cross_attn_dev, plus the
+ * sol path's d_qpad/d_sol pair.  Used for two decisions that must agree: how
+ * much idle scratch the pool may keep, and how much VRAM the I8 residency
+ * budget must leave free.  Guessing either one wrong is what makes a 24 GB
+ * card page and every kernel 10x slower. */
+static size_t dit_act_peak_estimate(int64_t rows, int64_t cond_kv,
+                                    int64_t ffn, int chunk) {
+    if (rows <= 0) return 0;
+    const size_t D = LCAT_DIT_DIM, f32 = sizeof(float);
+    const int64_t blk = (chunk > 0 && chunk < rows) ? chunk : rows;
+    size_t self_ = (size_t)rows * D * f32 * 7            /* x,nm,q,k,v,att,o */
+                 + (size_t)(rows + cond_kv) * D * f32 * 2 /* kall,vall */
+                 + (size_t)rows * D * 2                   /* bf16 scratch */
+                 + (size_t)rows * D * f32 * 2;            /* sol qpad/sol */
+    size_t ffnc = (size_t)rows * D * f32                 /* nm (+x when owned) */
+                + (size_t)blk * (size_t)ffn * f32 * 3     /* h1,h3,g */
+                + (size_t)blk * D * f32                   /* f */
+                + (size_t)blk * (size_t)ffn * 2;          /* bf16 scratch */
+    size_t cross = (size_t)rows * D * f32 * 6            /* fn,cq,qn,att,o,x */
+                 + (size_t)rows * D * 2;
+    size_t peak = self_ > ffnc ? self_ : ffnc;
+    if (cross > peak) peak = cross;
+    return peak;
+}
+
+/* Set per forward so dev_resident_init can size the I8 residency budget
+ * against the activation working set instead of a fixed 8 GB guess. */
+static size_t g_dit_res_margin = 0;
+
 static void dev_weights_slots(lcat_dev_weights *dw, void **slots[LCAT_DIT_DEVW_COUNT]) {
     slots[0] = &dw->sq; slots[1] = &dw->sk; slots[2] = &dw->sv; slots[3] = &dw->so;
     slots[4] = &dw->cq; slots[5] = &dw->ck; slots[6] = &dw->cv; slots[7] = &dw->co;
@@ -438,13 +472,30 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
         } else {
             uint64_t margin = 8000ULL * 1024ULL * 1024ULL;
             const char *me = getenv("LCAT_DIT_WRES_MARGIN_MB");
+            if (g_dit_res_margin) margin = (uint64_t)g_dit_res_margin;
             if (me && *me) {
                 long v = strtol(me, NULL, 10);
                 if (v >= 0) margin = (uint64_t)v * 1024ULL * 1024ULL;
             }
-            uint64_t fb = 0;
-            if (!lcat_cuda_mem_info(&fb, NULL)) { free(per_layer); return 1; }
-            uint64_t budget = fb > margin ? fb - margin : 0, acc = 0;
+            uint64_t fb = 0, tb = 0;
+            if (!lcat_cuda_mem_info(&fb, &tb)) { free(per_layer); return 1; }
+            uint64_t budget = fb > margin ? fb - margin : 0;
+            /* M1/A3: "whatever is free" is the wrong budget.  Measured on a
+             * 24 GB card: 16 or 24 resident layers run at 295-307 ms/layer,
+             * 32 layers collapse to 6.6 s/layer and 48 to 8.6 s/layer, because
+             * the driver starts paging once the process' committed VRAM gets
+             * close to the device limit.  The cliff is at ~15 GB live, not at
+             * "free VRAM = 0".  So cap the whole live set (residency + the
+             * activation margin) at 60% of the card and let the streaming path
+             * handle the rest -- it only costs ~50 ms/layer. */
+            uint64_t ceiling = tb ? (uint64_t)((double)tb * 0.60) : 0;
+            if (ceiling > margin) {
+                uint64_t by_ceiling = ceiling - margin;
+                if (by_ceiling < budget) budget = by_ceiling;
+            } else {
+                budget = 0;
+            }
+            uint64_t acc = 0;
             want = 0;
             for (int layer = 0; layer < num_layers; ++layer) {
                 if (acc + per_layer[layer] > budget) break;
@@ -634,6 +685,7 @@ typedef struct {
 static dit_persistent_cache g_dit_cache = {0};
 
 void lcat_dit_release_cache(void) {
+    lcat_cuda_pool_leave_sampling();
     if (g_dit_cache.valid) {
         dev_wpool_free(&g_dit_cache.wpool);
         lcat_st_close(&g_dit_cache.h);
@@ -2459,6 +2511,21 @@ int lcat_dit_forward(const char *model_path,
         failf(error, error_size, "dit_forward: expect context [ctx,4096]"); return 0;
     }
 
+    /* M1/A1+A3: every forward runs ~25 device scratch allocations of 0.1-1.2 GB.
+     * Entering sampling mode here keeps that working set warm for the whole
+     * step loop (lcat_dit_release_cache switches it back), and the same
+     * estimate tells the I8 residency budget how much VRAM must stay free. */
+    {
+        size_t act_peak = dit_act_peak_estimate(noise_len, cond_len,
+                                                LCAT_DIT_FFN, ffn_chunk);
+        if (act_peak) {
+            /* +2 GB: the F32 cond cache and the bf16 weight staging pool both
+             * live outside the activation estimate but inside the same card. */
+            g_dit_res_margin = act_peak + 2048ULL * 1024ULL * 1024ULL;
+            lcat_cuda_pool_enter_sampling(act_peak);
+        }
+    }
+
     /* ---- H4 audio conditioning ------------------------------------------ */
     if (opts && opts->speaker_masks) {
         if (speakers <= 0) {
@@ -2812,9 +2879,12 @@ int lcat_dit_forward(const char *model_path,
                 fprintf(stderr,
                         "          self %8.1f  cross %8.1f  ffn %8.1f  "
                         "audio %8.1f  cond %8.1f\n"
-                        "          mod  %8.1f  norm %8.1f  kv %8.1f  other %8.1f\n",
+                        "          mod  %8.1f  norm %8.1f  kv %8.1f  other %8.1f"
+                        "  pool %llu/%llu MB\n",
                         selfm, crossm, ffnm, audiom, condm,
-                        modm, normm, kvm, other);
+                        modm, normm, kvm, other,
+                        (unsigned long long)(lcat_cuda_pool_live_bytes() >> 20),
+                        (unsigned long long)(lcat_cuda_pool_sampling_peak() >> 20));
                 lcat_cuda_xfer_stat_dump("layer");
             }
             fflush(stderr);

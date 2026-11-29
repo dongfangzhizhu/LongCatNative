@@ -4600,8 +4600,15 @@ static long g_alloc_calls = 0, g_free_calls = 0;
 static long g_pool_hits = 0, g_pool_misses = 0;
 static long g_pool_recycles = 0, g_pool_unknown_frees = 0, g_pool_double_frees = 0;
 static long g_pool_oom_purges = 0, g_pool_oom_retries = 0, g_pool_purged = 0;
+static long g_pool_oom_reclaims = 0, g_pool_reclaimed_blocks = 0;
 static long g_pool_cap_frees = 0;
 static size_t g_pool_idle_bytes = 0, g_pool_cap_bytes = 0;
+/* Live/peak bytes of the pooled scratch set.  M1 (route A) drives
+ * cudaMalloc-per-sample to zero, so these two numbers are the direct
+ * before/after signal: peak tells us how big the persistent workspace has to
+ * be, live-at-dump tells us whether anything leaked. */
+static size_t g_pool_live_bytes = 0, g_pool_peak_live_bytes = 0;
+static size_t g_pool_sampling_peak_live = 0;
 static int g_pool_cap_init = 0;
 
 static int g_dev_pool = -1;
@@ -4659,11 +4666,147 @@ static size_t dev_pool_cap_bytes_get(void) {
     return g_pool_cap_bytes;
 }
 
+/* M1/A1: sampling-phase idle cap.
+ *
+ * Outside sampling the 4 GB default cap is a reasonable way to keep scratch
+ * from accumulating.  Inside the sampling loop it is actively harmful: a
+ * single DiT block allocates ~6 GB of activations in two phases (FFN first,
+ * then self-attention), so an idle cap below that peak makes the pool free
+ * the FFN buffers right before attention asks for the same bytes again.  That
+ * is a cudaFree/cudaMalloc pair per layer per step, and every one of them is
+ * an implicit device-wide sync.
+ *
+ * So at the first forward we size the cap from the VRAM that is actually
+ * free (minus a reserve for the kernels' own scratch), which is large enough
+ * to hold the whole per-layer working set and never triggers a free in steady
+ * state.  LCAT_DEV_POOL_CAP_MB still overrides, 0 means unlimited. */
+static int g_pool_sampling = 0;
+static size_t g_pool_sampling_cap = 0;
+static int g_pool_sampling_cap_init = 0;
+
+static size_t dev_pool_sampling_cap(void) {
+    if (g_pool_sampling_cap_init) return g_pool_sampling_cap;
+    g_pool_sampling_cap_init = 1;
+    const char *e = getenv("LCAT_DEV_POOL_CAP_MB");
+    if (e && *e) {
+        unsigned long long mb = strtoull(e, NULL, 10);
+        g_pool_sampling_cap = mb ? (size_t)(mb * 1024ULL * 1024ULL) : (size_t)-1;
+        return g_pool_sampling_cap;
+    }
+    size_t reserve = 1536ULL * 1024ULL * 1024ULL;
+    const char *re = getenv("LCAT_POOL_RESERVE_MB");
+    if (re && *re) {
+        long v = strtol(re, NULL, 10);
+        if (v >= 0) reserve = (size_t)v * 1024ULL * 1024ULL;
+    }
+    size_t fb = 0, tb = 0;
+    if (!lcat_cuda_mem_info(&fb, &tb) || !fb) {
+        g_pool_sampling_cap = (size_t)-1;   /* unknown: never free */
+        return g_pool_sampling_cap;
+    }
+    g_pool_sampling_cap = fb > reserve ? fb - reserve : fb / 2;
+    if (getenv("LCAT_ALLOC_STAT"))
+        fprintf(stderr, "alloc-pool: sampling cap %llu MB (free %llu MB, reserve %llu MB)\n",
+                (unsigned long long)(g_pool_sampling_cap / (1024ULL * 1024ULL)),
+                (unsigned long long)(fb / (1024ULL * 1024ULL)),
+                (unsigned long long)(reserve / (1024ULL * 1024ULL)));
+    return g_pool_sampling_cap;
+}
+
+void lcat_cuda_pool_enter_sampling(size_t act_hint_bytes) {
+    if (!dev_pool_enabled()) return;
+    g_pool_sampling = 1;
+    if (!g_pool_sampling_cap_init) {
+        /* Bound the warm set by the working set the caller expects, not by
+         * "all free VRAM".  A permissive cap looks harmless but lets the pool
+         * hoard one idle block per distinct size across FFN / attention /
+         * cross / VAE phases, which on a 24 GB card is enough to push the
+         * driver into paging and make every kernel 10x slower. */
+        const char *e = getenv("LCAT_DEV_POOL_CAP_MB");
+        if ((!e || !*e) && act_hint_bytes) {
+            size_t slack = 2048ULL * 1024ULL * 1024ULL;
+            size_t want = act_hint_bytes + slack;
+            size_t reserve = 1536ULL * 1024ULL * 1024ULL;
+            const char *re = getenv("LCAT_POOL_RESERVE_MB");
+            if (re && *re) {
+                long v = strtol(re, NULL, 10);
+                if (v >= 0) reserve = (size_t)v * 1024ULL * 1024ULL;
+            }
+            size_t fb = 0, tb = 0;
+            if (lcat_cuda_mem_info(&fb, &tb) && fb > reserve) {
+                size_t ceiling = fb - reserve;
+                if (want > ceiling) want = ceiling;
+            }
+            if (want < (1024ULL * 1024ULL * 1024ULL))
+                want = 1024ULL * 1024ULL * 1024ULL;
+            g_pool_sampling_cap = want;
+            g_pool_sampling_cap_init = 1;
+            if (getenv("LCAT_ALLOC_STAT"))
+                fprintf(stderr, "alloc-pool: sampling cap %llu MB (hint %llu MB)\n",
+                        (unsigned long long)(want / (1024ULL * 1024ULL)),
+                        (unsigned long long)(act_hint_bytes / (1024ULL * 1024ULL)));
+            return;
+        }
+        (void)dev_pool_sampling_cap();
+    }
+}
+
+void lcat_cuda_pool_leave_sampling(void) {
+    if (g_pool_sampling && getenv("LCAT_ALLOC_STAT"))
+        fprintf(stderr, "alloc-pool: sampling done, peak live %llu MB, idle %llu MB\n",
+                (unsigned long long)(g_pool_sampling_peak_live / (1024ULL * 1024ULL)),
+                (unsigned long long)(g_pool_idle_bytes / (1024ULL * 1024ULL)));
+    g_pool_sampling = 0;
+}
+
+size_t lcat_cuda_pool_sampling_peak(void) { return g_pool_sampling_peak_live; }
+
+size_t lcat_cuda_pool_live_bytes(void) { return g_pool_live_bytes; }
+
 /* WDDM can page out device allocations when resident weights, the cond cache
  * and pooled scratch collectively exceed VRAM.  Keeping only a bounded amount
  * of idle scratch avoids that cliff while still recycling the hot per-layer
  * buffers. */
 static void dev_pool_enforce_cap(void) {
+    if (g_pool_sampling) {
+        /* Sampling: hold on to idle scratch only while the card can spare it.
+         * A fixed idle cap cannot know that the I8 residency, the cond cache
+         * and the activation set have already consumed the card, so on a 24 GB
+         * GPU it happily kept 8 GB idle on top of 20 GB live and pushed the
+         * driver into paging.  Asking cudaMemGetInfo on each free is cheap and
+         * makes the decision on the only number that matters. */
+        size_t reserve = 2560ULL * 1024ULL * 1024ULL;
+        const char *re = getenv("LCAT_POOL_RESERVE_MB");
+        if (re && *re) {
+            long v = strtol(re, NULL, 10);
+            if (v >= 0) reserve = (size_t)v * 1024ULL * 1024ULL;
+        }
+        size_t fb = 0, tb = 0;
+        int under_pressure = lcat_cuda_mem_info(&fb, &tb) && fb < reserve;
+        size_t cap = g_pool_sampling_cap;
+        if (!under_pressure && (cap == (size_t)-1 || g_pool_idle_bytes <= cap))
+            return;
+        while (g_pool_idle_bytes > 0) {
+            if (!under_pressure && g_pool_idle_bytes <= cap) break;
+            size_t best = g_dev_pool_count, i;
+            for (i = 0; i < g_dev_pool_count; ++i) {
+                if (g_dev_pool_blocks[i].in_use || !g_dev_pool_blocks[i].ptr) continue;
+                if (best == g_dev_pool_count ||
+                    g_dev_pool_blocks[i].bytes > g_dev_pool_blocks[best].bytes)
+                    best = i;
+            }
+            if (best == g_dev_pool_count) break;
+            dev_free_raw(g_dev_pool_blocks[best].ptr);
+            g_pool_idle_bytes -= g_dev_pool_blocks[best].bytes;
+            g_dev_pool_blocks[best].ptr = NULL;
+            g_dev_pool_blocks[best].bytes = 0;
+            g_pool_cap_frees++;
+            if (under_pressure) {
+                if (lcat_cuda_mem_info(&fb, &tb) && fb >= reserve) break;
+            }
+        }
+        return;
+    }
     size_t cap = dev_pool_cap_bytes_get();
     if (cap == (size_t)-1) return;
     while (g_pool_idle_bytes > cap) {
@@ -4697,6 +4840,36 @@ static void dev_pool_purge_free(void) {
     }
 }
 
+/* M1/A1: reclaim only as much idle scratch as the failed request needs.
+ *
+ * The old OOM path purged *every* idle block and retried, which throws away
+ * the whole warm working set for one oversized request and guarantees that
+ * the next layer re-mallocs all of it.  Freeing the largest idle blocks one
+ * at a time keeps the rest of the set warm and usually needs a single block. */
+static int dev_pool_reclaim_idle(size_t need) {
+    size_t freed = 0;
+    int rounds = 0;
+    while (freed < need) {
+        size_t best = g_dev_pool_count, i;
+        for (i = 0; i < g_dev_pool_count; ++i) {
+            if (g_dev_pool_blocks[i].in_use || !g_dev_pool_blocks[i].ptr) continue;
+            if (best == g_dev_pool_count ||
+                g_dev_pool_blocks[i].bytes > g_dev_pool_blocks[best].bytes)
+                best = i;
+        }
+        if (best == g_dev_pool_count) break;
+        freed += g_dev_pool_blocks[best].bytes;
+        dev_free_raw(g_dev_pool_blocks[best].ptr);
+        g_pool_idle_bytes -= g_dev_pool_blocks[best].bytes;
+        g_dev_pool_blocks[best].ptr = NULL;
+        g_dev_pool_blocks[best].bytes = 0;
+        g_pool_reclaimed_blocks++;
+        rounds++;
+    }
+    if (rounds) g_pool_oom_reclaims++;
+    return freed >= need;
+}
+
 static void *dev_alloc_impl(size_t bytes, const char *tag) {
     void *p = NULL;
     cudaError_t err;
@@ -4713,6 +4886,11 @@ static void *dev_alloc_impl(size_t bytes, const char *tag) {
         if (best < g_dev_pool_count) {
             g_dev_pool_blocks[best].in_use = 1;
             g_pool_idle_bytes -= g_dev_pool_blocks[best].bytes;
+            g_pool_live_bytes += g_dev_pool_blocks[best].bytes;
+            if (g_pool_live_bytes > g_pool_peak_live_bytes)
+                g_pool_peak_live_bytes = g_pool_live_bytes;
+            if (g_pool_sampling && g_pool_live_bytes > g_pool_sampling_peak_live)
+                g_pool_sampling_peak_live = g_pool_live_bytes;
             g_pool_hits++;
             return g_dev_pool_blocks[best].ptr;
         }
@@ -4721,9 +4899,19 @@ static void *dev_alloc_impl(size_t bytes, const char *tag) {
     double t0 = g_alloc_stat ? lcat_now_ms() : 0.0;
     err = cudaMalloc(&p, bytes);
     if (err != cudaSuccess && dev_pool_enabled()) {
-        dev_pool_purge_free();
-        err = cudaMalloc(&p, bytes);
-        if (err == cudaSuccess) g_pool_oom_retries++;
+        /* Drop a small buffer so cudaMalloc's own error state is cleared
+         * before we start reclaiming; then take back exactly what we need. */
+        cudaGetLastError();
+        if (dev_pool_reclaim_idle(bytes)) {
+            err = cudaMalloc(&p, bytes);
+            if (err == cudaSuccess) g_pool_oom_retries++;
+        }
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            dev_pool_purge_free();
+            err = cudaMalloc(&p, bytes);
+            if (err == cudaSuccess) g_pool_oom_retries++;
+        }
     }
     if (!set_cuda_error(tag, err)) return NULL;
     if (g_alloc_stat) { g_alloc_ms += lcat_now_ms() - t0; g_alloc_calls++; }
@@ -4741,8 +4929,13 @@ static void *dev_alloc_impl(size_t bytes, const char *tag) {
             if (g_dev_pool_blocks[i].ptr != p) continue;
             if (!g_dev_pool_blocks[i].in_use)
                 g_pool_idle_bytes -= g_dev_pool_blocks[i].bytes;
-            else
+            else {
                 g_pool_unknown_frees++;
+                if (g_pool_live_bytes >= g_dev_pool_blocks[i].bytes)
+                    g_pool_live_bytes -= g_dev_pool_blocks[i].bytes;
+                else
+                    g_pool_live_bytes = 0;
+            }
             g_dev_pool_blocks[i].ptr = NULL;
             g_dev_pool_blocks[i].bytes = 0;
             g_dev_pool_blocks[i].in_use = 0;
@@ -4751,6 +4944,11 @@ static void *dev_alloc_impl(size_t bytes, const char *tag) {
         g_dev_pool_blocks[g_dev_pool_count].bytes = bytes;
         g_dev_pool_blocks[g_dev_pool_count].in_use = 1;
         g_dev_pool_count++;
+        g_pool_live_bytes += bytes;
+        if (g_pool_live_bytes > g_pool_peak_live_bytes)
+            g_pool_peak_live_bytes = g_pool_live_bytes;
+        if (g_pool_sampling && g_pool_live_bytes > g_pool_sampling_peak_live)
+            g_pool_sampling_peak_live = g_pool_live_bytes;
         g_pool_misses++;
     }
     return p;
@@ -4770,6 +4968,10 @@ static void dev_free_impl(void *p) {
             }
             g_dev_pool_blocks[i].in_use = 0;
             g_pool_idle_bytes += g_dev_pool_blocks[i].bytes;
+            if (g_pool_live_bytes >= g_dev_pool_blocks[i].bytes)
+                g_pool_live_bytes -= g_dev_pool_blocks[i].bytes;
+            else
+                g_pool_live_bytes = 0;
             g_pool_recycles++;
             dev_pool_enforce_cap();
             return;
@@ -4797,17 +4999,26 @@ void lcat_cuda_dev_free(float *p) { dev_free_impl(p); }
 
 void lcat_cuda_alloc_stat_dump(void) {
     if (!getenv("LCAT_ALLOC_STAT")) return;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { free_b = total_b = 0; }
     fprintf(stderr,
             "alloc-stat malloc %.1f ms (%ld calls)  free %.1f ms (%ld calls)  "
             "pool hit %ld miss %ld recycle %ld unknown-free %ld double-free %ld  "
             "oom-purge %ld retry-ok %ld purged-blocks %ld  "
-            "cap-free %ld idle %llu MB\n",
+            "oom-reclaim %ld reclaimed-blocks %ld  "
+            "cap-free %ld idle %llu MB live %llu MB peak %llu MB  "
+            "dev used %llu MB / %llu MB\n",
             g_alloc_ms, g_alloc_calls, g_free_ms, g_free_calls,
             g_pool_hits, g_pool_misses, g_pool_recycles,
             g_pool_unknown_frees, g_pool_double_frees,
             g_pool_oom_purges, g_pool_oom_retries, g_pool_purged,
+            g_pool_oom_reclaims, g_pool_reclaimed_blocks,
             g_pool_cap_frees,
-            (unsigned long long)(g_pool_idle_bytes / (1024ULL * 1024ULL)));
+            (unsigned long long)(g_pool_idle_bytes / (1024ULL * 1024ULL)),
+            (unsigned long long)(g_pool_live_bytes / (1024ULL * 1024ULL)),
+            (unsigned long long)(g_pool_peak_live_bytes / (1024ULL * 1024ULL)),
+            (unsigned long long)((total_b - free_b) / (1024ULL * 1024ULL)),
+            (unsigned long long)(total_b / (1024ULL * 1024ULL)));
 }
 
 /* M8s: PCIe transfer accounting.

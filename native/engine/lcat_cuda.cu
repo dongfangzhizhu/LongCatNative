@@ -969,6 +969,19 @@ static int attn_tc_tile(void) {
     return v;
 }
 
+/* M7: widen packed bf16 to f32.  The cond K/V cache is stored in bf16 because
+ * the tensor-core GEMM rounds it to bf16 anyway; widening on the device keeps
+ * the upload at half the bytes without a host-side conversion pass. */
+__global__ void lcat_bf16_to_f32_kernel(const unsigned short *__restrict__ src,
+                                        float *__restrict__ dst, long n) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long)gridDim.x * blockDim.x) {
+        __nv_bfloat16 b;
+        memcpy(&b, src + i, sizeof(b));
+        dst[i] = __bfloat162float(b);
+    }
+}
+
 __global__ void lcat_attn_pack_bf16_kernel(const float *__restrict__ src,
                                            __nv_bfloat16 *__restrict__ dst,
                                            int seq, int heads, int dim) {
@@ -5104,9 +5117,17 @@ int lcat_cuda_dev_upload(float *dev, const float *host, size_t n) {
     return rc;
 }
 
+int lcat_cuda_bf16_to_f32_dev(const uint16_t *src, float *dst, size_t n) {
+    if (!src || !dst || !n) return set_error_msg("bf16_to_f32: bad arguments");
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_bf16_to_f32_kernel<<<blocks, 256>>>(
+        (const unsigned short *)src, dst, (long)n);
+    return set_cuda_error("bf16_to_f32_dev", cudaGetLastError());
+}
+
 int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes) {
-    if (!dev || !host || !bytes) return set_error_msg("dev_upload_bytes: bad arguments");
-    double t0 = xfer_now_ms();
+    if (!dev || !host || !bytes) return set_error_msg("dev_upload_bytes: bad arguments");    double t0 = xfer_now_ms();
     int rc = set_cuda_error("cudaMemcpy(dev_upload_bytes)",
                             cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice));
     xfer_account(bytes, xfer_now_ms() - t0);

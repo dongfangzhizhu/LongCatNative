@@ -142,16 +142,20 @@ int main(int argc, char **argv) {
     {
         const char *ce = getenv("H6_CACHE");
         if (ce && *ce && *ce != '0') {
+            /* H6_CACHE=bf16 exercises the packed cond K/V path (M7). */
+            const int bf16 = !strcmp(ce, "bf16");
             memset(&cond_cache, 0, sizeof(cond_cache));
-            if (!lcat_dit_cache_init(&cond_cache, layers,
-                                     TC_FRAMES * (LAT_H / 2) * (LAT_W / 2))) {
+            if (!lcat_dit_cache_init_dtype(&cond_cache, layers,
+                                           TC_FRAMES * (LAT_H / 2) * (LAT_W / 2),
+                                           bf16 ? LCAT_DIT_CACHE_BF16
+                                                : LCAT_DIT_CACHE_F32)) {
                 printf("FAIL cond_cache_init\n");
                 return 1;
             }
             opts.cond_cache = &cond_cache;
             cache_on = 1;
-            printf("  cond cache: on (%d layers x %d tokens)\n", layers,
-                   TC_FRAMES * (LAT_H / 2) * (LAT_W / 2));
+            printf("  cond cache: on (%d layers x %d tokens, %s)\n", layers,
+                   TC_FRAMES * (LAT_H / 2) * (LAT_W / 2), bf16 ? "bf16" : "f32");
         }
     }
 

@@ -65,6 +65,9 @@ void *lcat_cuda_dev_alloc_bytes(size_t n_bytes);
 void lcat_cuda_dev_free(float *p);
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);
 int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes);
+/* Widen packed bf16 to f32 on the device.  Used to consume the bf16 cond K/V
+ * cache without paying a host-side conversion pass. */
+int lcat_cuda_bf16_to_f32_dev(const uint16_t *src, float *dst, size_t n);
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n);
 int lcat_cuda_dev_copy(float *dst, const float *src, size_t n);
 /* M9: zero `n` device floats. */

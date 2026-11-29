@@ -593,6 +593,75 @@ cleanup:
     return ok;
 }
 
+/* M8t: B arrives as bf16 in [k,n] layout.  Everything else mirrors
+ * lcat_cuda_matmul_bf16; only the cast and half the upload disappear. */
+int lcat_cuda_matmul_bf16_bt(const lcat_f32_tensor *a, const uint16_t *b_bf16,
+                             int64_t k, int64_t n, lcat_f32_tensor *out) {
+    if (!a || !b_bf16 || !out || a->ndim != 2 || !a->data)
+        return set_error_msg("matmul_bf16_bt: invalid arguments");
+    const int64_t m = a->shape[0];
+    if (a->shape[1] != k || m <= 0 || k <= 0 || n <= 0)
+        return set_error_msg("matmul_bf16_bt: shape mismatch");
+    if (m > INT_MAX || n > INT_MAX || k > INT_MAX)
+        return set_error_msg("matmul_bf16_bt: dimension exceeds INT_MAX");
+    memset(out, 0, sizeof(*out));
+    const size_t elements = (size_t)m * (size_t)n;
+    int64_t shape[2] = { m, n };
+    if (!alloc_output(out, 2, shape, elements))
+        return set_error_msg("matmul_bf16_bt: output allocation failed");
+
+    const size_t a_elems = (size_t)m * (size_t)k, b_elems = (size_t)k * (size_t)n;
+    __nv_bfloat16 *d_ab = NULL, *d_bb = NULL;
+    float *d_stage = NULL, *d_c = NULL;
+    int ok = 0;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt a)",
+                        cudaMalloc((void **)&d_ab, a_elems * sizeof(*d_ab))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt b)",
+                        cudaMalloc((void **)&d_bb, b_elems * sizeof(*d_bb))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt stage)",
+                        cudaMalloc((void **)&d_stage, a_elems * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt c)",
+                        cudaMalloc((void **)&d_c, elements * sizeof(float))))
+        goto cleanup;
+    {
+        int blocks = (int)((a_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        if (!set_cuda_error("cudaMemcpy(matmul_bf16_bt stage)",
+                cudaMemcpy(d_stage, a->data, a_elems * sizeof(float),
+                           cudaMemcpyHostToDevice)))
+            goto cleanup;
+        lcat_f32_to_bf16_kernel<<<blocks, 256>>>(d_stage, d_ab, (int64_t)a_elems);
+    }
+    if (!set_cuda_error("cudaMemcpy(matmul_bf16_bt b)",
+            cudaMemcpy(d_bb, b_bf16, b_elems * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice)))
+        goto cleanup;
+    if (!finish_kernel()) goto cleanup;
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        goto cleanup;
+    {
+        const float alpha = 1.0f, beta = 0.0f;
+        if (!set_cublas_error("cublasGemmEx(matmul bf16 bt)",
+                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                             (int)n, (int)m, (int)k, &alpha,
+                             d_bb, CUDA_R_16BF, (int)n,
+                             d_ab, CUDA_R_16BF, (int)k,
+                             &beta, d_c, CUDA_R_32F, (int)n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+            goto cleanup;
+    }
+    if (!finish_kernel()) goto cleanup;
+    if (!download_output(d_c, out, elements)) goto cleanup;
+    ok = 1;
+cleanup:
+    if (!ok) lcat_f32_free(out);
+    cudaFree(d_ab); cudaFree(d_bb); cudaFree(d_stage); cudaFree(d_c);
+    return ok;
+}
+
 /* ------------------------------------------------------------------------ */
 /* RMS normalisation over the last dimension                                 */
 /* ------------------------------------------------------------------------ */

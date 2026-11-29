@@ -36,6 +36,14 @@ int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
  * peak at 165, and every DiT linear layer goes through this call. */
 int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                           lcat_f32_tensor *out);
+/* M8t: the same product, but B arrives already rounded to bf16 in the GEMM's
+ * [k,n] layout.  The DiT modulation projection is [2,512] x [512,24576] and its
+ * weight is identical for all 48 blocks on every sampling step, so the host
+ * F32->bf16 cast and the 50 MB F32 upload that lcat_cuda_matmul_bf16 performs
+ * per call are pure waste there: this variant moves 25 MB and no cast.
+ * `b_bf16` must hold k*n values. */
+int lcat_cuda_matmul_bf16_bt(const lcat_f32_tensor *a, const uint16_t *b_bf16,
+                             int64_t k, int64_t n, lcat_f32_tensor *out);
 
 /* ---- M8e: device-resident DiT ops -------------------------------------
  * The host-facing ops above upload their input and download their output, so

@@ -402,6 +402,13 @@ typedef struct {
     size_t q_cap, sc_cap;
     lcat_dev_weights weights;
     lcat_dev_resident resident;
+    /* M8t: host-side bf16 cache of blocks.N.modulation.1.weight, already in the
+     * GEMM's [512, 6*dim] layout.  The matrix is 50 MB of F32 per block and the
+     * same for every sampling step, so the per-step host transpose was ~17 ms x
+     * 48 layers x 16 forwards of pure repetition.  Host RAM only: it must not
+     * compete with the I8 residency for VRAM. */
+    uint16_t **mod_bf16;
+    int mod_n;
     int ready;
 } lcat_dev_wpool;
 
@@ -601,6 +608,10 @@ static void dev_wpool_free(lcat_dev_wpool *p) {
      * it; a bare cudaFree here would strand the pool's bookkeeping. */
     dev_weights_free_ex(&p->weights, 1);
     dev_resident_free(&p->resident);
+    if (p->mod_bf16) {
+        for (int i = 0; i < p->mod_n; ++i) free(p->mod_bf16[i]);
+        free(p->mod_bf16);
+    }
     lcat_cuda_dev_free((float *)p->d_q);
     lcat_cuda_dev_free(p->d_sc);
     memset(p, 0, sizeof(*p));
@@ -665,6 +676,15 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
         if (!bytes) goto fail;
         *slots[i] = lcat_cuda_dev_alloc_bytes(bytes);
         if (!*slots[i]) goto fail;
+    }
+    /* M8t: the modulation cache is host RAM and lazily filled, so a failure
+     * here only costs the optimisation, never correctness. */
+    {
+        const char *mc = getenv("LCAT_DIT_MODCACHE");
+        if (!mc || (strcmp(mc, "0") && strcmp(mc, "off"))) {
+            p->mod_bf16 = (uint16_t **)calloc((size_t)num_layers, sizeof(uint16_t *));
+            if (p->mod_bf16) p->mod_n = num_layers;
+        }
     }
     p->ready = 1;
     {
@@ -829,6 +849,23 @@ static int linear_fwd(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
     return ok;
 }
 
+/* M8t: linear_fwd against a weight that is already bf16 in [k,n] layout. */
+static int linear_fwd_bt(const lcat_f32_tensor *x, const uint16_t *w_bf16,
+                         int64_t k, int64_t n, const lcat_f32_tensor *b,
+                         lcat_f32_tensor *out, char *error, size_t size,
+                         const char *tag) {
+    lcat_f32_tensor mm = {0};
+    if (!lcat_cuda_matmul_bf16_bt(x, w_bf16, k, n, &mm)) {
+        failf(error, size, "%s: matmul: %s", tag, lcat_cuda_last_error());
+        return 0;
+    }
+    if (!b || !b->data) { *out = mm; return 1; }
+    int ok = lcat_cuda_add_bias_f32(&mm, b->data, out);
+    lcat_f32_free(&mm);
+    if (!ok) failf(error, size, "%s: bias: %s", tag, lcat_cuda_last_error());
+    return ok;
+}
+
 /* M8a: Linear plus ComfyUI's bypass LoRA delta.  `mod` selects the adapter
  * module for this projection; the modulation / patch / head projections have
  * no LoRA entry and keep calling linear_fwd directly. */
@@ -967,6 +1004,44 @@ static void cache_bf16_store(const float *src, uint16_t *dst, size_t n) {
 
 static void cache_bf16_load(const uint16_t *src, float *dst, size_t n) {
     for (size_t i = 0; i < n; ++i) dst[i] = bf16_bits_to_f32(src[i]);
+}
+
+/* M8t: blocks.N.modulation.1.weight is [6*dim, 512] of F32 and the modulation
+ * projection is [2,512] x [512,6*dim].  Every sampling step used to re-read it
+ * from the safetensors mapping and transpose it on the host (~17 ms per block),
+ * then upload 50 MB of F32 for the GEMM to cast straight back to bf16.  Both
+ * operands are constant across steps, so keep the transposed bf16 form and
+ * upload 25 MB with no cast.  The rounding is the same round-to-nearest-even
+ * that __float2bfloat16 performs in lcat_f32_to_bf16_kernel, so the GEMM sees
+ * bit-identical operands and the output does not move.
+ *
+ * Returns NULL when the cache is unavailable (disabled, OOM, or the tensor does
+ * not have the expected rank); the caller then falls back to load_f32. */
+static const uint16_t *mod_weight_bf16(const lcat_st_header *h,
+                                       lcat_dev_wpool *pool, int layer,
+                                       char *error, size_t size) {
+    if (!pool || !pool->mod_bf16 || layer < 0 || layer >= pool->mod_n)
+        return NULL;
+    if (pool->mod_bf16[layer]) return pool->mod_bf16[layer];
+    char name[256];
+    snprintf(name, sizeof(name), "blocks.%d.modulation.1.weight", layer);
+    char local[512];
+    lcat_f32_tensor raw = {0}, tr = {0};
+    if (!load_f32(h, name, &raw, local, sizeof(local), 0)) return NULL;
+    int ok = lcat_f32_transpose(&raw, &tr);
+    lcat_f32_free(&raw);
+    if (!ok || tr.ndim != 2 || tr.shape[0] != LCAT_DIT_ADALN) {
+        lcat_f32_free(&tr);
+        return NULL;
+    }
+    const size_t n = (size_t)tr.shape[0] * (size_t)tr.shape[1];
+    uint16_t *slot = (uint16_t *)malloc(n * sizeof(uint16_t));
+    if (!slot) { lcat_f32_free(&tr); return NULL; }
+    cache_bf16_store(tr.data, slot, n);
+    lcat_f32_free(&tr);
+    pool->mod_bf16[layer] = slot;
+    (void)error; (void)size;
+    return slot;
 }
 
 static void cache_quantize(const float *src, int rows, int dim, int dtype,
@@ -1946,7 +2021,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             int mask_speakers,
                             float sigma, const lcat_sol_attn_options *sol,
                             const lcat_lora_ctx *lora,
-                            const lcat_dev_wpool *wpool,
+                            lcat_dev_wpool *wpool,
                             lcat_dev_act *act_inout, int keep_after_block,
                             char *error, size_t size) {
     char prefix[64], name[256];
@@ -2038,7 +2113,11 @@ static int block_two_stream(const lcat_st_header *h, int layer,
 
     /* modulation(e): SiLU(e) -> Linear(512 -> 6*dim), e stacked [noise, cond] */
     double t_mod0 = g_dit_fine ? dit_now_ms() : 0.0;
-    LOAD("modulation.1.weight", modw, 1);
+    /* M8t: the weight is step-invariant, so take the cached bf16 [512,6*dim]
+     * copy when the pool has one and only fall back to the F32 read+transpose
+     * when it does not. */
+    const uint16_t *modw_bf = mod_weight_bf16(h, wpool, layer, error, size);
+    if (!modw_bf) LOAD("modulation.1.weight", modw, 1);
     LOAD("modulation.1.bias", modb, 0);
     ev.ndim = 2; ev.shape[0] = 2; ev.shape[1] = LCAT_DIT_ADALN;
     ev.data = (float *)malloc(sizeof(float) * 2 * LCAT_DIT_ADALN);
@@ -2050,7 +2129,12 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         failf(error, size, "L%d modulation silu: %s", layer, lcat_cuda_last_error());
         goto cleanup;
     }
-    if (!linear_fwd(&silu_e, &modw, &modb, &mod, error, size, "modulation")) goto cleanup;
+    if (modw_bf) {
+        if (!linear_fwd_bt(&silu_e, modw_bf, LCAT_DIT_ADALN, 6 * LCAT_DIT_DIM,
+                           &modb, &mod, error, size, "modulation")) goto cleanup;
+    } else if (!linear_fwd(&silu_e, &modw, &modb, &mod, error, size, "modulation")) {
+        goto cleanup;
+    }
     dump_dit("mod", &mod);
     lcat_f32_free(&ev); lcat_f32_free(&silu_e);
     if (mod.shape[0] != 2 || mod.shape[1] != 6 * LCAT_DIT_DIM) {
@@ -3270,8 +3354,14 @@ int lcat_dit_forward(const char *model_path,
         }
     }
     if (g_dit_prof) {
-        fprintf(stderr, "dit-prof head  %9.1f ms  total %9.1f ms\n",
-                dit_now_ms() - head_t0, dit_now_ms() - fwd_t0);
+        int modcached = 0;
+        if (wpool_p && wpool_p->mod_bf16)
+            for (int i = 0; i < wpool_p->mod_n; ++i)
+                if (wpool_p->mod_bf16[i]) ++modcached;
+        fprintf(stderr, "dit-prof head  %9.1f ms  total %9.1f ms  "
+                        "modcache %d/%d\n",
+                dit_now_ms() - head_t0, dit_now_ms() - fwd_t0,
+                modcached, wpool_p ? wpool_p->mod_n : 0);
         fflush(stderr);
     }
     lcat_f32_free(&hmw); lcat_f32_free(&hmb); lcat_f32_free(&hmod);

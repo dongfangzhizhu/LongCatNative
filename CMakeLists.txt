@@ -416,6 +416,12 @@ target_link_libraries(lcat_wdeq_bench PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_wdeq_bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M2-1 FFN device-chain breakdown (GEMM floor vs LoRA vs elementwise) ---
+add_executable(lcat_ffn_bench "${E}/native/tests/lcat_ffn_bench.c")
+target_link_libraries(lcat_ffn_bench PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_ffn_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- K4 FFmpeg H.264 MP4 writer test ---------------------------------------
 add_executable(lcat_k4_test "${E}/native/tests/lcat_k4_test.c")
 target_link_libraries(lcat_k4_test PRIVATE lcatrt)

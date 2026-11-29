@@ -1427,6 +1427,168 @@ done:
     return ok;
 }
 
+/* M2-2: the condition stream on the device.
+ *
+ * The cond stream was the last chain still running entirely on the host:
+ * layernorm, adaLN, four `linear_lora_fwd` calls, two rmsnorms, RoPE, two
+ * attention calls and a gated residual, each one a host-facing op with its own
+ * H2D, kernel, D2H and blocking sync.  At the real geometry that is
+ * 190-1120 ms per layer (cond 1560 tokens on segment 0, 7800 on segment 1),
+ * paid on the first step of every segment -- 48 layers x 2 segments, measured
+ * at ~68 s per 2-segment run, i.e. 10% of the whole job.  It also forced the
+ * *host* F32 copy of the self-attention weights to be materialised on those
+ * steps (`need_host_self`), another ~240 ms/layer, ~24 s per run, for weights
+ * nothing else consumes.
+ *
+ * The op sequence below is identical to the host path -- same matrices, same
+ * order, same F32 accumulation -- so the cached cond K/V stay bit-comparable;
+ * only the data path changes.  Two details keep it honest:
+ *
+ *   - the two reference/condition segments still attend separately, and the
+ *     o-projection is then done once over all rows: it is row-wise, so fusing
+ *     the two segments there is exact, not an approximation;
+ *   - the workspace is one pooled allocation sliced by hand, so the pool sees
+ *     a single block instead of six and the sampling-time cap is unaffected.
+ *
+ * Returns 0 (with the pool untouched) when the device weights or the RoPE
+ * table are unavailable, so the caller can fall back to the host path. */
+static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
+                         const float *d_pe_cond, int ref_len,
+                         const lcat_f32_tensor *qb, const lcat_f32_tensor *kb,
+                         const lcat_f32_tensor *vb, const lcat_f32_tensor *ob,
+                         const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
+                         float *const *m_cond,
+                         const lcat_lora_ctx *lora, int layer,
+                         const lcat_dev_weights *devw,
+                         lcat_dit_cond_cache *cache,
+                         char *error, size_t size) {
+    const int64_t rows = cond_len, D = LCAT_DIT_DIM;
+    const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    if (rows <= 0 || x_cond->shape[0] != rows || HD > 128) return 0;
+    if (!d_pe_cond || !devw || !devw->sq || !devw->sk || !devw->sv || !devw->so)
+        return 0;
+    if (!cache || !qb || !kb || !vb || !ob || !qn || !kn) return 0;
+
+    /* x | nm(+o) | q | k | v | att */
+    float *ws = lcat_cuda_dev_alloc((size_t)rows * D * 6);
+    void *scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    float *d_qb = lcat_cuda_dev_alloc((size_t)D);
+    float *d_kb = lcat_cuda_dev_alloc((size_t)D);
+    float *d_vb = lcat_cuda_dev_alloc((size_t)D);
+    float *d_ob = lcat_cuda_dev_alloc((size_t)D);
+    float *d_qnw = lcat_cuda_dev_alloc((size_t)HD);
+    float *d_knw = lcat_cuda_dev_alloc((size_t)HD);
+    float *d_m0 = lcat_cuda_dev_alloc((size_t)D);
+    float *d_m1 = lcat_cuda_dev_alloc((size_t)D);
+    float *d_gate = lcat_cuda_dev_alloc((size_t)D);
+    int ok = 0;
+
+    if (!ws || !scratch || !d_qb || !d_kb || !d_vb || !d_ob || !d_qnw ||
+        !d_knw || !d_m0 || !d_m1 || !d_gate) {
+        failf(error, size, "cond dev: device OOM");
+        goto done;
+    }
+    {
+        float *d_x = ws;
+        float *d_nm = ws + (size_t)rows * D;
+        float *d_q = ws + (size_t)rows * D * 2;
+        float *d_k = ws + (size_t)rows * D * 3;
+        float *d_v = ws + (size_t)rows * D * 4;
+        float *d_att = ws + (size_t)rows * D * 5;
+        if (!lcat_cuda_dev_upload(d_x, x_cond->data, (size_t)rows * D) ||
+            !lcat_cuda_dev_upload(d_m0, m_cond[0], (size_t)D) ||
+            !lcat_cuda_dev_upload(d_m1, m_cond[1], (size_t)D) ||
+            !lcat_cuda_dev_upload(d_gate, m_cond[2], (size_t)D) ||
+            !lcat_cuda_dev_upload(d_qb, qb->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_kb, kb->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_vb, vb->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_ob, ob->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_qnw, qn->data, (size_t)HD) ||
+            !lcat_cuda_dev_upload(d_knw, kn->data, (size_t)HD)) {
+            failf(error, size, "cond dev upload: %s", lcat_cuda_last_error());
+            goto done;
+        }
+        ok = lcat_cuda_dev_layernorm(d_x, NULL, NULL, rows, D, d_nm) &&
+             lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
+             lcat_cuda_dev_linear_wbf16(d_nm, rows, D, devw->sq, D, d_qb, d_q, scratch) &&
+             lcat_cuda_dev_linear_wbf16(d_nm, rows, D, devw->sk, D, d_kb, d_k, scratch) &&
+             lcat_cuda_dev_linear_wbf16(d_nm, rows, D, devw->sv, D, d_vb, d_v, scratch);
+        if (ok && lora && lora->active >= 0) {
+            ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                                     d_nm, rows, d_q, error, size) &&
+                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_K,
+                                     d_nm, rows, d_k, error, size) &&
+                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_V,
+                                     d_nm, rows, d_v, error, size);
+        }
+        if (ok)
+            ok = lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
+                 lcat_cuda_dev_rmsnorm(d_k, d_knw, rows * H, HD, d_k) &&
+                 lcat_cuda_dev_apply_rope(d_q, d_k, d_pe_cond,
+                                          d_pe_cond + rows * D, rows, D, 1);
+        if (!ok) { failf(error, size, "cond dev qkv: %s", lcat_cuda_last_error()); goto done; }
+        /* forward_cond: reference frames and condition frames attend separately */
+        {
+            const int64_t segs_a[2] = {0, ref_len};
+            const int64_t segs_b[2] = {ref_len, cond_len};
+            for (int s = 0; s < 2 && ok; ++s) {
+                const int64_t a = segs_a[s], b = segs_b[s];
+                if (b <= a) continue;
+                ok = lcat_cuda_attention_tc_dev(d_q + a * D, d_k + a * D,
+                                                d_v + a * D, b - a, b - a,
+                                                H, HD, 0, d_att + a * D);
+            }
+        }
+        if (!ok) { failf(error, size, "cond dev attn: %s", lcat_cuda_last_error()); goto done; }
+        /* o-projection over all rows at once: row-wise, so segment-fusing is exact */
+        ok = lcat_cuda_dev_linear_wbf16(d_att, rows, D, devw->so, D, d_ob, d_nm, scratch);
+        if (ok && lora && lora->active >= 0)
+            ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_O,
+                                     d_att, rows, d_nm, error, size);
+        if (!ok) { failf(error, size, "cond dev oproj: %s", lcat_cuda_last_error()); goto done; }
+        ok = lcat_cuda_dev_gated_residual(d_x, d_nm, d_gate, rows * D, D) &&
+             lcat_cuda_dev_sync();
+        if (!ok) { failf(error, size, "cond dev residual: %s", lcat_cuda_last_error()); goto done; }
+
+        /* The cache is host-resident, so hand back the activation and the
+         * post-RoPE K/V once.  These are the only three copies in the chain. */
+        {
+            lcat_f32_tensor kh = {0}, vh = {0};
+            kh.ndim = vh.ndim = 3;
+            kh.shape[0] = vh.shape[0] = rows;
+            kh.shape[1] = vh.shape[1] = H;
+            kh.shape[2] = vh.shape[2] = HD;
+            kh.data = (float *)malloc((size_t)rows * D * sizeof(float));
+            vh.data = (float *)malloc((size_t)rows * D * sizeof(float));
+            if (!kh.data || !vh.data ||
+                !lcat_cuda_dev_download(x_cond->data, d_x, (size_t)rows * D) ||
+                !lcat_cuda_dev_download(kh.data, d_k, (size_t)rows * D) ||
+                !lcat_cuda_dev_download(vh.data, d_v, (size_t)rows * D)) {
+                free(kh.data); free(vh.data);
+                failf(error, size, "cond dev download: %s", lcat_cuda_last_error());
+                goto done;
+            }
+            /* cache_put takes ownership (and clears) kh/vh in F32 mode */
+            if (!lcat_dit_cache_put(cache, layer, &kh, &vh)) {
+                free(kh.data); free(vh.data);
+                failf(error, size, "cond dev: cond_cache store failed");
+                goto done;
+            }
+            free(kh.data); free(vh.data);
+        }
+        ok = 1;
+    }
+done:
+    lcat_cuda_dev_free(ws);
+    lcat_cuda_dev_free((float *)scratch);
+    lcat_cuda_dev_free(d_qb); lcat_cuda_dev_free(d_kb);
+    lcat_cuda_dev_free(d_vb); lcat_cuda_dev_free(d_ob);
+    lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
+    lcat_cuda_dev_free(d_m0); lcat_cuda_dev_free(d_m1);
+    lcat_cuda_dev_free(d_gate);
+    return ok;
+}
+
 /* M8e: self-attention chain of the noise stream on the device.
  *
  * norm1 -> adaLN -> q/k/v -> rmsnorm q/k -> RoPE -> attention over
@@ -1661,6 +1823,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             const float *pe_cond,
                             lcat_f32_tensor *x_noise, int noise_len,
                             const float *pe_noise, const float *d_pe_noise,
+                            const float *d_pe_cond,
                             const lcat_f32_tensor *context, const float *d_context,
                             const float *e_cond, const float *e_noise,
                             const float *d_e_noise,
@@ -1800,7 +1963,20 @@ static int block_two_stream(const lcat_st_header *h, int layer,
      * actually runs (no cache) or when the device chain is unavailable.  On a
      * cond-cache hit the noise stream consumes the device-resident weights. */
     int cache_hit = cache && cache->filled && lcat_dit_cache_ready(cache, layer);
-    int need_host_self = !devw_ok || !(cond_len > 0 && cache_hit);
+    /* M2-2: the cond stream runs on the device whenever the noise stream can,
+     * which removes the last consumer of the host F32 self-attention weights.
+     * Dump mode keeps the host path so LCAT_DIT_DUMP output stays identical,
+     * and LCAT_DIT_COND=0 pins it for A/B runs and rollback. */
+    static int cond_dev_enabled_v = -1;
+    if (cond_dev_enabled_v < 0) {
+        const char *ce = getenv("LCAT_DIT_COND");
+        cond_dev_enabled_v = !(ce && (!strcmp(ce, "0") || !strcmp(ce, "off")));
+    }
+    int cond_dev_ok = cond_dev_enabled_v && dit_dev_enabled() && devw_ok &&
+                      cache && d_pe_cond && cond_len > 0 &&
+                      !getenv("LCAT_DIT_DUMP");
+    int need_host_self = !devw_ok ||
+                         (cond_len > 0 && !cache_hit && !cond_dev_ok);
     LOAD_OR_DEV("self_attn.q.weight", qw, 1, need_host_self);
     LOAD("self_attn.q.bias", qb, 0);
     LOAD_OR_DEV("self_attn.k.weight", kw, 1, need_host_self);
@@ -1818,6 +1994,16 @@ static int block_two_stream(const lcat_st_header *h, int layer,
      * on the first step and stored post-RoPE) are reused verbatim. */
     if (cond_len > 0 && !cache_hit) {
         double t_cond0 = g_dit_fine ? dit_now_ms() : 0.0;
+        /* M2-2: device chain first; it leaves x_cond and the cached K/V in
+         * exactly the state the host path below would have produced. */
+        int cond_dev_done = cond_dev_ok &&
+            cond_attn_dev(x_cond, cond_len, d_pe_cond, ref_len,
+                          &qb, &kb, &vb, &ob, &qn, &kn, m_cond,
+                          lora, layer, &devw, cache, error, size);
+        if (cond_dev_done) {
+            if (g_dit_fine) g_dit_cond_ms += dit_now_ms() - t_cond0;
+            goto cond_stream_done;
+        }
         CALL(lcat_cuda_layernorm_f32(x_cond, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 cond");
         dump_dit("c_norm", &normed);
         CALL(lcat_cuda_affine_f32(&normed, m_cond[1], m_cond[0], &ada), "adaLN cond");
@@ -1890,6 +2076,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         }
         if (g_dit_fine) g_dit_cond_ms += dit_now_ms() - t_cond0;
     }
+cond_stream_done:
 
     /* ---- noise stream ---------------------------------------------------- */
     {
@@ -2094,8 +2281,11 @@ self_done:
         /* text cross-attention */
         LOAD("norm3.weight", n3g, 0);  LOAD("norm3.bias", n3b, 0);
         /* M8j: on a cond-cache hit the host F32 cross weights are never used;
-         * the device chain consumes the pre-dequantised bf16 matrices. */
-        int need_host_cross = !devw_ok || !(cond_len > 0 && cache_hit);
+         * the device chain consumes the pre-dequantised bf16 matrices.
+         * M2-2: with the cond stream on the device nothing else reads them
+         * either, so they are only materialised when the host chain will run. */
+        int need_host_cross = !devw_ok || (cond_len > 0 && !cache_hit &&
+                                           !cond_dev_ok);
         LOAD_OR_DEV("cross_attn.q.weight", cqw, 1, need_host_cross);
         LOAD("cross_attn.q.bias", cqb, 0);
         LOAD_OR_DEV("cross_attn.k.weight", ckw, 1, need_host_cross);
@@ -2449,6 +2639,11 @@ int lcat_dit_forward(const char *model_path,
     if (!model_path || !x || !x->data || !context || !context->data || !out) {
         failf(error, error_size, "dit_forward: bad arguments"); return 0;
     }
+    /* M2-3: the per-block timers below only cover the layer loop.  A step also
+     * pays the RoPE table build, the text/audio conditioning and the head, all
+     * of which run outside it; at 16 steps that unaccounted slice was ~45 s per
+     * 2-segment run.  These two marks make it visible. */
+    const double fwd_t0 = dit_now_ms();
     memset(out, 0, sizeof(*out));
     if (!lcat_cuda_runtime_available()) {
         failf(error, error_size, "%s", lcat_cuda_last_error()); return 0;
@@ -2714,6 +2909,7 @@ int lcat_dit_forward(const char *model_path,
     int32_t *pos_cond = NULL, *pos_noise = NULL;
     float *pe_cond = NULL, *pe_noise = NULL;
     float *d_pe_noise = NULL;  /* M8e: cos/sin uploaded once for the whole forward */
+    float *d_pe_cond = NULL;   /* M2-2: same, for the device cond stream */
     if (cond_len > 0) {
         pos_cond = (int32_t *)malloc((size_t)cond_len * 3 * sizeof(int32_t));
         if (!pos_cond) { failf(error, error_size, "OOM pos_cond"); goto cleanup; }
@@ -2762,7 +2958,19 @@ int lcat_dit_forward(const char *model_path,
         !lcat_cuda_dev_upload(d_pe_noise, pe_noise,
                               (size_t)noise_len * 2 * LCAT_DIT_DIM)) {
         lcat_cuda_dev_free(d_pe_noise);
+    lcat_cuda_dev_free(d_pe_cond);
         d_pe_noise = NULL;
+    }
+    /* M2-2: same table for the cond stream, which now runs on the device too.
+     * Uploaded once per forward because the cond chain runs 48 times. */
+    if (dit_dev_enabled() && cond_len > 0 && pe_cond) {
+        d_pe_cond = lcat_cuda_dev_alloc((size_t)cond_len * 2 * LCAT_DIT_DIM);
+        if (!d_pe_cond ||
+            !lcat_cuda_dev_upload(d_pe_cond, pe_cond,
+                                  (size_t)cond_len * 2 * LCAT_DIT_DIM)) {
+            lcat_cuda_dev_free(d_pe_cond);
+            d_pe_cond = NULL;
+        }
     }
 
     /* ---- time embedding: noise at sigma, cond at t=0 --------------------- */
@@ -2834,6 +3042,11 @@ int lcat_dit_forward(const char *model_path,
             d_e_noise_buf = NULL;
         }
     }
+    if (g_dit_prof) {
+        fprintf(stderr, "dit-prof setup %9.1f ms  rows %d+%d  layers %d\n",
+                dit_now_ms() - fwd_t0, noise_len, cond_len, num_layers);
+        fflush(stderr);
+    }
     for (int layer = 0; layer < num_layers; ++layer) {
         double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
         double l0 = g_dit_load_ms;
@@ -2846,6 +3059,7 @@ int lcat_dit_forward(const char *model_path,
         if (!block_two_stream(hp, layer,
                               &x_cond, cond_len, pe_cond,
                               &x_noise, noise_len, pe_noise, d_pe_noise,
+                              d_pe_cond,
                               &t2, d_t2_buf, e_cond, e_noise, d_e_noise_buf,
                               ref_tokens, ref_mask_a, ref_mask_b,
                               cache, ffn_chunk, T_noise, hw,
@@ -2880,9 +3094,9 @@ int lcat_dit_forward(const char *model_path,
                         "          self %8.1f  cross %8.1f  ffn %8.1f  "
                         "audio %8.1f  cond %8.1f\n"
                         "          mod  %8.1f  norm %8.1f  kv %8.1f  other %8.1f"
-                        "  pool %llu/%llu MB\n",
+                        "  rows %d+%d  pool %llu/%llu MB\n",
                         selfm, crossm, ffnm, audiom, condm,
-                        modm, normm, kvm, other,
+                        modm, normm, kvm, other, noise_len, cond_len,
                         (unsigned long long)(lcat_cuda_pool_live_bytes() >> 20),
                         (unsigned long long)(lcat_cuda_pool_sampling_peak() >> 20));
                 lcat_cuda_xfer_stat_dump("layer");
@@ -2895,6 +3109,7 @@ int lcat_dit_forward(const char *model_path,
     dump_dit("final_tokens", &x_noise);
 
     /* ---- head: -head(modulated_norm(x, e_noise)) ------------------------- */
+    const double head_t0 = g_dit_prof ? dit_now_ms() : 0.0;
     lcat_f32_tensor hmw = {0}, hmb = {0}, hmod = {0}, hev = {0}, hes = {0};
     lcat_f32_tensor hnorm = {0}, hada = {0}, hout = {0};
     if (!load_linear(hp, "head.modulation.1.weight", &hmw, &hmb, error, error_size)) goto cleanup;
@@ -2941,6 +3156,11 @@ int lcat_dit_forward(const char *model_path,
             }
         }
     }
+    if (g_dit_prof) {
+        fprintf(stderr, "dit-prof head  %9.1f ms  total %9.1f ms\n",
+                dit_now_ms() - head_t0, dit_now_ms() - fwd_t0);
+        fflush(stderr);
+    }
     lcat_f32_free(&hmw); lcat_f32_free(&hmb); lcat_f32_free(&hmod);
     lcat_f32_free(&hev); lcat_f32_free(&hes); lcat_f32_free(&hnorm);
     lcat_f32_free(&hada); lcat_f32_free(&hout);
@@ -2954,6 +3174,7 @@ int lcat_dit_forward(const char *model_path,
     if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
+    lcat_cuda_dev_free(d_pe_cond);
     if (!using_cached_dit) {
         dev_wpool_free(&wpool_local);
         lcat_st_close(&h_local);
@@ -2976,6 +3197,7 @@ cleanup:
     if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
     free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
     lcat_cuda_dev_free(d_pe_noise);
+    lcat_cuda_dev_free(d_pe_cond);
     if (!using_cached_dit) {
         dev_wpool_free(&wpool_local);
         lcat_st_close(&h_local);

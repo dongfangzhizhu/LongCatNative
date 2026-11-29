@@ -593,6 +593,75 @@ cleanup:
     return ok;
 }
 
+/* M8t: B arrives as bf16 in [k,n] layout.  Everything else mirrors
+ * lcat_cuda_matmul_bf16; only the cast and half the upload disappear. */
+int lcat_cuda_matmul_bf16_bt(const lcat_f32_tensor *a, const uint16_t *b_bf16,
+                             int64_t k, int64_t n, lcat_f32_tensor *out) {
+    if (!a || !b_bf16 || !out || a->ndim != 2 || !a->data)
+        return set_error_msg("matmul_bf16_bt: invalid arguments");
+    const int64_t m = a->shape[0];
+    if (a->shape[1] != k || m <= 0 || k <= 0 || n <= 0)
+        return set_error_msg("matmul_bf16_bt: shape mismatch");
+    if (m > INT_MAX || n > INT_MAX || k > INT_MAX)
+        return set_error_msg("matmul_bf16_bt: dimension exceeds INT_MAX");
+    memset(out, 0, sizeof(*out));
+    const size_t elements = (size_t)m * (size_t)n;
+    int64_t shape[2] = { m, n };
+    if (!alloc_output(out, 2, shape, elements))
+        return set_error_msg("matmul_bf16_bt: output allocation failed");
+
+    const size_t a_elems = (size_t)m * (size_t)k, b_elems = (size_t)k * (size_t)n;
+    __nv_bfloat16 *d_ab = NULL, *d_bb = NULL;
+    float *d_stage = NULL, *d_c = NULL;
+    int ok = 0;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt a)",
+                        cudaMalloc((void **)&d_ab, a_elems * sizeof(*d_ab))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt b)",
+                        cudaMalloc((void **)&d_bb, b_elems * sizeof(*d_bb))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt stage)",
+                        cudaMalloc((void **)&d_stage, a_elems * sizeof(float))))
+        goto cleanup;
+    if (!set_cuda_error("cudaMalloc(matmul_bf16_bt c)",
+                        cudaMalloc((void **)&d_c, elements * sizeof(float))))
+        goto cleanup;
+    {
+        int blocks = (int)((a_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        if (!set_cuda_error("cudaMemcpy(matmul_bf16_bt stage)",
+                cudaMemcpy(d_stage, a->data, a_elems * sizeof(float),
+                           cudaMemcpyHostToDevice)))
+            goto cleanup;
+        lcat_f32_to_bf16_kernel<<<blocks, 256>>>(d_stage, d_ab, (int64_t)a_elems);
+    }
+    if (!set_cuda_error("cudaMemcpy(matmul_bf16_bt b)",
+            cudaMemcpy(d_bb, b_bf16, b_elems * sizeof(uint16_t),
+                       cudaMemcpyHostToDevice)))
+        goto cleanup;
+    if (!finish_kernel()) goto cleanup;
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        goto cleanup;
+    {
+        const float alpha = 1.0f, beta = 0.0f;
+        if (!set_cublas_error("cublasGemmEx(matmul bf16 bt)",
+                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                             (int)n, (int)m, (int)k, &alpha,
+                             d_bb, CUDA_R_16BF, (int)n,
+                             d_ab, CUDA_R_16BF, (int)k,
+                             &beta, d_c, CUDA_R_32F, (int)n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+            goto cleanup;
+    }
+    if (!finish_kernel()) goto cleanup;
+    if (!download_output(d_c, out, elements)) goto cleanup;
+    ok = 1;
+cleanup:
+    if (!ok) lcat_f32_free(out);
+    cudaFree(d_ab); cudaFree(d_bb); cudaFree(d_stage); cudaFree(d_c);
+    return ok;
+}
+
 /* ------------------------------------------------------------------------ */
 /* RMS normalisation over the last dimension                                 */
 /* ------------------------------------------------------------------------ */
@@ -967,6 +1036,19 @@ static int attn_tc_tile(void) {
     if (v < 128) v = 128;
     if (v > 4096) v = 4096;
     return v;
+}
+
+/* M7: widen packed bf16 to f32.  The cond K/V cache is stored in bf16 because
+ * the tensor-core GEMM rounds it to bf16 anyway; widening on the device keeps
+ * the upload at half the bytes without a host-side conversion pass. */
+__global__ void lcat_bf16_to_f32_kernel(const unsigned short *__restrict__ src,
+                                        float *__restrict__ dst, long n) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long)gridDim.x * blockDim.x) {
+        __nv_bfloat16 b;
+        memcpy(&b, src + i, sizeof(b));
+        dst[i] = __bfloat162float(b);
+    }
 }
 
 __global__ void lcat_attn_pack_bf16_kernel(const float *__restrict__ src,
@@ -3628,21 +3710,35 @@ int lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n) {
  * device-resident streaming decoder:
  *   dst[ch*dst_f + dst_off + f] = src[ch*src_f + src_off + f], f in [0,n).
  * Used for frame_slice, cache2 build/update and frame_tail. */
+/* M8p: the old version decoded (ch, f, p) out of a flat index with two 64-bit
+ * divides per element and measured 33 GB/s on a 4090 -- 10x slower per byte
+ * than the elementwise kernels next to it.  (ch, f) now come straight from the
+ * grid, so the inner path is one add plus a load/store pair. */
 __global__ void lcat_vae_frames_copy_kernel(const float *__restrict__ src,
                                             float *__restrict__ dst,
-                                            int channels, int src_f, int dst_f,
-                                            int src_off, int dst_off, int n,
+                                            int src_f, int dst_f,
+                                            int src_off, int dst_off,
                                             long plane) {
-    long total = (long)channels * n * plane;
-    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
-         idx += (long)gridDim.x * blockDim.x) {
-        long ch = idx / (n * plane);
-        long rem = idx % (n * plane);
-        int f = (int)(rem / plane);
-        long p = rem % plane;
-        dst[(ch * dst_f + dst_off + f) * plane + p] =
-            src[(ch * src_f + src_off + f) * plane + p];
-    }
+    const long p = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= plane) return;
+    const long o = ((long)blockIdx.y * dst_f + dst_off + blockIdx.z) * plane + p;
+    const long i = ((long)blockIdx.y * src_f + src_off + blockIdx.z) * plane + p;
+    dst[o] = src[i];
+}
+
+/* float4 form: 4x fewer blocks and 16 B transactions.  Requires plane % 4 == 0
+ * and 16 B-aligned pointers, which holds for every device buffer in this file
+ * (cudaMalloc base + whole-frame offsets). */
+__global__ void lcat_vae_frames_copy_v4_kernel(const float4 *__restrict__ src,
+                                               float4 *__restrict__ dst,
+                                               int src_f, int dst_f,
+                                               int src_off, int dst_off,
+                                               long plane4) {
+    const long p = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= plane4) return;
+    const long o = ((long)blockIdx.y * dst_f + dst_off + blockIdx.z) * plane4 + p;
+    const long i = ((long)blockIdx.y * src_f + src_off + blockIdx.z) * plane4 + p;
+    dst[o] = src[i];
 }
 
 int lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
@@ -3653,12 +3749,21 @@ int lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
         src_off < 0 || dst_off < 0 || src_off + n > src_frames ||
         dst_off + n > dst_frames)
         return set_error_msg("vae_frames_copy: bad arguments");
-    long total = (long)channels * n * (long)plane;
-    int blocks = (int)((total + 255) / 256);
-    if (blocks > 65535) blocks = 65535;
-    lcat_vae_frames_copy_kernel<<<blocks, 256>>>(
-        d_src, d_dst, channels, src_frames, dst_frames, src_off, dst_off, n,
-        (long)plane);
+    const long plane_l = (long)plane;
+    if ((plane_l & 3) == 0 &&
+        (((uintptr_t)d_src | (uintptr_t)d_dst) & 15u) == 0) {
+        const long plane4 = plane_l >> 2;
+        dim3 grid((unsigned)((plane4 + 255) / 256), (unsigned)channels,
+                  (unsigned)n);
+        lcat_vae_frames_copy_v4_kernel<<<grid, 256>>>(
+            (const float4 *)d_src, (float4 *)d_dst, src_frames, dst_frames,
+            src_off, dst_off, plane4);
+    } else {
+        dim3 grid((unsigned)((plane_l + 255) / 256), (unsigned)channels,
+                  (unsigned)n);
+        lcat_vae_frames_copy_kernel<<<grid, 256>>>(
+            d_src, d_dst, src_frames, dst_frames, src_off, dst_off, plane_l);
+    }
     return set_cuda_error("vae_frames_copy_dev", cudaGetLastError());
 }
 
@@ -5081,9 +5186,17 @@ int lcat_cuda_dev_upload(float *dev, const float *host, size_t n) {
     return rc;
 }
 
+int lcat_cuda_bf16_to_f32_dev(const uint16_t *src, float *dst, size_t n) {
+    if (!src || !dst || !n) return set_error_msg("bf16_to_f32: bad arguments");
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_bf16_to_f32_kernel<<<blocks, 256>>>(
+        (const unsigned short *)src, dst, (long)n);
+    return set_cuda_error("bf16_to_f32_dev", cudaGetLastError());
+}
+
 int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes) {
-    if (!dev || !host || !bytes) return set_error_msg("dev_upload_bytes: bad arguments");
-    double t0 = xfer_now_ms();
+    if (!dev || !host || !bytes) return set_error_msg("dev_upload_bytes: bad arguments");    double t0 = xfer_now_ms();
     int rc = set_cuda_error("cudaMemcpy(dev_upload_bytes)",
                             cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice));
     xfer_account(bytes, xfer_now_ms() - t0);

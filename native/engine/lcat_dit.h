@@ -58,7 +58,9 @@ int lcat_dit_block_forward(const char *model_path, int layer,
 typedef enum {
     LCAT_DIT_CACHE_F32 = 0,   /* "default": lossless */
     LCAT_DIT_CACHE_I8 = 1,    /* "int8": half the footprint */
-    LCAT_DIT_CACHE_I4 = 2     /* "int4": a quarter */
+    LCAT_DIT_CACHE_I4 = 2,    /* "int4": a quarter */
+    LCAT_DIT_CACHE_BF16 = 3   /* "bf16": half the footprint, lossless for the
+                               * tensor-core path that consumes it */
 } lcat_dit_cache_dtype;
 
 typedef struct {
@@ -96,6 +98,10 @@ int lcat_dit_cache_put(lcat_dit_cond_cache *cache, int layer,
 /* M9: read one layer back; quantized storage dequantizes into scratch. */
 int lcat_dit_cache_get(lcat_dit_cond_cache *cache, int layer,
                        lcat_f32_tensor **k, lcat_f32_tensor **v);
+/* M7: raw bf16 view of one layer (no conversion, no scratch).  Only valid for
+ * a LCAT_DIT_CACHE_BF16 cache; returns 0 otherwise. */
+int lcat_dit_cache_get_bf16(const lcat_dit_cond_cache *cache, int layer,
+                            const uint16_t **k, const uint16_t **v);
 
 /* Options for lcat_dit_forward. Zero-initialise for sensible defaults. */
 typedef struct {

@@ -867,10 +867,18 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     {
         const char *cdev = lcat_json_str(req, "longcat_cache", "auto");
         const char *cdt = lcat_json_str(req, "longcat_cache_dtype", "default");
-        cond_cache_dtype = LCAT_DIT_CACHE_F32;
+        /* M7: bf16 is the lossless choice for the device path (it is what the
+         * tensor-core GEMM reads anyway) and halves both the host footprint
+         * and the per-layer upload.  "f32" keeps the old behaviour, and a
+         * CPU-only run stays on f32 because the host path would have to
+         * dequantize on every layer. */
+        cond_cache_dtype = lcat_cuda_runtime_available()
+                               ? LCAT_DIT_CACHE_BF16 : LCAT_DIT_CACHE_F32;
         cond_cache_want = !(cdev && (!strcmp(cdev, "off") || !strcmp(cdev, "0") ||
                                      !strcmp(cdev, "false")));
-        if (cdt && !strcmp(cdt, "int8")) cond_cache_dtype = LCAT_DIT_CACHE_I8;
+        if (cdt && !strcmp(cdt, "f32")) cond_cache_dtype = LCAT_DIT_CACHE_F32;
+        else if (cdt && !strcmp(cdt, "bf16")) cond_cache_dtype = LCAT_DIT_CACHE_BF16;
+        else if (cdt && !strcmp(cdt, "int8")) cond_cache_dtype = LCAT_DIT_CACHE_I8;
         else if (cdt && !strcmp(cdt, "int4")) cond_cache_dtype = LCAT_DIT_CACHE_I4;
     }
 

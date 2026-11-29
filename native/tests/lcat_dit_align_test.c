@@ -133,6 +133,32 @@ int main(int argc, char **argv) {
     opts.num_layers = layers;
     opts.ffn_chunk = 8192;
 
+    /* M2-2: with a cond cache the condition stream runs its device chain
+     * instead of the host one, which is what the sampler actually does.  The
+     * reference tensors were produced without it, so H6_CACHE=1 turns this
+     * test into a device-cond vs reference comparison. */
+    lcat_dit_cond_cache cond_cache;
+    int cache_on = 0;
+    {
+        const char *ce = getenv("H6_CACHE");
+        if (ce && *ce && *ce != '0') {
+            /* H6_CACHE=bf16 exercises the packed cond K/V path (M7). */
+            const int bf16 = !strcmp(ce, "bf16");
+            memset(&cond_cache, 0, sizeof(cond_cache));
+            if (!lcat_dit_cache_init_dtype(&cond_cache, layers,
+                                           TC_FRAMES * (LAT_H / 2) * (LAT_W / 2),
+                                           bf16 ? LCAT_DIT_CACHE_BF16
+                                                : LCAT_DIT_CACHE_F32)) {
+                printf("FAIL cond_cache_init\n");
+                return 1;
+            }
+            opts.cond_cache = &cond_cache;
+            cache_on = 1;
+            printf("  cond cache: on (%d layers x %d tokens, %s)\n", layers,
+                   TC_FRAMES * (LAT_H / 2) * (LAT_W / 2), bf16 ? "bf16" : "f32");
+        }
+    }
+
     char error[1024];
 
     /* M8a: optional bypass LoRA, matching ComfyUI's LoraLoaderBypassModelOnly
@@ -167,6 +193,7 @@ int main(int argc, char **argv) {
     int ok = lcat_dit_forward(model, &x, sigma_data[0], &ctx, &cond, NULL,
                               &opts, &out, error, sizeof(error));
     if (lora_on) lcat_lora_free(&lora_ctx);
+    if (cache_on) lcat_dit_cache_free(&cond_cache);
     if (!ok) {
         printf("FAIL forward: %s\n", error);
         return 1;

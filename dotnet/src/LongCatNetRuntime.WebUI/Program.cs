@@ -38,6 +38,24 @@ Directory.CreateDirectory(options.WorkDir);
 Directory.CreateDirectory(options.UploadDir);
 Directory.CreateDirectory(options.OutputDir);
 
+// Fail loud instead of surprising the user at Generate time: without the CUDA
+// build every real generation aborts with lcatrt status -5.
+try
+{
+    using var buildDoc = JsonDocument.Parse(LcatRuntime.BuildInfoJson);
+    var root = buildDoc.RootElement;
+    bool cudaBuild = root.TryGetProperty("cuda_build", out var cb) && cb.GetBoolean();
+    bool kernels = root.TryGetProperty("kernels_available", out var kv) && kv.GetBoolean();
+    if (!cudaBuild || !kernels)
+    {
+        Console.Error.WriteLine("[WARN] the loaded native library has no compiled CUDA kernels;");
+        Console.Error.WriteLine("[WARN] real generation will fail with lcatrt status -5.");
+        Console.Error.WriteLine("[WARN] fix: scripts\\build-native-cuda.cmd, then set LCATRT_NATIVE_DIR");
+        Console.Error.WriteLine("[WARN] to the dist\\win-x64-cuda folder (or copy lcatrt.dll next to this exe).");
+    }
+}
+catch (Exception ex) { Console.Error.WriteLine($"[WARN] native library probe failed: {ex.Message}"); }
+
 builder.WebHost.UseUrls($"http://{options.Host}:{options.Port}");
 builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 512L * 1024 * 1024);
 builder.Services.ConfigureHttpJsonOptions(o =>

@@ -12,7 +12,7 @@ internal static class NativeMethods
 
     /// <summary>
     /// Locate lcatrt.dll / liblcatrt.so. Search order:
-    /// LCATRT_NATIVE_DIR → app base → runtimes/&lt;rid&gt;/native → dist/&lt;rid&gt; in parents
+    /// LCATRT_NATIVE_DIR → app base → runtimes/&lt;rid&gt;/native → dist/&lt;rid&gt;-cuda → dist/&lt;rid&gt; in parents
     /// → CWD → OS loader. Throws with every attempted path listed on failure.
     /// </summary>
     private static nint ResolveLibrary(string name, Assembly asm, DllImportSearchPath? searchPath)
@@ -47,6 +47,13 @@ internal static class NativeMethods
         for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
             foreach (string rid in Rids)
             {
+                // dist\<rid>-cuda holds the build with the CUDA kernels compiled in;
+                // dist\<rid> is the CPU-only fallback, which makes Generate() fail with
+                // status -5 ("CUDA kernels are not compiled into this build"). Prefer
+                // the GPU drop so a missing app-local copy cannot silently degrade.
+                handle = Try(Path.Combine(dir.FullName, "dist", rid + "-cuda", file));
+                if (handle != nint.Zero) return handle;
+
                 handle = Try(Path.Combine(dir.FullName, "dist", rid, file));
                 if (handle != nint.Zero) return handle;
             }

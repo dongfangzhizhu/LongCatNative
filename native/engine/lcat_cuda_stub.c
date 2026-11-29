@@ -30,6 +30,10 @@ int lcat_cuda_matmul_bf16(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
  * point reports failure and the callers keep using the host path. */
 float *lcat_cuda_dev_alloc(size_t n) { (void)n; return NULL; }
 void lcat_cuda_alloc_stat_dump(void) {}
+void lcat_cuda_pool_enter_sampling(size_t h) { (void)h; }
+void lcat_cuda_pool_leave_sampling(void) {}
+size_t lcat_cuda_pool_sampling_peak(void) { return 0; }
+size_t lcat_cuda_pool_live_bytes(void) { return 0; }
 void *lcat_cuda_dev_alloc_bytes(size_t n) { (void)n; return NULL; }
 void lcat_cuda_dev_free(float *p) { (void)p; }
 int lcat_cuda_dev_upload(float *d, const float *h, size_t n) {

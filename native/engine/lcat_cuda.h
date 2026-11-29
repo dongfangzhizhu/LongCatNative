@@ -48,6 +48,19 @@ float *lcat_cuda_dev_alloc(size_t n_floats);
  * LCAT_DEV_POOL_CAP_MB bounds retained idle scratch (default 4096).
  * LCAT_ALLOC_STAT=1 prints cumulative allocation/free/pool host cost. */
 void lcat_cuda_alloc_stat_dump(void);
+/* M1/A1: switch the pool into sampling mode.  Idle scratch is then bounded by
+ * `act_hint_bytes` (the caller's estimate of the per-block working set) plus
+ * 2 GB of slack, never by the 4 GB idle cap, so a DiT block's FFN and
+ * attention buffers both stay warm and steady-state sampling performs no
+ * cudaMalloc/cudaFree.  Called around the sampling loop; safe to call
+ * repeatedly (the first call fixes the cap). */
+void lcat_cuda_pool_enter_sampling(size_t act_hint_bytes);
+void lcat_cuda_pool_leave_sampling(void);
+/* M1/A3: peak idle scratch reached while sampling was active, in bytes.
+ * 0 when sampling never ran.  Used by the residency budget. */
+size_t lcat_cuda_pool_sampling_peak(void);
+/* Live (in-use) bytes of pooled scratch right now, for profiling. */
+size_t lcat_cuda_pool_live_bytes(void);
 void *lcat_cuda_dev_alloc_bytes(size_t n_bytes);
 void lcat_cuda_dev_free(float *p);
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);

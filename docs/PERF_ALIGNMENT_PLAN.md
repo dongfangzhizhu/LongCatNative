@@ -647,3 +647,80 @@ LoRA 合并 5 ms）。
 | 4 | 层循环外 setup（RoPE 表按段缓存）+ head 下沉设备 | −19 s | 低 |
 | 5 | VAE conv 隐式 GEMM + bf16 | −60 s | 中高 |
 | 6 | 权重预取（E3） | −14 s | 中 |
+
+## 13. M3 实测回写：VAE 解码 71.6 s → 47.9 s（v3.1，2026-11-29）
+
+### 13.1 §12.2 的判断是错的：瓶颈不是 conv，是 host 内存
+
+§12.2 按 FLOPs 估算认为 VAE 有 5× 空间在卷积上。给设备流式路径加上
+**按算子类计时**（`conv / copy / ew / io`）后，真实分布是：
+
+| 阶段 | conv | copy | ew | io | 合计 |
+|---|---:|---:|---:|---:|---:|
+| up2 (240x416, 192ch) | 4972 | 122 | 426 | 4326 | 10.1 s |
+| up3 (480x832, 96ch) | 8343 | 257 | 988 | **12579** | 22.9 s |
+
+`io`（upload/download）是最大项，而 GEMM 只占 conv 的 5/142。**更关键的是
+它不是 PCIe 带宽问题**：把帧数从 24 减到 12（数据量减半），io 从 12.58 s 掉到
+2.08 s —— 6× 而不是 2×。这是**页面文件**的特征：480x832/96ch 一段激活是
+14.3 GB，解码时同时存在 act + dst 两份 = 28.6 GB，而本机只有 32 GB 内存。
+
+第一版把 `frames_copy` 的内层两次 64 位除法去掉（改成 3D grid + float4）后，
+`copy` 从 12.2 s 降到 0.24 s（那个桶当时还混着一个 shortcut conv，现已归到 conv），
+但**总量只降了 1.2 s** —— 因为 io 才是大头。
+
+### 13.2 改动：让中间激活根本不落 host
+
+| 文件 | 改动 |
+|---|---|
+| `lcat_vae_decoder.c` | 把流式 up-stage 拆成 `vae_up_dev` + `up_dev_open/chunk/close`，一级只开一次、可由上一级直接喂，不再要求「整段激活先写到 host」 |
+| `lcat_vae_decoder.c` | 同样拆 `vae_head_dev` + `head_dev_open/chunk/close`，新增 `head_chain_sink` |
+| `lcat_vae_decoder.c` | `lcat_wan21_vae_decode` 在最后一级 up-stage 与 head 都可设备化时**串成一条链**：96ch 激活不再往返 host，只下载 RGB |
+| `lcat_cuda.cu` | `lcat_vae_frames_copy_kernel` 去掉每元素两次 64 位除法，(ch,f) 由 grid 提供；新增 float4 版本 |
+| `lcat_vae_decoder.c` | `LCAT_VAE_PROF=1` 增加按类计时（`vae-prof stream_dev ... conv/copy/ew/io`） |
+
+链式交接时下游把上游的 buffer 拷进自己的 `cur`（~1.2 ms/chunk）：resblock 的
+ping-pong 会写 `src`，直接用上游 buffer 会污染它；而这一次设备内拷贝替掉的是
+~500 ms 的 host 往返。
+
+### 13.3 结果（`lcat_vae_bench`，latent 16×24×60×104 → rgb 3×93×480×832）
+
+| 阶段 | 改前 | 改后 |
+|---|---:|---:|
+| up0 | 2.79 | 2.81 |
+| up1 | 20.59 | 20.17 |
+| up2 | 10.15 | 10.06 |
+| up3 | 22.88 | **12.98** |
+| head | 6.65 | **0.06** |
+| **decode 合计** | **65.5** | **47.9 s（1.37×）** |
+
+端到端（`bench/run_bench.py --tag m3-vaechain-b`，48 层全量，与基线同环境）：
+
+| 指标 | m2-conddev | m3-vaechain-b | 变化 |
+|---|---:|---:|---:|
+| 端到端 | 603.9 s | **565.3 s** | **−38.6 s（1.068×）** |
+| 段 0 采样 | 165 | 163 | 持平 |
+| 段 1 采样 | 238 | 230 | 持平 |
+| VAE 解码（2 段） | 150 s | **120 s** | −30 s |
+| 峰值显存 | 21864 MB | 21594 MB | −270 MB |
+| `oom-purge` | 5 | 5 | 持平 |
+
+### 13.4 一致性
+
+| 门禁 | 结果 |
+|---|---|
+| `lcat_l5_vae_test` | **cosine 1.000000000**，rms_err 8.78e-07（与改前相同） |
+| 输出视频 vs 基线 | **PSNR = inf（逐位相同）**，125 帧、480×832、25 fps |
+| bench `rms/max` | 0.3209 / 1.1984（与改前相同） |
+
+回退：`LCAT_VAE_STREAM_DEV=0` 走原主机路径，`LCAT_VAE_STREAM=0` 关掉整条流式路径。
+
+### 13.5 修正 §12.4 的执行顺序
+
+VAE 剩下的空间不再是「conv 隐式 GEMM −60 s」：
+
+| 项 | 收益 | 说明 |
+|---|---:|---|
+| up1（`t_up`）设备化 | −10 s | `T_UP={1,1,0,0}`，up0/up1 有帧间上采样，设备链目前直接拒绝；需按 `slice = R[1:]` 语义做带 1 帧 lookahead 的窗口卷积 |
+| up2→up3 链式 | −8 s | 与 13.2 同一机制，再串一级即可；顺带把 host 峰值从 14.3 GB 降到 7.1 GB |
+| conv 隐式 GEMM / bf16 | −20 s | GEMM 本身只占 conv 的 3.5%，收益主要在去掉 im2col 的 27× 展开与 scatter |

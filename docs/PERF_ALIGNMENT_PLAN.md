@@ -1,9 +1,18 @@
 # .NET 版性能对齐计划（对齐并超越 ComfyUI 原版）
 
-> 状态：草案 v2 · 基线日期 2026-11-29
+> 状态：草案 v3 · 基线日期 2026-11-29
 > **M1 已完成：3525 s → 687 s（5.13×）**，新基线见 §10.1
+> **M2-2 已完成：683 s → 604 s（1.13×，累计 5.84×）**，见 §10.7
 > 目标：端到端 3525 s → **≤130 s（对齐）** → **≤95 s（超越）**
 > 纪律：所有改动在 `perf/*` 分支上进行，通过数值门禁 + 端到端门禁后合并 `master`
+
+> **v3 重要修正**（`lcat_ffn_bench` 实测推翻了 §10.5 的第一条推论）：
+> 1. **FFN 不是 146 ms，是 88.8 ms**。FINE 的 `ffn` 分项把上一条链的尾巴算了进来
+>    （链首 5 个小 H2D 是阻塞 `cudaMemcpy`，会等 self-attn 的 kernel 收尾）。
+>    FFN 链已跑到 139 TFLOPS 有效值，可回收只有 ~12 ms/层，不是 66 ms。
+> 2. **cond 未命中步的 68 s 已消除**（§10.7），段采样 195→165 s / 286→238 s。
+> 3. 每 forward 在层循环外还有 setup 920 ms + head 410 ms（16 步 ≈ 21 s），
+>    此前完全不在任何分项里，已加入剖析输出。
 
 > **v2 重要修正**（实测推翻了两条假设，详见 §10）：
 > 1. **R1 的机制不是 malloc 抖动，而是「活占用越界 → 驱动换页」**。临界点在进程活占用约 15 GB，
@@ -310,7 +319,7 @@ perf/f-vae                 路线 F
 |---|---|---|---|---|
 | M0 | 度量工具 + 分配统计上线 + 基线固化 | `bench/run_bench.py`、`bench/score.py`（**已就绪**）、`LCAT_ALLOC_STAT` dump（待加） | — | 基线可一键复现 |
 | M1 | 路线 A（分配器 + 常驻 workspace + 预算器） | `perf/a-alloc` | 850 ms | ≤900 s（3.9×） |
-| M2 | 路线 D + E（cond 缓存 + 设备端反量化/预取） | `perf/d-cond`、`perf/e-weights` | 550 ms | ≤620 s |
+| M2 | 路线 D + E（cond 下沉设备 + 设备端反量化/预取） | `perf/m2-conddev`：**D 已完成 683→604 s**，E 待做 | 550 ms | ≤620 s → **已达 604 s** |
 | M3 | 路线 C（注意力去分配 + 让稀疏真正生效） | `perf/c-attn` | 340 ms | ≤420 s |
 | M4 | 路线 B（int8 FFN，先 B0 探针再 B1 主路径） | `perf/b-int8-gemm` | 260 ms | ≤330 s |
 | M5 | int8 注意力 + 路线 F（VAE）+ 小算子开销收敛 | — | 98 ms | **≤130 s（对齐）** |
@@ -392,7 +401,7 @@ set LCAT_DIT_WRESIDENT=0
 
 单层（段 1 稳态，`LCAT_DIT_FINE`）：**471 ms** = self 209 + ffn 146 + weights 49 + cross 30 + audio 27 + mod 22。
 
-**后续所有对比以 687 s 为准。**
+**后续所有对比以 687 s 为准**（v3：M2-2 之后的新基线是 **604 s**，见 §11）。
 
 ### 10.2 R1 的真实机制：活占用越界，不是 malloc 抖动
 
@@ -455,6 +464,11 @@ Ada 消费卡的 int8 IMMA 在 cuBLAS 里没有被有效调度，实测只有理
 
 ### 10.5 M2 的两个新线索（实测）
 
+> **v3 修正**：下面第 1 条已被 `lcat_ffn_bench` 推翻，保留原文以免后人重复推导。
+> 真实结论见 §10.7 末尾的「FFN 到底多少」一节：FFN 链 88.8 ms，其中 LoRA 14.8 ms，
+> 可回收上限约 12 ms/层。`lora` 分项确实是纯主机时间，但它只有 ~20 ms/层（FFN 内），
+> 不是 66 ms。
+
 1. **FFN 里有一半时间不是 GEMM。** 按 174 TFLOPS 算，FFN 的 10.1 TFLOP 只需 58 ms，
    实测 146 ms。加细粒度计时后发现：`gemm` 分项只有 0.3 ms（launch 时间），而
    **`lora` 分项 21.3 ms 是纯主机时间**——每层 3 个 FFN 模块 × 5 个 chunk = 15 次
@@ -467,16 +481,86 @@ Ada 消费卡的 int8 IMMA 在 cuBLAS 里没有被有效调度，实测只有理
    加计时点时必须在被测量子步后同步，否则数字会小两个数量级（本次先按此判定，
    已回退该临时计时，避免留下误导性输出）。
 
-### 10.6 下一步顺序（建议）
+### 10.6 下一步顺序（v3，按实测重排）
 
 | 顺序 | 项 | 预期 | 风险 |
 |---|---|---|---|
-| 1 | FFN：LoRA 融合 + 去掉每 chunk 的 f32→bf16 cast | 146 → 80 ms/层 | 低 |
-| 2 | self-attn：C1 去 `d_qpad/d_sol` 分配 + 整张 K/V 重打包，sol 若不划算就退回稠密 | 209 → 150 ms/层 | 中 |
-| 3 | VAE：fp16 conv 链（F2） | 143 → 60 s | 中（数值） |
-| 4 | 权重取用与计算重叠（E3 预取） | 49 → ~10 ms/层 | 中 |
+| 1 | **LoRA 全链合并进基权重**（FFN 20 + self 15 + cross 5 ms/层，768 层步 ≈ 38 s） | −38 s | 中（bf16 舍入；adapter 每段切 2 次，需失效重建） |
+| 2 | VAE 解码（150 s，占 25%，已是最大单项）：按 F1 先打点，再决定 fp16/常驻 | 150 → 60 s | 中（数值） |
+| 3 | 层循环外开销：setup 920 ms + head 410 ms，16 步 ≈ 21 s（§10.7） | −19 s | 低 |
+| 4 | self-attn 路由：sol 209 ms vs 稠密基准 148.7 ms，用 `sol_dense_blocks` 全稠密 A/B | −15 s | 低（稠密更精确） |
+| 5 | 权重取用与计算重叠（E3 预取） | −14 s | 中 |
+| 6 | FFN 残余：共享 x 的 bf16 cast、silu_mul 直出 bf16 | −4 s | 低 |
 
-四项做完约 330 ms/层、端到端 ~480 s。**再往下（<200 s）需要自定义 int8 MMA kernel
-或 fp16 累加 kernel**，那是独立立项的量级，不建议混在 M2 里做。
+做完 1–5 约 604 → ~520 s。**再往下（<200 s）需要自定义 int8 MMA kernel 或
+fp16 累加 kernel**，那是独立立项的量级。
+
+已排除/已完成的路线：
+- 路线 D（cond 固定开销）→ 已完成，见 §10.7。
+- 路线 B1（cuBLAS int8 主路径）→ B0 实测等速，不做（§10.4）。
+- 「FFN 从 146 降到 80」→ 前提错误，FFN 本来就是 88.8 ms（§10.7）。
+
+---
+
+## 11. M2-2 实测回写（v3，2026-11-29）
+
+分支 `perf/m2-conddev`，实验记录 `bench/experiments/m2-conddev/`。
+
+### 11.1 结果：683 s → 604 s（1.13×）
+
+同一份二进制，只切 `LCAT_DIT_COND=0|1`，48 层全量：
+
+| 指标 | host cond | device cond | 变化 |
+|---|---:|---:|---:|
+| 端到端 | 683.4 s | **603.9 s** | −79.5 s（1.132×） |
+| 段 0 采样 | 195 s | 165 s | 1.18× |
+| 段 1 采样 | 286 s | 238 s | 1.20× |
+| VAE 解码（2 段） | 153 s | 150 s | 持平 |
+| 峰值显存 | 21664 MB | 21864 MB | +200 MB |
+
+单层分项（段 0 第 1 步）：`cond` 300–418 ms → **24–30 ms**；
+`weights` 306 ms → 130 ms（主机 F32 self-attn 权重不再物化）；
+该步单层 total 1126–1344 ms → 611–791 ms。
+
+### 11.2 机制
+
+cond 流是最后一条仍跑在主机上的链：`layernorm_f32 / affine_f32 / 4×linear_lora_fwd /
+2×rmsnorm_f32 / apply_rope_f32 / 2×attention / gated_residual_f32`，每个都是
+「上传→kernel→下载→阻塞同步」。1560 token 也要 300 ms，7800 token 要 1120 ms，
+而它只在每段第 1 步跑（48 层 × 2 段）。叠加第二个放大器：`need_host_self` 在
+未命中步为真，主机侧 F32 self-attn 权重被完整物化（~240–310 ms/层），
+而那批权重只有主机 cond 路径消费。
+
+`cond_attn_dev()` 用设备常驻的 bf16 权重重放同一算子序列，只在末尾下载一次
+激活与 post-RoPE K/V 交给主机侧缓存；o 投影合并成一次全行 GEMM（逐行运算，
+分段合并精确等价）；workspace 单块池化分配，sampling cap 不受影响。
+
+### 11.3 一致性
+
+`lcat_ops_test` / `lcat_cuda_test` / `lcat_l1_test` 全绿；
+`lcat_dit_align_test` cos=0.999990437（改前改后逐位相同，含 `H6_CACHE=1`
+走新链的版本）；输出视频 vs 主机路径 PSNR 42.87 dB、125 帧、时长一致。
+唯一的数值差异来源是主机链用 F32 权重、设备链用 bf16 权重（与 noise 流一致）。
+
+### 11.4 FFN 到底多少（`lcat_ffn_bench`）
+
+真实几何（rows 37440、chunk 8192、D 4096、FFN 11008）重放 FFN 链：
+
+| 变体 | 耗时 | 有效算力 |
+|---|---:|---:|
+| V0 cast+3×GEMM+silu（无 LoRA、无 norm） | 72.6 ms | 139.5 TFLOPS |
+| V1 + norm/affine/residual | 74.0 ms | 136.9 TFLOPS |
+| V2 + 三个 LoRA delta（= 线上路径） | 88.8 ms | 114.1 TFLOPS |
+
+分项（每 chunk 8192 行，逐个 op 同步，故为上界）：gemm w1 4.50 / gemm w3 4.50 /
+gemm w2 4.97 / silu_mul 1.18 / lora 1.09–1.12×3 / residual 0.45 / norm+affine 2.67 ms。
+
+除 GEMM 外全部贴着带宽上限（silu_mul 917 GB/s、norm+affine 918 GB/s、
+lora 908 GB/s，4090 理论 ~1 TB/s）。**FFN 已经没有 66 ms 可挖**，
+可回收上限是 ~12 ms/层（共享 x 的 cast 3 ms + silu_mul 直出 bf16 3.6 ms +
+LoRA 合并 5 ms）。
+
+推论：`LCAT_DIT_FINE` 的分项计时在**链首有阻塞 H2D** 时不可跨链比较——
+`ffn` 之所以显示 146 ms，是因为它替 self-attn 背了 57 ms 的尾巴。
 
 

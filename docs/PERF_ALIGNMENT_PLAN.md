@@ -453,3 +453,30 @@ Ada 消费卡的 int8 IMMA 在 cuBLAS 里没有被有效调度，实测只有理
    每层 2×621 MB 分配与整张 K/V 重打包，再看是否该退回稠密。
 3. **VAE 143 s（占 21%）**：现在是第二大项，按路线 F 先打点再决定 fp16/常驻。
 
+### 10.5 M2 的两个新线索（实测）
+
+1. **FFN 里有一半时间不是 GEMM。** 按 174 TFLOPS 算，FFN 的 10.1 TFLOP 只需 58 ms，
+   实测 146 ms。加细粒度计时后发现：`gemm` 分项只有 0.3 ms（launch 时间），而
+   **`lora` 分项 21.3 ms 是纯主机时间**——每层 3 个 FFN 模块 × 5 个 chunk = 15 次
+   `lcat_lora_delta_dev` 调用，每次 2 个 GEMM，即 30 次小 GEMM launch。
+   rank 很小（约 16），FLOPs 可忽略，成本全在 launch 与 `lcat_st_find` 上。
+   修法：把 LoRA delta 融进 FFN 的 GEMM epilogue，或按层批一次。
+   （注意：`use_bypass_lora=true` 指的是 DMD→OPSD 两个 adapter 按 sigma 切换，
+   不是关闭 LoRA，所以这条路径是必要的计算。）
+2. **`LCAT_DIT_FINE` 的分项计时对「未同步」的子步只测到 launch 时间。**
+   加计时点时必须在被测量子步后同步，否则数字会小两个数量级（本次先按此判定，
+   已回退该临时计时，避免留下误导性输出）。
+
+### 10.6 下一步顺序（建议）
+
+| 顺序 | 项 | 预期 | 风险 |
+|---|---|---|---|
+| 1 | FFN：LoRA 融合 + 去掉每 chunk 的 f32→bf16 cast | 146 → 80 ms/层 | 低 |
+| 2 | self-attn：C1 去 `d_qpad/d_sol` 分配 + 整张 K/V 重打包，sol 若不划算就退回稠密 | 209 → 150 ms/层 | 中 |
+| 3 | VAE：fp16 conv 链（F2） | 143 → 60 s | 中（数值） |
+| 4 | 权重取用与计算重叠（E3 预取） | 49 → ~10 ms/层 | 中 |
+
+四项做完约 330 ms/层、端到端 ~480 s。**再往下（<200 s）需要自定义 int8 MMA kernel
+或 fp16 累加 kernel**，那是独立立项的量级，不建议混在 M2 里做。
+
+

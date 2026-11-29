@@ -249,8 +249,18 @@ static size_t dit_act_peak_estimate(int64_t rows, int64_t cond_kv,
                 + (size_t)blk * (size_t)ffn * 2;          /* bf16 scratch */
     size_t cross = (size_t)rows * D * f32 * 6            /* fn,cq,qn,att,o,x */
                  + (size_t)rows * D * 2;
+    /* M2-2: the cond stream now runs on the device too, in its own workspace
+     * (x,nm,q,k,v,att) plus the per-forward RoPE table.  It runs before the
+     * self chain and releases its scratch, so it only matters when the cond
+     * stream is the biggest chain -- but leaving it out would over-state the
+     * free VRAM the residency budget may hand to I8 weights, and on segment 1
+     * (cond 7800) that is ~1 GB. */
+    size_t condc = (size_t)cond_kv * D * f32 * 6         /* workspace */
+                 + (size_t)cond_kv * D * f32 * 2         /* d_pe_cond */
+                 + (size_t)cond_kv * D * 2;              /* bf16 scratch */
     size_t peak = self_ > ffnc ? self_ : ffnc;
     if (cross > peak) peak = cross;
+    if (condc > peak) peak = condc;
     return peak;
 }
 

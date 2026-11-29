@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "LongCatNetRuntime.WebUI": {
+      "commandName": "Project",
+      "launchBrowser": true,
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      },
+      "applicationUrl": "https://localhost:18202;http://localhost:18203"
+    }
+  }
+}

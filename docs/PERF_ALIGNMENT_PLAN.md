@@ -1,0 +1,367 @@
+# .NET 版性能对齐计划（对齐并超越 ComfyUI 原版）
+
+> 状态：草案 v1 · 基线日期 2026-11-29
+> 目标：端到端 3525 s → **≤130 s（对齐）** → **≤95 s（超越）**
+> 纪律：所有改动在 `perf/*` 分支上进行，通过数值门禁 + 端到端门禁后合并 `master`
+
+---
+
+## 0. 结论摘要
+
+实测基线：同图同音频同权重同参数下，.NET 版 3525 s，原版 126.5 s，差 27.9×。
+
+但**这不是"kernel 写得慢"**。分项剖析显示：
+
+- 权重全常驻（显存 24.1 GB）时，单层 self-attention 要 2.5–4.3 s；
+- 关掉权重常驻（显存 13.4 GB）时，同一 kernel 同一几何只要 0.26–0.38 s。
+
+**同一段代码，10 倍差距，唯一变量是显存占用。** 也就是说当前 8× 的深度衰减来自显存压力（分配器在接近满显存时反复 `cudaMalloc`/`cudaFree` 并 purge，导致全设备同步、流水线彻底失序），不是算法或 kernel 质量问题。
+
+在此之上还有三个独立的、可量化的差距：
+
+| 项 | 实测 | 原版/理论上限 | 差距性质 |
+|---|---:|---:|---|
+| FFN 单层 | 108 ms（10.1 TFLOP → 94 TFLOPS，57% 峰值） | bf16 峰值 165 TFLOPS，int8 峰值 660 TOPS | bf16 还有 1.7×，int8 可再拿 4× |
+| 稠密注意力 | 148.6 ms（23.3 TFLOP → **157 TFLOPS，95% 峰值**） | bf16 已到顶 | **bf16 无空间，只能 int8** |
+| sol 注意力（实际走的路径） | 260–382 ms | 稠密 148.6 ms | kernel 比稠密慢 1.8×，且路由可能已退化 |
+| cond 流（512 token） | 270–357 ms/层 | 应 ≈3 ms | 纯浪费，约 207 s |
+| 权重 I8→bf16 反量化 | 240–460 ms/层 | 0（常驻）或设备端融合 | 约 300 s |
+| VAE 解码 | 172 s | ≈30 s | 5.7× |
+
+因此路线不是"再优化一下 kernel"，而是四条主线：**先解除显存枷锁（A，M1）→ 再消掉纯浪费（D/E，M2）→ 对齐注意力（C，M3）→ 最后换 int8 计算（B，M4–M5）**。下面第 4 节按收益排序介绍每条路线，实际执行顺序见第 7 节里程碑。
+
+---
+
+## 1. 基线（可复现）
+
+### 1.1 测试协议
+
+| 项 | 值 |
+|---|---|
+| 硬件 | RTX 4090 24 GB，单卡独占 |
+| 输入 | `bench/inputs/face.jpg`（1080×1440）、`bench/inputs/audio_5s.wav`（5.000 s / 24 kHz mono） |
+| 权重 | `C:\AI_Models\LongCat`（LongCat 1.6 int8 / UMT5 / Whisper-large-v3 / Wan2.1 VAE / DMD+OPSD LoRA） |
+| 参数 | mode=`sol`、480×832、seed 42、8 步、segment 93 / overlap 13、fps 25、Bypass LoRA、48 层 |
+| 度量 | 墙钟 + `LCAT_DIT_PROF=1 LCAT_DIT_FINE=1` 阶段日志 + 1 Hz 显存采样 |
+
+### 1.2 端到端
+
+| 指标 | .NET | 原版 | 比值 |
+|---|---:|---:|---:|
+| 端到端（冷） | 3525 s | 126.5 s | 27.9× |
+| DiT 采样 | 3296 s（93.5%） | ≈85 s | 38.8× |
+| VAE 解码 | 172 s | ≈30 s | 5.7× |
+| 其他（文本/Whisper/封装） | 28 s | ≈11 s | 2.5× |
+
+### 1.3 单层剖析（48 层，三种配置，同几何）
+
+几何：noise 37440 token + cond 512 token，32 head × 128 dim。
+
+| 项 | 权重常驻<br>24.1 GB | 权重非常驻<br>13.4 GB | 2 层<br>权重命中缓存 |
+|---|---:|---:|---:|
+| **单层总耗时** | **4350–5330 ms** | **1163–1349 ms** | **510 ms** |
+| self-attention | 2500–4300 ms | 260–382 ms | 含在 rest |
+| cross-attention | 650–840 ms | 52 ms | 含在 rest |
+| FFN | 108 / 1100 ms（交替） | 108 ms | 含在 rest |
+| cond 流 | 270–480 ms | 270–357 ms | 341 ms |
+| audio | 27 ms | 27 ms | 28 ms |
+| mod / norm | 25–60 ms | 25–33 ms | 40 ms |
+| 权重取用 | 240–360 ms（host 反量化） | 330–460 ms（host+dev 反量化） | 15 ms |
+
+关键对照：`lcat_attn_bench` 在同一几何下测**稠密**张量核注意力 = **148.6 ms**（23.3 TFLOP → 157 TFLOPS，已达 bf16 峰值的 95%）。也就是说满深度下 2.5–4.3 s 的 self-attention 里，真正的注意力计算上限只占 0.15 s，其余全是显存压力带来的停顿。
+
+### 1.4 预算推导
+
+原版 0.111 s/层·步。逐项算 bf16 的理论下界：
+
+- FFN：10.1 TFLOP/层·步，即使打到峰值 165 TFLOPS 也要 **61 ms**；
+- 注意力：23.3 TFLOP/层·步（稠密），峰值也要 **141 ms**。
+
+两项相加 202 ms > 98 ms 目标。**bf16 路线在数学上不可能对齐原版**——原版跑的是 int8（`comfy_kitchen_int8`），4090 的 int8 峰值是 bf16 的 4 倍。这就是必须引入 int8 的硬理由，不是"可以试试"的优化项。
+
+---
+
+## 2. 根因（按可回收时间排序）
+
+### R1 显存压力导致全设备串行 —— 约 2900 s（最大项）
+
+证据：同 kernel、同几何，24.1 GB 时 2.5–4.3 s，13.4 GB 时 0.26–0.38 s。
+
+机制：`dev_alloc_impl()`（`native/engine/lcat_cuda.cu:4782` → `dev_alloc_impl`）在池未命中时直接 `cudaMalloc`；失败时先 `dev_pool_purge_free()` 再重试。`cudaMalloc` / `cudaFree` 在设备上会隐式同步，接近满显存时还会触发驱动侧回收。单层有 20+ 次分配（`ffn_dev_run_normed` 10 次、`self_attn_dev` 18 次、sol 分支额外 2×621 MB），每次都打断流水线，于是 kernel 之间失去重叠、H2D/D2H 与计算串行。
+
+同时 `dev_resident_init()`（`lcat_dit_full.c:380`）用"剩余显存 − 8 GB 余量"决定常驻层数，把 12.9 GB I8 权重全部塞进去，正好把激活工作集挤到边缘。
+
+### R2 cond 流每步重算 —— 约 207 s
+
+512 token 的文本流单层 270–357 ms，比 37440 token 的 FFN 还贵。说明它不是"小 GEMM"，而是每层都在做权重取用 + 多次同步。48 层 × 16 步 × 0.27 s ≈ 207 s。
+
+### R3 权重 I8→bf16 反量化 —— 约 300 s
+
+非常驻时每层 240–460 ms（host butterfly 反量化 + H2D），48 × 16 × 0.4 ≈ 307 s。常驻能消掉它，但常驻又触发 R1，形成死锁——这正是当前架构卡住的点。
+
+### R4 bf16 而非 int8 计算 —— 上限差 4×，且无法绕开
+
+FFN 10.1 TFLOP/层·步，实测 94 TFLOPS（57% 峰值），bf16 最多还能提 1.7×（→ 约 61 ms），离 30 ms 预算仍差一倍；
+注意力更极端：稠密 157 TFLOPS 已经打满，bf16 一点都省不出来（→ 141 ms，预算是 35 ms）。
+两项相加 202 ms，**bf16 的理论下界就已经超过 98 ms 的对齐目标**。只有 int8 能同时把两项压进预算。
+
+### R5 VAE 解码 —— 约 140 s
+
+每段 66–102 s，原版约 15 s/段。VAE 走的是逐层 H2D 的 conv 路径，未做 fp16 与融合。
+
+### R6 sol 注意力比稠密慢 1.8×
+
+同几何下 sol 路径 260–382 ms vs 稠密 148.6 ms。除 kernel 本身外，`self_attn_dev` 每层还要额外
+分配 2×621 MB 的 `d_qpad`/`d_sol`（`lcat_dit_full.c:1549`），并做整张 K/V 的 bf16 重打包。稀疏带来的收益被这些固定开销吃掉。
+
+---
+
+## 3. 目标与单层预算
+
+| 里程碑 | 端到端 | DiT/层·步 | 说明 |
+|---|---:|---:|---|
+| 基线 | 3525 s | 4160 ms | 当前 |
+| **对齐** | **≤130 s** | **≤98 ms** | 与原版持平 |
+| **超越** | **≤95 s** | **≤72 ms** | 靠 int8 + 段间流水 |
+
+对齐目标的单层预算（98 ms）：
+
+| 子项 | 预算 | 当前（13.4 GB 配置） |
+|---|---:|---:|
+| FFN（int8） | 30 ms | 108 ms（bf16，94 TFLOPS） |
+| self-attention（int8 + 调优 tile） | 35 ms | 260 ms（bf16 sol） |
+| cross-attention | 8 ms | 52 ms |
+| cond 流（缓存命中） | 2 ms | 270 ms |
+| mod / norm / audio / residual | 12 ms | 55 ms |
+| 权重取用 | 0 ms | 400 ms |
+| 其他 | 11 ms | — |
+| **bf16 理论下界（参照）** | **202 ms** | 即使 kernel 全打满也达不到 98 ms |
+
+注：右侧"当前"列取自权重非常驻（13.4 GB）配置。其中 audio 27 ms / mod 30 ms 对小算子而言明显偏高（主要是 launch 与同步开销），cross 52 ms 对应 2.8 TFLOP、仅 33% 峰值——这三项能否收敛，是达成 98 ms 的必要条件。
+
+---
+
+## 4. 路线
+
+每条路线独立成分支、独立可回滚、独立可验证。**顺序不可打乱**：A 不解开显存枷锁，后面所有路线的测量都会被噪声淹没。本节按收益大小排列，执行顺序见第 7 节。
+
+### 路线 A —— 显存与分配器（P0，性价比最高）
+
+**假设**：满深度 8× 衰减完全由分配器在高压下的同步行为造成。
+
+改动：
+1. `A1` 采样期零 `cudaMalloc`/`cudaFree`：进程启动时一次性 `cudaMalloc` 一个 arena（建议 6–8 GB），内部按 size-class 子分配；`dev_pool_purge_free` 在采样期禁用。
+2. `A2` 每层激活缓冲改为**常驻复用**：`ffn_dev_run_normed` 的 `d_nm/d_h1/d_h3/d_g/d_f`、`self_attn_dev` 的 `d_q/d_k/d_v/d_att/d_o/d_kall/d_vall/d_qpad/d_sol` 全部走一个按几何 keyed 的 persistent workspace，首次分配后不再释放。
+3. `A3` 显存预算器联动：`dev_resident_init` 的余量从固定 8 GB 改为"实测激活峰值 + 1.5 GB"，并把常驻层数与 `ffn_chunk` 一起决策（chunk 越大，激活峰值越高，常驻层数就要降）。
+4. `A4` `LCAT_ALLOC_STAT` 在 `lcatrt` 生成结束时 dump（现在只有测试程序调用 `lcat_cuda_alloc_stat_dump`，线上看不到）。
+
+预期：满深度 self 2.5–4.3 s → 0.3 s；端到端 **3525 → ~880 s（4.0×）**。
+风险：低。arena 大小给不足会 OOM，用 `A3` 的预算器兜底。
+验证：`LCAT_ALLOC_STAT=1` 前后对比（malloc 调用数应趋近 0，oom-purge 应为 0）；`LCAT_DIT_FINE` 单层耗时；端到端 bench。
+
+### 路线 B —— int8 张量核 GEMM（P0，上限最大）
+
+**假设**：权重本来就是 I8 ConvRot，只要不展开成 bf16，就能直接用 int8 tensor core。
+
+改动：
+1. `B0` 先做可行性验证：用 `cublasGemmEx(CUDA_R_8I, CUBLAS_COMPUTE_32I)` + per-tensor scale 跑一次 4096×16384 的微基准，确认 4090 上的实际 TOPS 与数值误差。**这一步不写 kernel，一天内出结论。**
+2. `B1` W8A8 主路径：激活按 per-token absmax 量化到 int8（融合在 layernorm/affine 的 epilogue 里，不额外起 kernel），GEMM 出 int32，epilogue 乘 `act_scale × weight_scale[256 通道]` 反量化回 F32。
+3. `B2` 若 cuBLAS int8 在小 m 下效率差，再写自定义 `mma.sync.aligned.m16n8k32.s8.s8.s32` kernel，按 128×128×64 tile + 3 级 cp.async。
+4. `B3` 保留 `LCAT_DIT_GEMM=f32|bf16|int8` 三档开关，数值对齐测试固定跑 f32。
+
+预期：FFN 108 → 25–30 ms；权重常驻体积 12.9 GB（不再需要 27 GB bf16 展开）→ 同时缓解 R1；**4×**。
+风险：中（精度）。缓解：ConvRot 旋转本身就是为了压 int8 误差，`lcat_dit_align_test` 已有 cos 门禁；另加"int8 vs bf16 单层输出 cos ≥ 0.9995"作为合入门槛。
+验证：`lcat_ops_test` + `lcat_dit_align_test` + 端到端画质对比（PSNR/SSIM 不低于基线）。
+
+### 路线 C —— 注意力
+
+改动：
+1. `C1` 去掉每层 2×621 MB 的 `d_qpad`/`d_sol` 分配（`lcat_dit_full.c:1549`）：改成常驻 buffer，或直接在 `d_kall` 前面预留 cond 槽位、输出原地写回。
+2. `C2` 让 sol 真正跑出稀疏收益：现在 sol 260–382 ms 比稠密 148.6 ms 还慢，说明"稀疏省下的 FLOP"被 kernel 低效和固定开销吃掉了。目标是 bf16 下 sol ≈ 稠密 × 路由密度（若密度 50%，则 ≈75 ms）。注意**不要指望把稠密路径压到 148 ms 以下——它已经在 95% 峰值**。
+3. `C3` 路由密度可观测：`sol_route_kernel` 输出选中块比例，确认 tau=1.3 在 37k token 下是否已经退化成稠密（若是，稀疏化参数本身也要重标定）。
+4. `C4` int8 注意力（QK^T int8 + PV int8），对齐 `comfy_kitchen_int8`——这是把 148 ms 打到 40 ms 的唯一途径。
+
+预期：260 → 75–100 ms（bf16，靠真实稀疏率）→ 40 ms（int8）。**bf16 阶段只是"让稀疏生效"，真正的 3.7× 在 int8。**
+风险：中。`lcat_l1_test` 已覆盖 CPU/CUDA/gated 三方一致性，改动后必须全绿。
+
+### 路线 D —— cond 流固定开销
+
+改动：
+1. `D1` 定位 270 ms 来源：给 cond 分支单独加计时点（cross/ffn/权重取用分开）。
+2. `D2` cond 的 K/V 与 FFN 输出在 segment 内缓存（`filled` 标志已存在，但计时显示它每步都在跑，需确认是否真的命中）。
+3. `D3` cond 只有 512 token，若仍需每步算，就把它并进 noise 流的 batch（一次 GEMM 出 37952 行而不是 37440+512 两次）。
+
+预期：270 → 2 ms；**省 207 s**。
+风险：低。
+
+### 路线 E —— 权重取用
+
+改动：
+1. `E1` 常驻 I8 + 设备端 `convrot_dequantize_bf16`（已有，`lcat_dit_full.c:185`），替掉 host 反量化。
+2. `E2` 若走 B，直接消除（int8 不需要反量化）。
+3. `E3` 分层预取：第 N 层算的时候异步把第 N+1 层的 I8 从 host 拷到设备（独立 stream + event），把 400 ms 藏进计算里。
+
+预期：400 → 0 ms（配合 A 的预算器）。
+风险：低。
+
+### 路线 F —— VAE 解码
+
+改动：
+1. `F1` 定位：每段 decode 66–102 s，先按层打点看是 conv 慢还是 H2D 慢。
+2. `F2` 全链路 fp16（权重与激活），conv 用 tensor core 的 implicit GEMM。
+3. `F3` 消除逐层 H2D：权重一次性常驻，激活全程留在设备。
+4. `F4` 与采样重叠：段 N 的 VAE 解码与段 N+1 的采样放不同 stream，显存允许时并行。
+
+预期：172 → 40 s（对齐）→ 25 s（超越）。
+风险：中（fp16 数值）。用现有 `lcat_ops_test` 的 VAE 用例做门禁。
+
+### 路线 G —— 端到端管线（可选，超越用）
+
+1. `G1` 段间流水（F4）。
+2. `G2` 重新标定分段：当前 93 帧 + 13 overlap，两段共 125 帧输出。若 overlap 能降到 9 帧，直接省 8% 计算。
+3. `G3` 首段预热与权重加载重叠（当前冷启动 28 s 其他开销里有可省部分）。
+
+---
+
+## 5. 分支与合并流程
+
+### 5.0 前置（第 0 步，必须先做）
+
+工作区当前有 3 个未提交改动（`dotnet/src/LongCatNetRuntime/NativeMethods.cs`、
+`dotnet/src/LongCatNetRuntime.WebUI/Program.cs`、`scripts/build.cmd`），是上一轮
+"CUDA 库回退优先级"修复，已端到端验证通过。**先提交到 master**，否则后面所有
+`perf/*` 分支都会带着脏工作区，A/B 对比不可信。
+
+```bash
+git add dotnet/src/LongCatNetRuntime/NativeMethods.cs \
+        dotnet/src/LongCatNetRuntime.WebUI/Program.cs scripts/build.cmd
+git commit -m "fix(native): prefer dist/<rid>-cuda on fallback; warn at startup when kernels missing"
+```
+
+### 5.1 分支命名
+
+```
+master                     始终保持可发布
+perf/m0-harness            度量工具（先落地，所有分支依赖它）
+perf/a-alloc               路线 A
+perf/b0-int8-probe         路线 B0 可行性
+perf/b-int8-gemm           路线 B
+perf/c-attn                路线 C
+perf/d-cond                路线 D
+perf/e-weights             路线 E
+perf/f-vae                 路线 F
+```
+
+一个分支只做一条路线；跨路线依赖用 `rebase` 到最新 master，不互相 merge。
+
+### 5.2 单个分支的生命周期
+
+1. `git switch -c perf/x-... master`
+2. 改动 + 自测（数值测试 + 端到端 bench）
+3. 写实验记录 `bench/experiments/<id>/`：`result.json`（原始数据）、`notes.md`（假设、改动、结论、是否保留）
+4. 跑门禁（见 6.2）
+5. 通过 → `git switch master && git merge --no-ff perf/x-...`，提交信息带实测数字：`perf(dit): int8 FFN, 108ms -> 27ms/layer (A/B: 3525s -> 330s)`
+6. 不通过 → 分支保留 + `notes.md` 记负结果，**不删除**（避免后人重复踩坑）
+
+### 5.3 合并硬性条件
+
+- 数值门禁全绿（`lcat_ops_test` / `lcat_dit_align_test` / `lcat_l1_test` / `lcat_cuda_test`）
+- 端到端 bench 相对 master **≥1.3×**（单路线），且不得低于 master
+- 画质不退化：与 master 输出的 PSNR 差 ≤1 dB、SSIM 差 ≤0.02；int8 路线另加单层 cos ≥0.9995
+- 显存峰值 ≤24 GB 且不出现 `oom-purge`
+- 失败路径有 fallback（环境变量可回退到旧实现），默认值才是新路径
+
+---
+
+## 6. 度量与门禁
+
+### 6.1 统一度量工具（M0 交付）
+
+`bench/run_bench.py`：一条命令完成"启动 WebUI → 提交作业 → 采集阶段耗时/显存 → 写 JSON"，参数化 `--mode --layers --env --tag`。
+`bench/score.py`：读两份 result.json，输出加速比表 + 门禁判定（PASS/FAIL）。
+
+每次测量要求：单卡独占、无其他进程、连续 3 次取中位数、`LCAT_DIT_PROF=1 LCAT_DIT_FINE=1`。
+
+### 6.2 门禁清单
+
+| 门禁 | 命令 | 通过条件 |
+|---|---|---|
+| 算子契约 | `build-cuda/bin/lcat_ops_test.exe` | ALL PASS |
+| CUDA 自检 | `build-cuda/bin/lcat_cuda_test.exe` | ALL PASS |
+| DiT 数值对齐 | `build-cuda/bin/lcat_dit_align_test.exe` | cos ≥ 0.999 |
+| sol 注意力 | `build-cuda/bin/lcat_l1_test.exe` | 全绿 |
+| 端到端 | `python bench/run_bench.py --tag <x>` | 相对 master ≥1.3× |
+| 画质 | `python bench/compare.py a.mp4 b.mp4` | PSNR 差 ≤1 dB |
+
+---
+
+## 7. 里程碑
+
+| # | 内容 | 产出 | 单层预算 | 目标 |
+|---|---|---|---|---|
+| M0 | 度量工具 + 分配统计上线 + 基线固化 | `bench/run_bench.py`、`bench/score.py`（**已就绪**）、`LCAT_ALLOC_STAT` dump（待加） | — | 基线可一键复现 |
+| M1 | 路线 A（分配器 + 常驻 workspace + 预算器） | `perf/a-alloc` | 850 ms | ≤900 s（3.9×） |
+| M2 | 路线 D + E（cond 缓存 + 设备端反量化/预取） | `perf/d-cond`、`perf/e-weights` | 550 ms | ≤620 s |
+| M3 | 路线 C（注意力去分配 + 让稀疏真正生效） | `perf/c-attn` | 340 ms | ≤420 s |
+| M4 | 路线 B（int8 FFN，先 B0 探针再 B1 主路径） | `perf/b-int8-gemm` | 260 ms | ≤330 s |
+| M5 | int8 注意力 + 路线 F（VAE）+ 小算子开销收敛 | — | 98 ms | **≤130 s（对齐）** |
+| M6 | 尾项收敛 + 路线 G（段间流水/分段重标定） | — | 72 ms | **≤95 s（超越）** |
+
+换算口径：DiT 总时长 = 单层预算 × 48 层 × 16 步（2 段 × 8 步），再加 VAE 与前置开销。
+
+**M5 的隐含前提**：单层里还有三项需要单独收敛——cross（52 ms）、audio（27 ms）、mod（30 ms）。其中 cross 是真实算力（q/o 投影 + 注意力约 2.8 TFLOP，52 ms → 54 TFLOPS，只有 33% 峰值，int8 可到 ~15 ms）；audio 和 mod 合计 57 ms 对小算子来说明显过高，主要是 launch/sync 开销，应随 M1 的分配器修复一起塌掉。M1 完成后要立即用 `LCAT_DIT_FINE` 复核这三项，若没降下来，说明还有别的同步点在，先修它再进 M3。
+
+M1 完成后必须先重测一次全量基线并更新本文档第 1 节，后续所有对比以新基线为准。
+
+---
+
+## 8. 风险与预案
+
+| 风险 | 影响 | 预案 |
+|---|---|---|
+| arena 预留过多导致 OOM | 无法启动 | 预算器按 `cudaMemGetInfo` 动态算，预留失败降级为 pool |
+| int8 精度不达标 | 画质退化 | 保留 bf16 档；ConvRot 已压误差；逐层回退（`dense_blocks` 式白名单） |
+| cuBLAS int8 小 m 效率差 | B1 收益打折 | 走 B2 自定义 kernel；或只对 FFN 用 int8，注意力保持 bf16 |
+| 注意力 tile 改动引入数值偏差 | 对齐测试红 | 保留原 kernel，环境变量切换 |
+| 段间流水抢显存 | 抖动 | 默认关闭，显存 >4 GB 空闲才启用 |
+
+---
+
+## 9. 附录：复现命令
+
+```bat
+:: 构建（CUDA）
+scripts\build-native-cuda.cmd
+
+:: 启动带剖析的 WebUI
+cd dotnet\src\LongCatNetRuntime.WebUI\bin\Release\net8.0
+set LCAT_DIT_PROF=1
+set LCAT_DIT_FINE=1
+set LCAT_ALLOC_STAT=1
+LongCatNetRuntime.WebUI.exe --port 7869 --work-dir D:/AI/convert/digitalhuman/bench/dotnet/work
+```
+
+```bash
+# 统一基准（推荐，自动起停 + 落盘）
+python bench/run_bench.py --tag m1-a-alloc --env LCAT_DIT_PROF=1 --env LCAT_DIT_FINE=1
+python bench/score.py --base bench/dotnet/result_dotnet_cold.json \
+                      --cand bench/experiments/m1-a-alloc/result.json
+
+# 分层探针（只改层数，验证深度衰减）
+python bench/dotnet/probe_layers.py 2
+python bench/dotnet/probe_layers.py 48
+
+# 稠密注意力基准（真实几何）
+ATTN_SEQ=37440 ATTN_KSEQ=37952 ATTN_REP=2 build-cuda/bin/lcat_attn_bench.exe
+
+# 判别实验：关闭权重常驻，验证显存压力假设
+set LCAT_DIT_WRESIDENT=0
+```
+
+**已排除的伪归因**（避免重复走弯路）：
+
+- 不是稀疏/稠密分支选错：`premium`（Dense 注意力）在同几何下 20.5 min 未完成，`sol` 是 26.6 min，两条路都慢，且原因相同。
+- 不是张量核没启用：真实几何（37k token）下稠密注意力 157 TFLOPS，达 bf16 峰值的 95%。
+- 不是分段/帧数差异：.NET 少做 28% 画面（125 vs 173 帧）却慢 33×。
+- 不是权重文件读取：2 层时权重取用仅 15 ms。
+- 不是 kernel 写得差：同一 kernel 在 13.4 GB 显存下比 24.1 GB 快 10 倍。

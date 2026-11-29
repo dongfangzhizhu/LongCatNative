@@ -3628,21 +3628,35 @@ int lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n) {
  * device-resident streaming decoder:
  *   dst[ch*dst_f + dst_off + f] = src[ch*src_f + src_off + f], f in [0,n).
  * Used for frame_slice, cache2 build/update and frame_tail. */
+/* M8p: the old version decoded (ch, f, p) out of a flat index with two 64-bit
+ * divides per element and measured 33 GB/s on a 4090 -- 10x slower per byte
+ * than the elementwise kernels next to it.  (ch, f) now come straight from the
+ * grid, so the inner path is one add plus a load/store pair. */
 __global__ void lcat_vae_frames_copy_kernel(const float *__restrict__ src,
                                             float *__restrict__ dst,
-                                            int channels, int src_f, int dst_f,
-                                            int src_off, int dst_off, int n,
+                                            int src_f, int dst_f,
+                                            int src_off, int dst_off,
                                             long plane) {
-    long total = (long)channels * n * plane;
-    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
-         idx += (long)gridDim.x * blockDim.x) {
-        long ch = idx / (n * plane);
-        long rem = idx % (n * plane);
-        int f = (int)(rem / plane);
-        long p = rem % plane;
-        dst[(ch * dst_f + dst_off + f) * plane + p] =
-            src[(ch * src_f + src_off + f) * plane + p];
-    }
+    const long p = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= plane) return;
+    const long o = ((long)blockIdx.y * dst_f + dst_off + blockIdx.z) * plane + p;
+    const long i = ((long)blockIdx.y * src_f + src_off + blockIdx.z) * plane + p;
+    dst[o] = src[i];
+}
+
+/* float4 form: 4x fewer blocks and 16 B transactions.  Requires plane % 4 == 0
+ * and 16 B-aligned pointers, which holds for every device buffer in this file
+ * (cudaMalloc base + whole-frame offsets). */
+__global__ void lcat_vae_frames_copy_v4_kernel(const float4 *__restrict__ src,
+                                               float4 *__restrict__ dst,
+                                               int src_f, int dst_f,
+                                               int src_off, int dst_off,
+                                               long plane4) {
+    const long p = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= plane4) return;
+    const long o = ((long)blockIdx.y * dst_f + dst_off + blockIdx.z) * plane4 + p;
+    const long i = ((long)blockIdx.y * src_f + src_off + blockIdx.z) * plane4 + p;
+    dst[o] = src[i];
 }
 
 int lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
@@ -3653,12 +3667,21 @@ int lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
         src_off < 0 || dst_off < 0 || src_off + n > src_frames ||
         dst_off + n > dst_frames)
         return set_error_msg("vae_frames_copy: bad arguments");
-    long total = (long)channels * n * (long)plane;
-    int blocks = (int)((total + 255) / 256);
-    if (blocks > 65535) blocks = 65535;
-    lcat_vae_frames_copy_kernel<<<blocks, 256>>>(
-        d_src, d_dst, channels, src_frames, dst_frames, src_off, dst_off, n,
-        (long)plane);
+    const long plane_l = (long)plane;
+    if ((plane_l & 3) == 0 &&
+        (((uintptr_t)d_src | (uintptr_t)d_dst) & 15u) == 0) {
+        const long plane4 = plane_l >> 2;
+        dim3 grid((unsigned)((plane4 + 255) / 256), (unsigned)channels,
+                  (unsigned)n);
+        lcat_vae_frames_copy_v4_kernel<<<grid, 256>>>(
+            (const float4 *)d_src, (float4 *)d_dst, src_frames, dst_frames,
+            src_off, dst_off, plane4);
+    } else {
+        dim3 grid((unsigned)((plane_l + 255) / 256), (unsigned)channels,
+                  (unsigned)n);
+        lcat_vae_frames_copy_kernel<<<grid, 256>>>(
+            d_src, d_dst, src_frames, dst_frames, src_off, dst_off, plane_l);
+    }
     return set_cuda_error("vae_frames_copy_dev", cudaGetLastError());
 }
 

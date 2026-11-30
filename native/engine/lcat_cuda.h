@@ -354,6 +354,9 @@ int   lcat_cuda_vae_attention_dev(const float *d_qkv, int channels, int frames,
                                   int tokens, float *d_out);
 int   lcat_cuda_vae_nearest2x_dev(const float *d_src, size_t src_stride,
                                   float *d_out, int c, int h, int w);
+int   lcat_cuda_vae_nearest2x_dev_strided(const float *d_src, size_t src_stride,
+                                          float *d_out, size_t dst_stride,
+                                          int c, int h, int w);
 int   lcat_cuda_vae_silu_dev(float *d_x, size_t n);
 int   lcat_cuda_vae_add_dev(float *d_x, const float *d_y, size_t n);
 int   lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n);

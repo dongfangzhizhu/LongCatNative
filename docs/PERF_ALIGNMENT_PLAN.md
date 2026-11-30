@@ -1555,3 +1555,74 @@ FFN 的 10.1 TFLOP 在 72.5 ms 内跑完 = **139.7 TFLOPS，是 bf16 峰值 163 
 **结论：DiT 的 FFN 路径已经到顶，后续只能从「GEMM 之外」找**——每层 52 ms 的
 未归因间隙（§22）和 self-attention 的 112 ms 才是真正的目标，而这两者都指向
 kernel 发射间隙，标准解法是 CUDA Graph。
+
+---
+
+## 27. M9g：up0/up1 的 t_up 设备链（解码 62.5 s → 36.0 s）
+
+### 27.1 为什么这两个阶段一直留在主机上
+
+`upblock_run_stream_dev` 的入口守卫是 `if (up->t_up || ...) return 0;`——t_up 阶段
+的 Resample 不是逐帧上采样，而是：
+
+1. `Conv3d(3,1,1)` 只作用在帧 `[1, t)`（`slice[i] = whole[i+1]`），输出两半
+   `2*res_out` 通道；
+2. 两半按 `out[2k+1] / out[2k+2]` 交错散回，`out[0]` 单独取 `whole[0]` 的上采样。
+
+一个 chunk 产不出自己的输出帧（`y[k]` 跨 chunk 边界），所以主机回退路径干脆
+整段重算，每次 conv 都上传/下载一次——up1 因此要 28.7 s。
+
+### 27.2 设备侧的做法
+
+resblock 仍然逐 chunk 流式跑（它们只回看 2 帧，分块是精确的），但结果**累积到
+一个整段设备缓冲** `d_whole`。然后：
+
+- 时间卷积按批做：要产 `y[c .. c+nc)` 只需要 `P[c-1 .. c+nc+1)`（`nc+2` 帧），
+  `P[0] = 0`、`P[i] = whole[i]`，正好是 `slice` 的两帧前零填充；
+- 空间卷积 `kernel_t = 1`，所以按帧批量做是精确的——一批 `2*nc` 帧一次 conv。
+
+索引恒等式（从 `upblock_run` 主机分支反推）：
+
+```
+y[i]      = w0*P[i-1] + w1*P[i] + w2*P[i+1]
+out[2k+1] = spatial(n2x(y[0][k]))     out[2k+2] = spatial(n2x(y[1][k]))
+```
+
+### 27.3 结果（同机同参，`lcat_vae_bench`，latent 16×24×60×104 → 3×93×480×832）
+
+| 项 | t_up 关 | t_up 开 | 变化 |
+|---|---:|---:|---:|
+| up0 | 2.7 s（含在主机路径） | **0.64 s** | |
+| up1 | **28.7 s** | **4.10 s** | **−24.6 s** |
+| up2 | 14.05 s | 12.86 s | 噪声 |
+| up3 | 15.66 s | 16.73 s | 噪声 |
+| 单段解码 | **62.5 s** | **36.0 s** | **−26.5 s** |
+
+两段解码 = −53 s。回滚开关 `LCAT_VAE_TUP=0`（还有 `LCAT_VAE_TUP_MAX_MB` 限制
+整段缓冲，默认 4096 MB，超了自动回主机路径）。
+
+### 27.4 一致性证据
+
+- 端到端输出（同一二进制，只切 `LCAT_VAE_TUP`）：`rms=0.3209 max=1.1984`，
+  **四项数字完全相同**。
+- 小几何（8×8×6，可全量导出）逐阶段 PSNR：`up0` 78.31 dB、`up1` 73.89 dB、
+  `up2` 74.58 dB、`head` 76.11 dB——全部是 bf16 卷积噪声量级，与已接受的
+  f32→bf16 卷积改动（42.86 dB）同源。
+- `lcat_l5_vae_test` ALL PASS（max 4.77e-06，cosine 1.000000000）。
+
+### 27.5 过程中撞到的三个坑（都值得记住）
+
+1. **`hidden` / `cur` / `nxt` 按 `up->in` 分配是错的。** up1 的第一个 resblock
+   把 192 变 384，之后乒乓缓冲里要写 384 通道。up0/up2/up3 恰好 `in == res_out`，
+   所以这条路径一直没暴露。现象是 `cudaErrorIllegalAddress`，而且报在**下一个**
+   conv 上，很容易误判。现在按 `max(in, res_out, 各 resblock.in)` 分配。
+2. **`whole[0]` 必须当成零帧。** 主机路径的 `slice` 只取 `[1, t)`，设备侧一开始
+   把 `whole[0]` 也喂进时间卷积，PSNR 直接为负。
+3. **`nearest2x` 写的是 `[frame][channel][plane]`，而 conv3d 读的是
+   `[channel][frame][plane]`。** 帧数为 1 时两者完全一样——这正是逐帧路径一直
+   正确、一改成批量就崩的原因。加了 `lcat_cuda_vae_nearest2x_dev_strided`
+   （多一个 `dst_stride`），按 `d_n2x + jj*out_plane`、跨度为 `2*nc*out_plane`
+   写入，批量空间卷积就对了。
+
+顺带一个测量纪律：这台机器 C 盘长期 100% 满，`dump_stage` 的 `fwrite` 会静默
+写 0 字节。看到「文件存在但大小为 0」先查磁盘，别怀疑代码。

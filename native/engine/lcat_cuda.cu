@@ -2996,6 +2996,12 @@ static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
                 desc->pad_front, desc->pad_spatial,
                 out_t, out_h, out_w, k_total, (int)begin, n_count);
         CONV_MARK(t_im);
+        if (getenv("LCAT_VAE_CONV_DBG")) {
+            cudaError_t e_ = cudaGetLastError();
+            fprintf(stderr, "conv-dbg im2col %s x=%p w=%p out=%p k=%ld n=%ld\n",
+                    cudaGetErrorString(e_), (const void *)d_x,
+                    (const void *)d_weight, (void *)d_out, k_total, n_total);
+        }
 
         float *gemm_dst = single_chunk ? d_out : sc->dtmp;
         if (use_bf16) {
@@ -3902,7 +3908,8 @@ int lcat_cuda_vae_rms_norm_dev(const float *d_x, const float *d_gamma,
 __global__ void lcat_vae_nearest2x_kernel(const float *__restrict__ src,
                                           float *__restrict__ out,
                                           int c, int h, int w,
-                                          long src_stride) {
+                                          long src_stride,
+                                          long dst_stride) {
     int h2 = h * 2, w2 = w * 2;
     long total = (long)c * h2 * w2;
     for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -3911,20 +3918,34 @@ __global__ void lcat_vae_nearest2x_kernel(const float *__restrict__ src,
         long rem = idx % ((long)h2 * w2);
         int y = (int)(rem / w2);
         int x = (int)(rem % w2);
-        out[idx] = src[(long)ch * src_stride + (long)(y >> 1) * w + (x >> 1)];
+        out[(long)ch * dst_stride + rem] =
+            src[(long)ch * src_stride + (long)(y >> 1) * w + (x >> 1)];
     }
 }
 
-int lcat_cuda_vae_nearest2x_dev(const float *d_src, size_t src_stride,
-                                float *d_out, int c, int h, int w) {
+/* dst_stride lets the caller scatter the result into a channel-major
+ * [C][T][plane] volume one frame at a time, which is the layout every conv3d
+ * expects.  Writing the frames contiguously instead produces [T][C][plane];
+ * that is indistinguishable for a single frame, which is why the per-frame
+ * callers never noticed. */
+int lcat_cuda_vae_nearest2x_dev_strided(const float *d_src, size_t src_stride,
+                                        float *d_out, size_t dst_stride,
+                                        int c, int h, int w) {
     if (!d_src || !d_out || c < 1 || h < 1 || w < 1)
         return set_error_msg("vae_nearest2x: bad arguments");
     long total = (long)c * (h * 2) * (w * 2);
     int blocks = (int)((total + 255) / 256);
     if (blocks > 65535) blocks = 65535;
     lcat_vae_nearest2x_kernel<<<blocks, 256>>>(
-        d_src, d_out, c, h, w, (long)src_stride);
+        d_src, d_out, c, h, w, (long)src_stride, (long)dst_stride);
     return set_cuda_error("vae_nearest2x_dev", cudaGetLastError());
+}
+
+int lcat_cuda_vae_nearest2x_dev(const float *d_src, size_t src_stride,
+                                float *d_out, int c, int h, int w) {
+    return lcat_cuda_vae_nearest2x_dev_strided(d_src, src_stride, d_out,
+                                               (size_t)(h * 2) * (size_t)(w * 2),
+                                               c, h, w);
 }
 
 __global__ void lcat_vae_silu_kernel(float *__restrict__ x, long n) {

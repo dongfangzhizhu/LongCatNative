@@ -955,6 +955,11 @@ typedef struct {
     float *cur, *nxt, *hidden, *main, *main2;
     float *hidden_ext, *main_ext, *main2_ext, *out_ext, *sc_buf;
     float *patch, *patch2, *out_chunk;
+    /* M9g t_up only: the time conv sees frames [1, t) of the whole clip, so a
+     * t_up stage accumulates its resblock result here instead of handing out
+     * one chunk at a time. */
+    float *d_whole, *d_tc_in, *d_tc_out, *d_n2x, *d_sp_out;
+    int tup_nb;
     float *d_cache[VAE_RES_BLOCKS][2];
     float *dst;                /* host output; NULL when a sink consumes it */
     double t_conv, t_copy, t_ew, t_io, t_mark;   /* M8o diagnostics */
@@ -971,6 +976,9 @@ static void up_dev_close(vae_up_dev *s) {
     lcat_cuda_vae_dev_free(s->sc_buf);
     lcat_cuda_vae_dev_free(s->patch); lcat_cuda_vae_dev_free(s->patch2);
     lcat_cuda_vae_dev_free(s->out_chunk);
+    lcat_cuda_vae_dev_free(s->d_whole); lcat_cuda_vae_dev_free(s->d_tc_in);
+    lcat_cuda_vae_dev_free(s->d_tc_out); lcat_cuda_vae_dev_free(s->d_n2x);
+    lcat_cuda_vae_dev_free(s->d_sp_out);
     free(s->dst);
     s->dst = NULL;
 }
@@ -987,34 +995,49 @@ static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
     s->out_plane = (size_t)(up->up_flag ? 2 * h : h) *
                    (size_t)(up->up_flag ? 2 * w : w);
     s->t_mark = g_vae_prof ? vae_now_ms() : 0.0;
+    int in_max = up->in;
+    for (int j = 0; j < VAE_RES_BLOCKS; ++j)
+        if (up->res[j].in > in_max) in_max = up->res[j].in;
     if (want_host_out) {
-        size_t dst_elems = (size_t)up->out * t * s->out_plane;
+        /* A t_up stage emits 2t-1 frames, not t. */
+        size_t dst_elems = (size_t)up->out * (up->t_up ? 2 * t - 1 : t) *
+                           s->out_plane;
         s->dst = (float *)malloc(dst_elems * sizeof(float));
         if (!s->dst) {
             vae_fail(error, error_size, "VAE stream dev OOM");
             return 0;
         }
     }
-    /* Ping-pong activations: cur = current n-frame slice (up->in channels),
-     * nxt = resblock result (up->res_out channels).  up2/up3 have in == out
-     * for every resblock, so one size fits both. */
+    /* Ping-pong activations: cur = current n-frame slice, nxt = resblock
+     * result.  Both must hold res_out channels: the ping-pong swaps them after
+     * every resblock, so up1 (in 192 -> out 384) writes 384 channels into cur
+     * from its second resblock on.  up0/up2/up3 have in == res_out and were
+     * the only stages on this path, which is why the short buffer never
+     * showed up before. */
+    const size_t ping_c = up->res_out > up->in ? (size_t)up->res_out
+                                               : (size_t)up->in;
     s->cur = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->in * step * s->in_plane * sizeof(float));
+        ping_c * step * s->in_plane * sizeof(float));
     s->nxt = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->res_out * step * s->in_plane * sizeof(float));
+        ping_c * step * s->in_plane * sizeof(float));
+    /* A stage's resblocks are not all the stage's input width: up1 goes
+     * 192 -> 384 on its first resblock and stays there, so the norm/silu
+     * scratch must be sized by the widest resblock input, not by up->in.
+     * Sizing it by up->in let the later resblocks write past the buffer and
+     * corrupted whatever cudaMalloc had placed after it. */
+    s->hidden = (float *)lcat_cuda_vae_dev_alloc(
+        (size_t)in_max * step * s->in_plane * sizeof(float));
     /* Compact [C,n,H,W] intermediates.  The extended causal-conv buffers
      * below stride by (2+n) frames per channel, so their tails cannot be
      * passed directly to norm/silu/cache-update kernels, which all assume
      * channel stride n*H*W. */
-    s->hidden = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->in * step * s->in_plane * sizeof(float));
     s->main = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)up->res_out * step * s->in_plane * sizeof(float));
     s->main2 = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)up->res_out * step * s->in_plane * sizeof(float));
     /* Each causal conv sees [cache(2) | n new frames] channel-major. */
     s->hidden_ext = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->in * (2 + step) * s->in_plane * sizeof(float));
+        (size_t)in_max * (2 + step) * s->in_plane * sizeof(float));
     s->main_ext = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)up->res_out * (2 + step) * s->in_plane * sizeof(float));
     s->main2_ext = (float *)lcat_cuda_vae_dev_alloc(
@@ -1023,7 +1046,7 @@ static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
         (size_t)up->res_out * (2 + step) * s->in_plane * sizeof(float));
     s->sc_buf = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)up->res_out * step * s->in_plane * sizeof(float));
-    if (up->up_flag) {
+    if (up->up_flag && !up->t_up) {
         s->patch = (float *)lcat_cuda_vae_dev_alloc(
             (size_t)up->res_out * s->out_plane * sizeof(float));
         s->patch2 = (float *)lcat_cuda_vae_dev_alloc(
@@ -1034,7 +1057,8 @@ static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
     if (!s->cur || !s->nxt || !s->hidden || !s->main || !s->main2 ||
         !s->hidden_ext || !s->main_ext || !s->main2_ext || !s->out_ext ||
         !s->sc_buf ||
-        (up->up_flag && (!s->patch || !s->patch2 || !s->out_chunk))) {
+        (up->up_flag && !up->t_up &&
+         (!s->patch || !s->patch2 || !s->out_chunk))) {
         vae_fail(error, error_size, "VAE stream dev scratch OOM");
         up_dev_close(s);
         return 0;
@@ -1062,18 +1086,15 @@ static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
         lcat_cuda_dev_sync(); double n_ = vae_now_ms(); \
         (s)->acc += n_ - (s)->t_mark; (s)->t_mark = n_; } } while (0)
 
-/* One chunk: d_in is [up->in][n][h*w] on the device for frames [a, a+n).
- * Writes the result to s->dst when opened for host output, otherwise hands
- * the device buffer to the sink. */
-static int up_dev_chunk(vae_up_dev *s, const float *d_in, int n, int a, int t,
-                        vae_stage_sink sink, void *sink_ctx,
-                        char *error, size_t error_size) {
+/* Resblocks for one chunk: d_in [up->in][n][h*w] on the device for frames
+ * [a, a+n) -> *out_src = compact [up->res_out][n][h*w], also on the device.
+ * Split out of up_dev_chunk so the t_up path (M9g) can reuse it: a t_up stage
+ * accumulates these chunks into one whole-clip buffer before its Resample. */
+static int up_dev_resblocks(vae_up_dev *s, const float *d_in, int n,
+                            float **out_src, char *error, size_t error_size) {
     const vae_up *up = s->up;
     const int h = s->h, w = s->w;
-    const int h2 = up->up_flag ? 2 * h : h;
-    const int w2 = up->up_flag ? 2 * w : w;
     const size_t in_plane = s->in_plane;
-    const size_t out_plane = s->out_plane;
     const int keep = n < 2 ? n : 2;
     const int skip = n - keep;
     int ok = 1;
@@ -1168,6 +1189,26 @@ static int up_dev_chunk(vae_up_dev *s, const float *d_in, int n, int a, int t,
         float *tmp = src; src = dstc; dstc = tmp;   /* ping-pong */
     }
     if (!ok) return 0;
+    *out_src = src;
+    return 1;
+}
+
+/* One chunk: d_in is [up->in][n][h*w] on the device for frames [a, a+n).
+ * Writes the result to s->dst when opened for host output, otherwise hands
+ * the device buffer to the sink. */
+static int up_dev_chunk(vae_up_dev *s, const float *d_in, int n, int a, int t,
+                        vae_stage_sink sink, void *sink_ctx,
+                        char *error, size_t error_size) {
+    const vae_up *up = s->up;
+    const int h = s->h, w = s->w;
+    const int h2 = up->up_flag ? 2 * h : h;
+    const int w2 = up->up_flag ? 2 * w : w;
+    const size_t in_plane = s->in_plane;
+    const size_t out_plane = s->out_plane;
+    int ok = 1;
+    float *src = NULL;
+
+    if (!up_dev_resblocks(s, d_in, n, &src, error, error_size)) return 0;
 
     /* Output: spatial upsample + spatial conv into a compact chunk, then
      * either one strided download into the host [C,t,H,W] destination or a
@@ -1201,6 +1242,244 @@ static int up_dev_chunk(vae_up_dev *s, const float *d_in, int n, int a, int t,
     return 1;
 }
 
+/* M9g: t_up stages on the device.
+ *
+ * up0 and up1 were the last two stages on the host path (2.3 s and 16.5 s of
+ * a 46.7 s segment).  Their Resample is not the plain per-frame upsample the
+ * chunk-local path handles: a Conv3d(3,1,1) runs over frames [1, t) of the
+ * resblock result and produces two interleaved halves, scattered back as
+ * out[2k+1] / out[2k+2], with out[0] taken straight from frame 0.  A chunk
+ * cannot produce its own output frames because y[k] straddles the chunk
+ * boundary, so the host fallback re-ran everything whole-clip with one
+ * upload/download per conv call.
+ *
+ * Here the resblocks still stream chunk by chunk (they only look back two
+ * frames, so chunking is exact) but accumulate into one whole-clip device
+ * buffer.  The time conv then runs as a few batched GEMMs with a 2-frame
+ * backward halo, and the spatial upsample as one batched conv per output
+ * batch -- the spatial conv has kernel_t = 1, so batching over frames is
+ * exact.
+ *
+ * Index identities, taken from upblock_run's host branch:
+ *   slice[i] = act[i+1]
+ *   y[i]     = w0*slice[i-2] + w1*slice[i-1] + w2*slice[i]   (pad_front = 2)
+ *            = w0*whole[i-1] + w1*whole[i] + w2*whole[i+1]
+ *   out[2k+1] = spatial(n2x(y[0*res_out + k]))
+ *   out[2k+2] = spatial(n2x(y[1*res_out + k]))
+ * A batch of y frames [c, c+nc) therefore needs whole frames [c-1, c+nc+1)
+ * and lands at output frames [2c+1, 2c+2nc+1).
+ */
+static int tup_enabled(void) {
+    const char *e = getenv("LCAT_VAE_TUP");
+    return !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+}
+
+/* Whole-clip resblock result plus the per-batch buffers.  Bounded so a long
+ * clip falls back to the host path instead of exhausting the device pool. */
+static size_t tup_budget_bytes(void) {
+    const char *e = getenv("LCAT_VAE_TUP_MAX_MB");
+    long mb = e ? atol(e) : 4096;
+    if (mb <= 0) mb = 4096;
+    return (size_t)mb * 1024u * 1024u;
+}
+
+static int tup_alloc(vae_up_dev *s, int t, int h, int w, char *error,
+                     size_t error_size) {
+    const vae_up *up = s->up;
+    const size_t in_plane = (size_t)h * w;
+    const size_t out_plane = s->out_plane;
+    /* Output frames per batch, sized so the nearest2x staging buffer stays
+     * near 1.2 GB (it holds 2*nb frames of res_out channels). */
+    int nb = 8;
+    const size_t per_frame = (size_t)up->res_out * out_plane * sizeof(float);
+    if (per_frame) {
+        size_t m = ((size_t)1200 * 1024u * 1024u) / (per_frame * 2);
+        if (m < 1) m = 1;
+        if (m > 16) m = 16;
+        nb = (int)m;
+    }
+    if (nb > t - 1) nb = t - 1;
+    if (nb < 1) nb = 1;
+    s->tup_nb = nb;
+    s->d_whole = (float *)lcat_cuda_vae_dev_alloc(
+        (size_t)up->res_out * t * in_plane * sizeof(float));
+    s->d_tc_in = (float *)lcat_cuda_vae_dev_alloc(
+        (size_t)up->res_out * (nb + 2) * in_plane * sizeof(float));
+    s->d_tc_out = (float *)lcat_cuda_vae_dev_alloc(
+        (size_t)2 * up->res_out * (nb + 2) * in_plane * sizeof(float));
+    s->d_n2x = (float *)lcat_cuda_vae_dev_alloc(
+        (size_t)up->res_out * 2 * nb * out_plane * sizeof(float));
+    s->d_sp_out = (float *)lcat_cuda_vae_dev_alloc(
+        (size_t)up->out * 2 * nb * out_plane * sizeof(float));
+    if (!s->d_whole || !s->d_tc_in || !s->d_tc_out || !s->d_n2x ||
+        !s->d_sp_out) {
+        vae_fail(error, error_size, "VAE stream dev t_up scratch OOM");
+        return 0;
+    }
+    return 1;
+}
+
+static int tup_emit(vae_up_dev *s, const float *d_frames, int nf, int a_out,
+                    int t_main, int h2, int w2, vae_stage_sink sink,
+                    void *sink_ctx, char *error, size_t error_size) {
+    if (sink) {
+        if (!sink(sink_ctx, d_frames, nf, a_out, t_main, h2, w2))
+            return vae_fail(error, error_size, "stream_dev: t_up sink");
+    } else if (!lcat_cuda_vae_download_frames_strided(d_frames, s->dst,
+                   s->up->out, t_main, a_out, nf, s->out_plane)) {
+        return vae_fail(error, error_size, "stream_dev: t_up download");
+    }
+    return 1;
+}
+
+static int upblock_run_stream_dev_tup(const vae_up *up, const float *act,
+                                      int t, int h, int w, int step,
+                                      vae_stage_sink sink, void *sink_ctx,
+                                      float **out, char *error,
+                                      size_t error_size) {
+    if (out) *out = NULL;
+    if (!tup_enabled() || t < 2) return 0;
+    const size_t in_plane = (size_t)h * w;
+    const size_t out_plane = (size_t)(up->up_flag ? 2 * h : h) *
+                             (size_t)(up->up_flag ? 2 * w : w);
+    const int h2 = up->up_flag ? 2 * h : h;
+    const int w2 = up->up_flag ? 2 * w : w;
+    const int t_main = 2 * t - 1;
+    if ((size_t)up->res_out * (size_t)t * in_plane * sizeof(float) >
+        tup_budget_bytes())
+        return 0;   /* too long a clip for a whole-clip device buffer */
+
+    vae_up_dev s;
+    if (!up_dev_open(&s, up, t, h, w, step, sink == NULL, error, error_size))
+        return 0;
+    if (!tup_alloc(&s, t, h, w, error, error_size)) {
+        up_dev_close(&s);
+        return 0;
+    }
+
+    int ok = 1;
+    /* Phase A: resblocks, chunk by chunk, accumulated into d_whole. */
+    for (int a = 0; a < t && ok; a += step) {
+        int n = a + step < t ? step : t - a;
+        float *src = NULL;
+        if (!lcat_cuda_vae_upload_frames_strided(act, s.cur, up->in, t, a, n,
+                                                 s.in_plane)) {
+            vae_fail(error, error_size, "stream_dev: t_up chunk upload");
+            ok = 0; break;
+        }
+        DEV_MARK(&s, t_io);
+        if (!up_dev_resblocks(&s, s.cur, n, &src, error, error_size)) {
+            ok = 0; break;
+        }
+        if (!lcat_cuda_vae_frames_copy_dev(src, s.d_whole, up->res_out, n, t,
+                                           0, a, n, in_plane)) {
+            vae_fail(error, error_size, "stream_dev: t_up accumulate");
+            ok = 0; break;
+        }
+        DEV_MARK(&s, t_copy);
+    }
+
+    /* Phase B, output frame 0: straight upsample of resblock frame 0. */
+    if (ok) {
+        if (!lcat_cuda_vae_nearest2x_dev(s.d_whole, (size_t)t * in_plane,
+                                         s.d_n2x, up->res_out, h, w) ||
+            !lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 1, h2, w2,
+                s.d_n2x, up->spatial.d_weight, up->spatial.d_bias,
+                s.d_sp_out)) {
+            vae_fail(error, error_size, "stream_dev: t_up frame0");
+            ok = 0;
+        }
+        DEV_MARK(&s, t_conv);
+        if (ok) {
+            ok = tup_emit(&s, s.d_sp_out, 1, 0, t_main, h2, w2, sink,
+                          sink_ctx, error, error_size);
+            DEV_MARK(&s, t_io);
+        }
+    }
+
+    /* Phase B, the interleaved rest: y frames [c, c+nc) -> out [2c+1, 2c+2nc+1). */
+    const int nb = s.tup_nb;
+    for (int c = 0; ok && c < t - 1; c += nb) {
+        const int nc = t - 1 - c < nb ? t - 1 - c : nb;
+        const int need = nc + 2;
+        const int src0 = c - 1;
+        /* The time conv only sees frames [1, t) of the clip: the host path
+         * copies act[1..t) into slice and zero-pads 2 frames at the front, so
+         * whole[0] never enters it.  P is that padded view -- P[0] = 0,
+         * P[i] = whole[i] for i >= 1 -- and a batch of y frames [c, c+nc)
+         * needs P[c-1 .. c+nc+1).  Copying from lo = max(src0, 1) is what
+         * zeroes both P[-1] and P[0]. */
+        const int lo = src0 < 1 ? 1 : src0;
+        const int hi = src0 + need > t ? t : src0 + need;
+        /* Everything outside the copied window stays zero, which is exactly
+         * the padding the host path gets from slice's zero front. */
+        if (!lcat_cuda_vae_zero_dev(s.d_tc_in,
+                                    (size_t)up->res_out * need * in_plane)) {
+            vae_fail(error, error_size, "stream_dev: t_up tconv clear");
+            ok = 0; break;
+        }
+        if (hi > lo &&
+            !lcat_cuda_vae_frames_copy_dev(s.d_whole, s.d_tc_in, up->res_out,
+                t, need, lo, lo - src0, hi - lo, in_plane)) {
+            vae_fail(error, error_size, "stream_dev: t_up tconv input");
+            ok = 0; break;
+        }
+        DEV_MARK(&s, t_copy);
+        if (!lcat_cuda_vae_conv3d_dev(&up->time_conv.desc, need, h, w,
+                s.d_tc_in, up->time_conv.d_weight, up->time_conv.d_bias,
+                s.d_tc_out)) {
+            vae_fail(error, error_size, "stream_dev: t_up tconv");
+            ok = 0; break;
+        }
+        DEV_MARK(&s, t_conv);
+        /* Sub-frame jj -> half b = jj&1, y index k = jj>>1, whose conv output
+         * sits at frame 2+k of that half. */
+        for (int jj = 0; jj < 2 * nc && ok; ++jj) {
+            const int k = jj >> 1, b = jj & 1;
+            /* Channel-major: the batched spatial conv below reads
+             * [C][2*nc][plane], so frame jj goes to channel c's slot jj. */
+            if (!lcat_cuda_vae_nearest2x_dev_strided(
+                    s.d_tc_out + ((size_t)b * up->res_out * need + 2 + k) *
+                                 in_plane,
+                    (size_t)need * in_plane,
+                    s.d_n2x + (size_t)jj * out_plane,
+                    (size_t)(2 * nc) * out_plane,
+                    up->res_out, h, w)) {
+                vae_fail(error, error_size, "stream_dev: t_up nearest2x");
+                ok = 0;
+            }
+        }
+        if (!ok) break;
+        DEV_MARK(&s, t_ew);
+        if (!lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 2 * nc, h2, w2,
+                s.d_n2x, up->spatial.d_weight, up->spatial.d_bias,
+                s.d_sp_out)) {
+            vae_fail(error, error_size, "stream_dev: t_up spatial");
+            ok = 0; break;
+        }
+        DEV_MARK(&s, t_conv);
+        if (!tup_emit(&s, s.d_sp_out, 2 * nc, 2 * c + 1, t_main, h2, w2,
+                      sink, sink_ctx, error, error_size)) {
+            ok = 0; break;
+        }
+        DEV_MARK(&s, t_io);
+    }
+
+    if (g_vae_prof)
+        fprintf(stderr, "vae-prof stream_dev_tup t=%d %dx%d step=%d nb=%d  "
+                "conv %8.1f  copy %8.1f  ew %8.1f  io %8.1f ms\n",
+                t, h, w, step, s.tup_nb, s.t_conv, s.t_copy, s.t_ew, s.t_io);
+    if (!ok) {
+        if (error && error_size && !error[0])
+            snprintf(error, error_size, "stream_dev: t_up unknown failure");
+        up_dev_close(&s);
+        return 0;
+    }
+    if (out) { *out = s.dst; s.dst = NULL; }
+    up_dev_close(&s);
+    return 1;
+}
+
 /* Driver: opens the stage and feeds it every chunk from the host tensor.
  * With a sink the stage never allocates a host output, and *out stays NULL. */
 static int upblock_run_stream_dev(const vae_up *up, const float *act,
@@ -1208,9 +1487,11 @@ static int upblock_run_stream_dev(const vae_up *up, const float *act,
                                   vae_stage_sink sink, void *sink_ctx,
                                   float **out, char *error, size_t error_size) {
     if (out) *out = NULL;
-    if (up->t_up || step <= 0 || !g_vae_stream_up || !g_vae_gpu ||
-        !g_vae_stream_dev)
+    if (step <= 0 || !g_vae_stream_up || !g_vae_gpu || !g_vae_stream_dev)
         return 0;   /* caller falls back to upblock_run_stream */
+    if (up->t_up)
+        return upblock_run_stream_dev_tup(up, act, t, h, w, step, sink,
+                                          sink_ctx, out, error, error_size);
     vae_up_dev s;
     if (!up_dev_open(&s, up, t, h, w, step, sink == NULL, error, error_size))
         return 0;
@@ -1716,9 +1997,15 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
     int fused_head = 0;
     float *head_out = NULL;
     for (int i = 0; ok && i < VAE_UP_BLOCKS; ++i) {
-        int stream_stage = g_vae_stream_up && !d->ups[i].t_up &&
+        int stream_stage = g_vae_stream_up &&
                            (g_vae_stream_up_stage < 0 ||
                             g_vae_stream_up_stage == i);
+        /* The host streaming path still excludes t_up stages (it has no
+         * Resample handling for them), so a t_up stage that declines the
+         * device path must land back on the chunked host path it always
+         * used -- not on upblock_run_stream, which would silently switch it
+         * to a whole-clip run and change the numerics. */
+        int host_stream_stage = stream_stage && !d->ups[i].t_up;
         /* The last up-stage feeds the head directly: at 480x832/96ch the
          * activation is 14.3 GB, and downloading then re-uploading it cost
          * more than the whole resblock chain. */
@@ -1752,10 +2039,13 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
             (void)upblock_run_stream_dev(&d->ups[i], act, t, h, w,
                                          g_vae_stream_step, NULL, NULL, &next,
                                          error, error_size);
+            if (!next && g_vae_prof && error && error_size && error[0])
+                fprintf(stderr, "vae-prof up%d dev declined: %s (cuda: %s)\n",
+                        i, error, lcat_cuda_last_error());
             if (!next && error && error_size)
                 error[0] = 0;  /* device path declined; fall back silently */
         }
-        if (!next && !fused_head && stream_stage)
+        if (!next && !fused_head && host_stream_stage)
             next = upblock_run_stream(&d->ups[i], act, t, h, w,
                                       g_vae_stream_step, error, error_size);
         if (!next && !fused_head)

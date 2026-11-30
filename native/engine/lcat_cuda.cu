@@ -3341,7 +3341,17 @@ int lcat_cuda_conv2d_nchw_host_dev_w(const float *x_host, int B, int I,
                           cudaMemcpy(out_host, sc->d_out, out_bytes, cudaMemcpyDeviceToHost));
 }
 
-/* Host wrapper: upload the activation, run the device kernel, copy back. */
+/* defined below next to the VAE frame-copy helpers */
+static float *vae_stage_get(size_t elems);
+
+/* Host wrapper: upload the activation, run the device kernel, copy back.
+ *
+ * M9c: this is the path every host-side resblock/upsample conv takes (up1 in
+ * the real job is ~11 convs per chunk, 132 per segment).  It used to
+ * cudaMalloc/cudaFree both ends per call -- and cudaFree implicitly syncs the
+ * device -- and to copy through pageable memory at ~2.3 GB/s.  Reuse the
+ * device pool and the pinned staging buffer instead; the numbers are bitwise
+ * identical, only the transport changes. */
 static int vae_conv3d_sgemm(const lcat_conv3d_desc *desc,
                             int in_t, int in_h, int in_w,
                             const float *x, const float *d_weight,
@@ -3349,23 +3359,50 @@ static int vae_conv3d_sgemm(const lcat_conv3d_desc *desc,
                             int out_t, int out_h, int out_w) {
     const long out_c = desc->out_channels;
     const long n_total = (long)out_t * out_h * out_w;
+    const size_t in_elems = (size_t)desc->in_channels * in_t * in_h * in_w;
+    const size_t out_elems = (size_t)out_c * (size_t)n_total;
     float *dx = NULL, *dout = NULL;
     int ok = 0;
-    if (!upload_array(x, (size_t)desc->in_channels * in_t * in_h * in_w, &dx))
-        return 0;
-    if (!set_cuda_error("cudaMalloc(conv3d out)",
-                        cudaMalloc((void **)&dout,
-                                   (size_t)out_c * (size_t)n_total *
-                                   sizeof(float)))) goto cleanup;
+    dx = (float *)lcat_cuda_dev_alloc_bytes(in_elems * sizeof(float));
+    dout = (float *)lcat_cuda_dev_alloc_bytes(out_elems * sizeof(float));
+    if (!dx || !dout) {
+        set_error_msg("vae_conv3d_sgemm: device OOM");
+        goto cleanup;
+    }
+    {
+        float *st = vae_stage_get(in_elems);
+        if (st) {
+            memcpy(st, x, in_elems * sizeof(float));
+            if (!set_cuda_error("cudaMemcpy(vae conv3d in)",
+                    cudaMemcpy(dx, st, in_elems * sizeof(float),
+                               cudaMemcpyHostToDevice)))
+                goto cleanup;
+        } else if (!set_cuda_error("cudaMemcpy(vae conv3d in)",
+                       cudaMemcpy(dx, x, in_elems * sizeof(float),
+                                  cudaMemcpyHostToDevice))) {
+            goto cleanup;
+        }
+    }
     if (!vae_conv3d_sgemm_dev(desc, in_t, in_h, in_w, dx, d_weight, d_bias,
                               dout, out_t, out_h, out_w)) goto cleanup;
-    if (!set_cuda_error("cudaMemcpy(vae conv3d)",
-            cudaMemcpy(out, dout, (size_t)out_c * (size_t)n_total *
-                                   sizeof(float), cudaMemcpyDeviceToHost)))
-        goto cleanup;
+    {
+        float *st = vae_stage_get(out_elems);
+        if (st) {
+            if (!set_cuda_error("cudaMemcpy(vae conv3d out)",
+                    cudaMemcpy(st, dout, out_elems * sizeof(float),
+                               cudaMemcpyDeviceToHost)))
+                goto cleanup;
+            memcpy(out, st, out_elems * sizeof(float));
+        } else if (!set_cuda_error("cudaMemcpy(vae conv3d out)",
+                       cudaMemcpy(out, dout, out_elems * sizeof(float),
+                                  cudaMemcpyDeviceToHost))) {
+            goto cleanup;
+        }
+    }
     ok = 1;
 cleanup:
-    cudaFree(dx); cudaFree(dout);
+    lcat_cuda_dev_free(dx);
+    lcat_cuda_dev_free(dout);
     return ok;
 }
 
@@ -3684,6 +3721,91 @@ int lcat_cuda_vae_download(const void *dev, void *host, size_t bytes) {
                           cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost));
 }
 
+/* M9c: the strided chunk copies used to go straight from the caller's pageable
+ * malloc buffer.  cudaMemcpy2D on pageable memory stages every row through the
+ * driver, so the 35 GB the streaming decoder moves ran at ~2.3 GB/s (15.5 s of
+ * "io" in the real job).  Gathering into a bounded pinned staging buffer first
+ * turns that into one DMA per channel batch and reaches PCIe speed.  The cap
+ * keeps the non-pageable footprint at LCAT_VAE_STAGE_MB (default 512) no
+ * matter how large the chunk is. */
+static float *g_vae_stage = NULL;
+static size_t g_vae_stage_elems = 0;
+
+static size_t vae_stage_cap_elems(void) {
+    static long v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_VAE_STAGE_MB");
+        long mb = 512;
+        if (e && *e) { long t = strtol(e, NULL, 10); if (t >= 0) mb = t; }
+        v = mb * 1024L * 1024L / (long)sizeof(float);
+    }
+    return (size_t)v;
+}
+
+/* Returns a pinned buffer of at least `elems` floats, or NULL when pinned
+ * staging is disabled or the allocation fails (caller falls back to the old
+ * pageable path, which is slower but always works). */
+static float *vae_stage_get(size_t elems) {
+    const size_t cap = vae_stage_cap_elems();
+    if (!cap || elems > cap) return NULL;
+    if (g_vae_stage && g_vae_stage_elems >= elems) return g_vae_stage;
+    if (g_vae_stage) {
+        cudaFreeHost(g_vae_stage);
+        g_vae_stage = NULL;
+        g_vae_stage_elems = 0;
+    }
+    float *p = NULL;
+    if (cudaHostAlloc((void **)&p, elems * sizeof(float), cudaHostAllocDefault)
+        != cudaSuccess) {
+        cudaGetLastError();
+        return NULL;
+    }
+    g_vae_stage = p;
+    g_vae_stage_elems = elems;
+    return p;
+}
+
+/* Copies `channels` rows of `row` floats between the host [C,frames,H,W] tensor
+ * and the compact device [C,n,H,W] buffer, in channel batches that fit the
+ * staging cap.  `hbuf` is the host side and `dbuf` the device side for both
+ * directions; download == 0 uploads, 1 downloads. */
+static int vae_frames_staged(const float *hbuf, float *dbuf, int channels,
+                             int frames, int offset, int n, size_t plane,
+                             int download) {
+    const size_t row = (size_t)n * plane;
+    const size_t src_stride = (size_t)frames * plane;
+    const size_t cap = vae_stage_cap_elems();
+    size_t batch = cap / row;
+    if (batch > (size_t)channels) batch = (size_t)channels;
+    if (!batch) return 0;
+    for (int c0 = 0; c0 < channels; c0 += (int)batch) {
+        int cnt = channels - c0 < (int)batch ? channels - c0 : (int)batch;
+        const size_t elems = (size_t)cnt * row;
+        float *st = vae_stage_get(elems);
+        if (!st) return 0;
+        const float *hs = hbuf + (size_t)offset * plane + (size_t)c0 * src_stride;
+        float *dv = dbuf + (size_t)c0 * row;
+        if (!download) {
+            for (int c = 0; c < cnt; ++c)
+                memcpy(st + (size_t)c * row, hs + (size_t)c * src_stride,
+                       row * sizeof(float));
+            if (!set_cuda_error("cudaMemcpy(vae staged upload)",
+                    cudaMemcpy(dv, st, elems * sizeof(float),
+                               cudaMemcpyHostToDevice)))
+                return 0;
+        } else {
+            if (!set_cuda_error("cudaMemcpy(vae staged download)",
+                    cudaMemcpy(st, dv, elems * sizeof(float),
+                               cudaMemcpyDeviceToHost)))
+                return 0;
+            for (int c = 0; c < cnt; ++c)
+                memcpy((float *)hs + (size_t)c * src_stride,
+                       st + (size_t)c * row, row * sizeof(float));
+        }
+    }
+    return 1;
+}
+
 /* M8m: copy one chunk between a host [C,frames,H,W] tensor and a compact
  * device [C,n,H,W] buffer.  The whole-clip activation is too large to keep in
  * VRAM at 480x832/49 frames (~7.5 GB each for input and output), so the
@@ -3695,6 +3817,8 @@ int lcat_cuda_vae_upload_frames_strided(const float *host, float *dev,
     if (!host || !dev || channels < 1 || frames < 1 || n < 1 || !plane ||
         offset < 0 || offset + n > frames)
         return set_error_msg("vae_upload_frames: bad arguments");
+    if (vae_frames_staged(host, dev, channels, frames, offset, n, plane, 0))
+        return 1;
     size_t width = (size_t)n * plane * sizeof(float);
     return set_cuda_error("cudaMemcpy2D(vae upload frames)",
         cudaMemcpy2D(dev, width,
@@ -3709,6 +3833,9 @@ int lcat_cuda_vae_download_frames_strided(const float *dev, float *host,
     if (!host || !dev || channels < 1 || frames < 1 || n < 1 || !plane ||
         offset < 0 || offset + n > frames)
         return set_error_msg("vae_download_frames: bad arguments");
+    if (vae_frames_staged((const float *)host, (float *)dev, channels, frames,
+                          offset, n, plane, 1))
+        return 1;
     size_t width = (size_t)n * plane * sizeof(float);
     return set_cuda_error("cudaMemcpy2D(vae download frames)",
         cudaMemcpy2D(host + (size_t)offset * plane,

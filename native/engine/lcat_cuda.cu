@@ -3825,6 +3825,11 @@ static int vae_frames_staged(const float *hbuf, float *dbuf, int channels,
     size_t batch = cap / row;
     if (batch > (size_t)channels) batch = (size_t)channels;
     if (!batch) return 0;
+    /* M9h probe: split the CPU gather from the H2D/D2H transfer.  The staging
+     * path costs one pageable memcpy plus one bulk copy per batch, so knowing
+     * which half dominates decides whether the fix is threads or pinning. */
+    const int io_prof = getenv("LCAT_VAE_IO_PROF") != NULL;
+    double t_cpu = 0.0, t_xfer = 0.0, t_m = io_prof ? lcat_now_ms() : 0.0;
     for (int c0 = 0; c0 < channels; c0 += (int)batch) {
         int cnt = channels - c0 < (int)batch ? channels - c0 : (int)batch;
         const size_t elems = (size_t)cnt * row;
@@ -3836,19 +3841,30 @@ static int vae_frames_staged(const float *hbuf, float *dbuf, int channels,
             for (int c = 0; c < cnt; ++c)
                 memcpy(st + (size_t)c * row, hs + (size_t)c * src_stride,
                        row * sizeof(float));
+            if (io_prof) { double n_ = lcat_now_ms(); t_cpu += n_ - t_m; t_m = n_; }
             if (!set_cuda_error("cudaMemcpy(vae staged upload)",
                     cudaMemcpy(dv, st, elems * sizeof(float),
                                cudaMemcpyHostToDevice)))
                 return 0;
+            if (io_prof) { double n_ = lcat_now_ms(); t_xfer += n_ - t_m; t_m = n_; }
         } else {
             if (!set_cuda_error("cudaMemcpy(vae staged download)",
                     cudaMemcpy(st, dv, elems * sizeof(float),
                                cudaMemcpyDeviceToHost)))
                 return 0;
+            if (io_prof) { double n_ = lcat_now_ms(); t_xfer += n_ - t_m; t_m = n_; }
             for (int c = 0; c < cnt; ++c)
                 memcpy((float *)hs + (size_t)c * src_stride,
                        st + (size_t)c * row, row * sizeof(float));
+            if (io_prof) { double n_ = lcat_now_ms(); t_cpu += n_ - t_m; t_m = n_; }
         }
+    }
+    if (io_prof) {
+        double mb = (double)channels * row * sizeof(float) / (1024.0 * 1024.0);
+        fprintf(stderr, "vae-io %s %6.1f MB  cpu %7.1f ms (%5.2f GB/s)  "
+                "xfer %7.1f ms (%5.2f GB/s)\n", download ? "down" : "up  ", mb,
+                t_cpu, t_cpu > 0 ? mb / t_cpu / 1.048576 : 0.0,
+                t_xfer, t_xfer > 0 ? mb / t_xfer / 1.048576 : 0.0);
     }
     return 1;
 }

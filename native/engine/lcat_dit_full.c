@@ -46,6 +46,10 @@ static double g_dit_wdeq_ms = 0.0;   /* M8j: cumulative device-side dequant+H2D 
 static int g_dit_fine = 0;
 /* M8y-3: print the true GPU cost of the dequant launches (diagnostic). */
 static int g_dit_wdeq_probe = 0;
+/* M9c diagnostic: LCAT_DIT_NOLORA=1 skips the bypass-LoRA deltas so their
+ * cost can be read off the ffn/self buckets as a plain A/B difference.  The
+ * output is numerically wrong on purpose; never use it for consistency runs. */
+static int g_dit_nolora = 0;
 static double g_dit_self_ms = 0.0;
 static double g_dit_cross_ms = 0.0;
 static double g_dit_ffn_ms = 0.0;
@@ -1440,15 +1444,18 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
                                         d_h1, d_scratch) ||
             !lcat_cuda_dev_linear_wbf16(xs, count, LCAT_DIT_DIM, w3b, ffn, NULL,
                                         d_h3, d_scratch) ||
-            !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W1,
-                                 xs, count, d_h1, error, size) ||
-            !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W3,
-                                 xs, count, d_h3, error, size) ||
+            (!g_dit_nolora &&
+             !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W1,
+                                  xs, count, d_h1, error, size)) ||
+            (!g_dit_nolora &&
+             !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W3,
+                                  xs, count, d_h3, error, size)) ||
             !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g) ||
             !lcat_cuda_dev_linear_wbf16(d_g, count, ffn, w2b, LCAT_DIT_DIM, NULL,
                                         d_f, d_scratch) ||
-            !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W2,
-                                 d_g, count, d_f, error, size) ||
+            (!g_dit_nolora &&
+             !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W2,
+                                  d_g, count, d_f, error, size)) ||
             !lcat_cuda_dev_gated_residual(ys, d_f, d_gate,
                                           count * LCAT_DIT_DIM, LCAT_DIT_DIM)) {
             failf(error, size, "ffn dev(normed) compute: %s", lcat_cuda_last_error());
@@ -3359,6 +3366,8 @@ int lcat_dit_forward(const char *model_path,
             {
                 const char *wp = getenv("LCAT_DIT_WDEQ_PROBE");
                 g_dit_wdeq_probe = wp && *wp && *wp != '0';
+                wp = getenv("LCAT_DIT_NOLORA");
+                g_dit_nolora = wp && *wp && *wp != '0';
             }
             g_dit_self_ms = g_dit_cross_ms = g_dit_ffn_ms = 0.0;
             g_dit_mod_ms = g_dit_cond_ms = g_dit_norm_ms = 0.0;

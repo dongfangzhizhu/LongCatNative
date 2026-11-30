@@ -390,6 +390,15 @@ int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
         return 0;
     }
     if (ctx->strength == 0.0f) return 1;
+    {   /* M9c diagnostic: LCAT_DIT_NOLORA=1 removes every delta at once so the
+         * caller-side buckets show what the bypass LoRA really costs. */
+        static int nolora = -1;
+        if (nolora < 0) {
+            const char *e = getenv("LCAT_DIT_NOLORA");
+            nolora = (e && *e && *e != '0') ? 1 : 0;
+        }
+        if (nolora) return 1;
+    }
 
     char dn[256], un[256];
     snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <stdint.h>
+#include "lcat_cuda.h"
 
 static int env_int(const char *k, int d) {
     const char *v = getenv(k);
@@ -144,9 +145,70 @@ static int run_fp8(int m, int k, int n, int rep, int e5m2) {
     return 1;
 }
 
+/* M8y: how long does the ConvRot -> bf16 dequant kernel actually take?
+ *
+ * The per-layer profiler attributes 53-57 ms per block to `devdeq`, but that
+ * bucket is a sequential wall-clock interval at the start of a block, and the
+ * block loop does not synchronise at the end of the previous one -- so it also
+ * absorbs whatever GPU work is still in flight.  Time the kernel alone, with
+ * one layer's worth of resident weights (4 attention + 3 FFN matrices), and
+ * report the achievable bandwidth so the 0.7 ms floor is checkable.
+ * LCAT_DIT_WDEQ_T=0 selects the old scattered-store kernel for comparison. */
+static int run_deq(int rep) {
+    static const struct { int rows, cols; } shapes[] = {
+        {4096, 4096}, {4096, 4096}, {4096, 4096}, {4096, 4096},
+        {11008, 4096}, {4096, 11008}, {11008, 4096}
+    };
+    const int nshapes = (int)(sizeof(shapes) / sizeof(shapes[0]));
+    const int maxrows = 11008, maxcols = 11008;
+    int8_t *q = NULL;
+    float *sc = NULL;
+    void *out = NULL;
+    if (cudaMalloc((void **)&q, (size_t)maxrows * maxcols) != cudaSuccess ||
+        cudaMalloc((void **)&sc, (size_t)maxrows * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&out, (size_t)maxrows * maxcols * 2) != cudaSuccess) {
+        printf("deq: alloc failed\n");
+        return 0;
+    }
+    cudaMemset(q, 1, (size_t)maxrows * maxcols);
+    cudaMemset(sc, 0, (size_t)maxrows * sizeof(float));
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    double total_ms = 0.0;
+    size_t total_elems = 0;
+    for (int i = 0; i < nshapes; ++i) {
+        const int rows = shapes[i].rows, cols = shapes[i].cols;
+        cudaEventRecord(e0);
+        for (int r = 0; r < rep; ++r) {
+            if (!lcat_cuda_convrot_dequantize_bf16_into(q, sc, (uint64_t)rows,
+                    (uint64_t)cols, 1, out)) {
+                printf("deq %dx%d: %s\n", rows, cols, lcat_cuda_last_error());
+                return 0;
+            }
+        }
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        const double per = ms / rep;
+        const size_t elems = (size_t)rows * cols;
+        total_ms += per;
+        total_elems += elems;
+        /* int8 in + bf16 out, plus the transposed write pattern */
+        printf("deq %5dx%-5d  %7.2f ms  in %.1f GB/s  out %.1f GB/s\n",
+               rows, cols, per, elems / per / 1e6, (double)elems * 2 / per / 1e6);
+    }
+    printf("deq layer total %7.2f ms  %zu elems  (floor ~%.2f ms at 900 GB/s)\n",
+           total_ms, total_elems, (double)total_elems * 3 / 900e6);
+    cudaFree(q); cudaFree(sc); cudaFree(out);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return 1;
+}
+
 int main(void) {
     int m = env_int("GB_M", 8192), k = env_int("GB_K", 4096),
         n = env_int("GB_N", 11008), rep = env_int("GB_REP", 5);
+    if (getenv("GB_DEQ")) return run_deq(env_int("GB_REP", 10)) ? 0 : 1;
     if (getenv("GB_FP16")) {
         int mode = atoi(getenv("GB_FP16"));
         run_fp16(8192, k, n, rep, mode);

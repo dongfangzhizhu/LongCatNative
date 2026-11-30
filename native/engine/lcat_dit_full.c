@@ -1658,6 +1658,7 @@ done:
  * table are unavailable, so the caller can fall back to the host path. */
 static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
                          const float *d_pe_cond, int ref_len,
+                         lcat_dev_act *act,
                          const lcat_f32_tensor *qb, const lcat_f32_tensor *kb,
                          const lcat_f32_tensor *vb, const lcat_f32_tensor *ob,
                          const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
@@ -1673,8 +1674,15 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
         return 0;
     if (!cache || !qb || !kb || !vb || !ob || !qn || !kn) return 0;
 
-    /* x | nm(+o) | q | k | v | att */
-    float *ws = lcat_cuda_dev_alloc((size_t)rows * D * 6);
+    /* x | nm(+o) | q | k | v | att
+     * M8z: d_x is no longer part of this workspace.  The cond activation is
+     * handed from block to block on the device (like the noise stream), so it
+     * needs its own allocation that outlives this function. */
+    float *d_x = NULL;
+    int own_x = 1, free_x = 1;
+    if (act && act->ptr) { d_x = act->ptr; act->ptr = NULL; own_x = 0; }
+    else d_x = lcat_cuda_dev_alloc((size_t)rows * D);
+    float *ws = lcat_cuda_dev_alloc((size_t)rows * D * 5);
     void *scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
     float *d_qb = lcat_cuda_dev_alloc((size_t)D);
     float *d_kb = lcat_cuda_dev_alloc((size_t)D);
@@ -1687,19 +1695,18 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
     float *d_gate = lcat_cuda_dev_alloc((size_t)D);
     int ok = 0;
 
-    if (!ws || !scratch || !d_qb || !d_kb || !d_vb || !d_ob || !d_qnw ||
+    if (!d_x || !ws || !scratch || !d_qb || !d_kb || !d_vb || !d_ob || !d_qnw ||
         !d_knw || !d_m0 || !d_m1 || !d_gate) {
         failf(error, size, "cond dev: device OOM");
         goto done;
     }
     {
-        float *d_x = ws;
-        float *d_nm = ws + (size_t)rows * D;
-        float *d_q = ws + (size_t)rows * D * 2;
-        float *d_k = ws + (size_t)rows * D * 3;
-        float *d_v = ws + (size_t)rows * D * 4;
-        float *d_att = ws + (size_t)rows * D * 5;
-        if (!lcat_cuda_dev_upload(d_x, x_cond->data, (size_t)rows * D) ||
+        float *d_nm = ws;
+        float *d_q = ws + (size_t)rows * D;
+        float *d_k = ws + (size_t)rows * D * 2;
+        float *d_v = ws + (size_t)rows * D * 3;
+        float *d_att = ws + (size_t)rows * D * 4;
+        if ((own_x && !lcat_cuda_dev_upload(d_x, x_cond->data, (size_t)rows * D)) ||
             !lcat_cuda_dev_upload(d_m0, m_cond[0], (size_t)D) ||
             !lcat_cuda_dev_upload(d_m1, m_cond[1], (size_t)D) ||
             !lcat_cuda_dev_upload(d_gate, m_cond[2], (size_t)D) ||
@@ -1754,8 +1761,11 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
              lcat_cuda_dev_sync();
         if (!ok) { failf(error, size, "cond dev residual: %s", lcat_cuda_last_error()); goto done; }
 
-        /* The cache is host-resident, so hand back the activation and the
-         * post-RoPE K/V once.  These are the only three copies in the chain. */
+        /* The cache is host-resident, so hand back the post-RoPE K/V once.
+         * M8z: the activation itself is NOT downloaded when the caller asked
+         * for the handoff -- it goes straight to the cond FFN and on to the
+         * next block.  At 7800 cond tokens the old upload+download pair was
+         * 256 MB of PCIe per block. */
         {
             lcat_f32_tensor kh = {0}, vh = {0};
             kh.ndim = vh.ndim = 3;
@@ -1765,7 +1775,8 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
             kh.data = (float *)malloc((size_t)rows * D * sizeof(float));
             vh.data = (float *)malloc((size_t)rows * D * sizeof(float));
             if (!kh.data || !vh.data ||
-                !lcat_cuda_dev_download(x_cond->data, d_x, (size_t)rows * D) ||
+                (!(act && act->keep) &&
+                 !lcat_cuda_dev_download(x_cond->data, d_x, (size_t)rows * D)) ||
                 !lcat_cuda_dev_download(kh.data, d_k, (size_t)rows * D) ||
                 !lcat_cuda_dev_download(vh.data, d_v, (size_t)rows * D)) {
                 free(kh.data); free(vh.data);
@@ -1780,9 +1791,11 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
             }
             free(kh.data); free(vh.data);
         }
+        if (act && act->keep) { act->ptr = d_x; free_x = 0; }
         ok = 1;
     }
 done:
+    if (free_x) lcat_cuda_dev_free(d_x);
     lcat_cuda_dev_free(ws);
     lcat_cuda_dev_free((float *)scratch);
     lcat_cuda_dev_free(d_qb); lcat_cuda_dev_free(d_kb);
@@ -2062,7 +2075,8 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             float sigma, const lcat_sol_attn_options *sol,
                             const lcat_lora_ctx *lora,
                             lcat_dev_wpool *wpool,
-                            lcat_dev_act *act_inout, int keep_after_block,
+                            lcat_dev_act *act_inout, lcat_dev_act *cond_act,
+                            int keep_after_block,
                             char *error, size_t size) {
     char prefix[64], name[256];
     snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
@@ -2228,13 +2242,31 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         double t_cond0 = g_dit_fine ? dit_now_ms() : 0.0;
         /* M2-2: device chain first; it leaves x_cond and the cached K/V in
          * exactly the state the host path below would have produced. */
+        if (cond_act) {
+            /* M8z: LCAT_DIT_CONDHO=0 pins the old per-block cond upload and
+             * download so the handoff can be A/B'd from one binary. */
+            static int cond_ho = -1;
+            if (cond_ho < 0) {
+                const char *e = getenv("LCAT_DIT_CONDHO");
+                cond_ho = (e && (!strcmp(e, "0") || !strcmp(e, "off"))) ? 0 : 1;
+            }
+            cond_act->keep = cond_ho && allow_handoff && keep_after_block;
+        }
         int cond_dev_done = cond_dev_ok &&
-            cond_attn_dev(x_cond, cond_len, d_pe_cond, ref_len,
+            cond_attn_dev(x_cond, cond_len, d_pe_cond, ref_len, cond_act,
                           &qb, &kb, &vb, &ob, &qn, &kn, m_cond,
                           lora, layer, &devw, cache, error, size);
         if (cond_dev_done) {
             if (g_dit_fine) g_dit_cond_ms += dit_now_ms() - t_cond0;
             goto cond_stream_done;
+        }
+        /* M8z: a failed device chain may still hold the handed-off cond
+         * activation; pull it back so the host fallback below sees it. */
+        if (cond_act && cond_act->ptr) {
+            lcat_cuda_dev_download(x_cond->data, cond_act->ptr,
+                                   (size_t)cond_len * LCAT_DIT_DIM);
+            lcat_cuda_dev_free(cond_act->ptr);
+            cond_act->ptr = NULL;
         }
         CALL(lcat_cuda_layernorm_f32(x_cond, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 cond");
         dump_dit("c_norm", &normed);
@@ -2713,7 +2745,7 @@ cross_done:
                                             chunk, w1b, w2b, w3b, ffn_dim,
                                             lora, layer, error, size);
                 if (dev_ok && cond_len > 0)
-                    dev_ok = ffn_dev_run_normed(x_cond, NULL, NULL, NULL,
+                    dev_ok = ffn_dev_run_normed(x_cond, cond_act, NULL, NULL,
                                                 m_cond[4], m_cond[3], m_cond[5],
                                                 chunk, w1b, w2b, w3b, ffn_dim,
                                                 lora, layer, error, size);
@@ -2913,6 +2945,10 @@ int lcat_dit_forward(const char *model_path,
     const float *audio_dev = NULL, *audio_null_dev = NULL;
     float *d_t2_buf = NULL, *d_e_noise_buf = NULL;
     lcat_dev_act noise_act = {0};
+    /* M8z: the cond activation is handed from block to block on the device
+     * too; at 7800 cond tokens the per-block upload+download pair was 256 MB
+     * of PCIe traffic (~135 ms at the measured pageable rate). */
+    lcat_dev_act cond_act = {0};
     lcat_st_header h_local;
     lcat_dev_wpool wpool_local = {0};
     lcat_st_header *hp = NULL;
@@ -3354,7 +3390,8 @@ int lcat_dit_forward(const char *model_path,
                               speakers, mask_speakers, timestep,
                               opts ? opts->sol_attn : NULL,
                               opts ? opts->lora : NULL,
-                              wpool_p, &noise_act, (layer + 1 < num_layers) ? 1 : 0,
+                              wpool_p, &noise_act, &cond_act,
+                              (layer + 1 < num_layers) ? 1 : 0,
                               error, error_size)) goto cleanup;
         if (g_dit_prof) {
             double total = dit_now_ms() - lt0;
@@ -3461,6 +3498,7 @@ int lcat_dit_forward(const char *model_path,
     lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
     lcat_cuda_dev_free(d_t2_buf); lcat_cuda_dev_free(d_e_noise_buf);
     if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
+    if (cond_act.ptr) lcat_cuda_dev_free(cond_act.ptr);
     /* M8u: with the cache on, the segment owns the RoPE tables
      * (rope_cache_free in lcat_dit_release_cache); with it off, they are still
      * per-forward and must be released here or every step leaks 1.44 GB. */
@@ -3490,6 +3528,7 @@ cleanup:
     lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
     lcat_cuda_dev_free(d_t2_buf); lcat_cuda_dev_free(d_e_noise_buf);
     if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
+    if (cond_act.ptr) lcat_cuda_dev_free(cond_act.ptr);
     /* M8u: with the cache on, the segment owns the RoPE tables
      * (rope_cache_free in lcat_dit_release_cache); with it off, they are still
      * per-forward and must be released here or every step leaks 1.44 GB. */

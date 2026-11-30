@@ -1522,3 +1522,36 @@ down 存成 `[rank][in]` 行主序（= `[in][rank]` 列主序）。第一版把 
 
 `LCAT_DIT_PROF=1` 会在 teardown 打印 `lora-stat delta calls N  fold calls M`，
 一次运行就能确认走的是哪条路，不需要再做跨运行 A/B（这台机器的漂移有 25%）。
+
+## 26. M9f：FFN 的账目修正——它已经在 85% 的硬件天花板上
+
+`lcat_ffn_bench` 的逐算子标签一直是错的：前两行标成 `cast x (w1)` / `gemm w1`，
+实际都调 `lcat_cuda_dev_linear_wbf16`（= cast + GEMM）。我按这个标签推断「cast
+和 GEMM 一样贵」，然后去优化 cast，方向错了。改标签后重测（48 层、37440 token、
+chunk 8192、rank128 LoRA）：
+
+```
+V0 gemm          72.5 ms    139.7 TFLOPS(eff)
+V1 nolora        74.2 ms    136.5 TFLOPS(eff)
+V2 current       88.8 ms    114.1 TFLOPS(eff)
+lora cost        14.6 ms  (= V2 - V1)
+norm+resid        1.7 ms  (= V1 - V0)
+```
+
+FFN 的 10.1 TFLOP 在 72.5 ms 内跑完 = **139.7 TFLOPS，是 bf16 峰值 163 的 86%**。
+也就是说 **FFN 没有多少余量了**：剩下的 16 ms 里 14.6 ms 是 LoRA（已用折叠消掉），
+1.7 ms 是 norm+残差。cast 本身只有 ~0.04 ms/chunk（4.58 vs 4.54 的差）。
+
+对照真实任务：`ffn` 桶是 102 ms，比独立基准的 88.8 ms 高 13 ms——这 13 ms 是
+**in-situ 开销**（反量化背压、池争用），不是 GEMM 效率。
+
+顺带做的两件事（都是逐位一致，已用 `lcat_dit_full_test` 的 rms 不变验证）：
+
+- `lcat_f32_to_bf16_vec_kernel`：8 元素/线程、16 字节读写，`__floats2bfloat162_rn`
+  与 `__float2bfloat16` 同为 RN，结果逐位相同。
+- FFN 的 w1/w3 共用同一个激活，改成 cast 一次 + `lcat_cuda_dev_gemm_bf16` 两次。
+  收益只有 ~0.2 ms/层（cast 本来就很便宜），属于清理。
+
+**结论：DiT 的 FFN 路径已经到顶，后续只能从「GEMM 之外」找**——每层 52 ms 的
+未归因间隙（§22）和 self-attention 的 112 ms 才是真正的目标，而这两者都指向
+kernel 发射间隙，标准解法是 CUDA Graph。

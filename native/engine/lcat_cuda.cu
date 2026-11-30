@@ -217,6 +217,98 @@ __global__ void lcat_convrot_dequant_bf16_kernel(const int8_t *__restrict__ q,
     out[index] = __float2bfloat16(block_values[tid]);
 }
 
+/* M8y: transposed ConvRot -> bf16 with coalesced stores.
+ *
+ * The kernel above writes out[col * rows + row] with col = group*256 + tid,
+ * so consecutive lanes store 2 bytes 2*rows bytes apart: for ffn.w1
+ * (rows=11008) a warp touches 32 distinct 32-byte sectors to deliver 64 bytes.
+ * That is 16x write amplification, and the DiT pays it for all 202 M I8
+ * weights on every block -- measured as devdeq 57.5 ms per layer, i.e. 38.6 s
+ * over the 14 forwards of a job, against a ~0.7 ms bandwidth floor.
+ *
+ * This version keeps the butterfly and the __float2bfloat16 rounding exactly
+ * as they are, so the bf16 payload is bit-identical; it only stages
+ * LCAT_CVT_TILE rows of one 256-column group in shared memory and then writes
+ * the transposed tile so that consecutive lanes fill consecutive rows of one
+ * output column.  Each warp then writes 64 contiguous bytes per column. */
+#define LCAT_CVT_TILE 32
+
+__global__ void lcat_convrot_dequant_bf16_t_kernel(const int8_t *__restrict__ q,
+                                                   const float *__restrict__ scales,
+                                                   int columns, int groups, int rows,
+                                                   __nv_bfloat16 *__restrict__ out) {
+    __shared__ float vals[256];
+    __shared__ __nv_bfloat16 tile[LCAT_CVT_TILE][256];
+    const int tid = threadIdx.x;
+    const int group = blockIdx.x % groups;
+    const int row0 = (blockIdx.x / groups) * LCAT_CVT_TILE;
+    const int colbase = group * 256;
+
+    for (int r = 0; r < LCAT_CVT_TILE; ++r) {
+        const int row = row0 + r;
+        if (row >= rows) break;
+        const int offset = row * columns + colbase;
+        vals[tid] = (float)q[offset + tid] * (scales[row] * 0.0625f);
+        __syncthreads();
+        const int strides[4] = {1, 4, 16, 64};
+        for (int pass = 0; pass < 4; ++pass) {
+            int stride = strides[pass];
+            int lane = tid % stride;
+            int subgroup = tid / (4 * stride);
+            int base = subgroup * 4 * stride;
+            float x0 = vals[base + lane];
+            float x1 = vals[base + stride + lane];
+            float x2 = vals[base + 2 * stride + lane];
+            float x3 = vals[base + 3 * stride + lane];
+            float sum = (x0 + x1) + (x2 + x3);
+            __syncthreads();
+            vals[base + lane] = sum - 2.0f * x3;
+            vals[base + stride + lane] = sum - 2.0f * x2;
+            vals[base + 2 * stride + lane] = sum - 2.0f * x1;
+            vals[base + 3 * stride + lane] = sum - 2.0f * x0;
+            __syncthreads();
+        }
+        tile[r][tid] = __float2bfloat16(vals[tid]);
+        __syncthreads();
+    }
+    for (int i = tid; i < LCAT_CVT_TILE * 256; i += 256) {
+        const int c = i >> 5;
+        const int r = i & (LCAT_CVT_TILE - 1);
+        const int row = row0 + r;
+        if (row < rows) out[(size_t)(colbase + c) * (size_t)rows + (size_t)row] = tile[r][c];
+    }
+}
+
+/* M8y: LCAT_DIT_WDEQ_T=0 pins the old scattered-store kernel so the two
+ * layouts can be A/B'd from one binary. */
+static int convrot_tiled_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("LCAT_DIT_WDEQ_T");
+        cached = (e && (!strcmp(e, "0") || !strcmp(e, "off"))) ? 0 : 1;
+    }
+    return cached;
+}
+
+/* Launch the transposed dequant in whichever layout is enabled.  Returns 0
+ * when the grid would overflow int (caller reports it). */
+static int launch_dequant_bf16(const int8_t *q, const float *scales,
+                               int columns, int groups, int rows, int transpose,
+                               __nv_bfloat16 *out) {
+    if (transpose && convrot_tiled_enabled()) {
+        int64_t blocks = ((int64_t)rows + LCAT_CVT_TILE - 1) / LCAT_CVT_TILE * groups;
+        if (blocks > INT_MAX) return 0;
+        lcat_convrot_dequant_bf16_t_kernel<<<(int)blocks, 256>>>(
+            q, scales, columns, groups, rows, out);
+    } else {
+        int64_t blocks = (int64_t)rows * groups;
+        if (blocks > INT_MAX) return 0;
+        lcat_convrot_dequant_bf16_kernel<<<(int)blocks, 256>>>(
+            q, scales, columns, groups, rows, transpose, out);
+    }
+    return 1;
+}
+
 int lcat_cuda_convrot_dequantize(const int8_t *q, const float *scales,
                                  uint64_t rows, uint64_t columns, float *out) {
     if (!q || !scales || !out || !rows || !columns || (columns % 256)) return 0;
@@ -292,8 +384,7 @@ int lcat_cuda_convrot_dequantize_bf16_dev(const int8_t *q, const float *scales,
     if (!q || !scales || !rows || !columns || (columns % 256))
         return set_error_msg("convrot_bf16_dev: bad arguments");
     uint64_t groups64 = columns / 256;
-    uint64_t blocks64 = rows * groups64;
-    if (groups64 > INT_MAX || blocks64 > INT_MAX)
+    if (groups64 > INT_MAX || rows * groups64 > INT_MAX)
         return set_error_msg("convrot_bf16_dev: shape too large");
 
     __nv_bfloat16 *d_out = NULL;
@@ -301,8 +392,9 @@ int lcat_cuda_convrot_dequantize_bf16_dev(const int8_t *q, const float *scales,
             cudaMalloc((void **)&d_out,
                        (size_t)(rows * columns) * sizeof(*d_out))))
         return 0;
-    lcat_convrot_dequant_bf16_kernel<<<(int)blocks64, 256>>>(
-        q, scales, (int)columns, (int)groups64, (int)rows, transpose, d_out);
+    if (!launch_dequant_bf16(q, scales, (int)columns, (int)groups64, (int)rows,
+                             transpose, d_out))
+        return set_error_msg("convrot_bf16_dev: shape too large");
     if (!set_cuda_error("convrot_bf16_dev kernel", cudaGetLastError())) {
         cudaFree(d_out);
         return 0;
@@ -321,12 +413,11 @@ int lcat_cuda_convrot_dequantize_bf16_into(const int8_t *q, const float *scales,
     if (!q || !scales || !device_out || !rows || !columns || (columns % 256))
         return set_error_msg("convrot_bf16_into: bad arguments");
     uint64_t groups64 = columns / 256;
-    uint64_t blocks64 = rows * groups64;
-    if (groups64 > INT_MAX || blocks64 > INT_MAX)
+    if (groups64 > INT_MAX || rows * groups64 > INT_MAX)
         return set_error_msg("convrot_bf16_into: shape too large");
-    lcat_convrot_dequant_bf16_kernel<<<(int)blocks64, 256>>>(
-        q, scales, (int)columns, (int)groups64, (int)rows, transpose,
-        (__nv_bfloat16 *)device_out);
+    if (!launch_dequant_bf16(q, scales, (int)columns, (int)groups64, (int)rows,
+                             transpose, (__nv_bfloat16 *)device_out))
+        return set_error_msg("convrot_bf16_into: shape too large");
     return set_cuda_error("convrot_bf16_into kernel", cudaGetLastError());
 }
 

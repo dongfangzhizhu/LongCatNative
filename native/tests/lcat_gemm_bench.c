@@ -100,6 +100,50 @@ static int run_fp16(int m, int k, int n, int rep, int mode) {
     return 1;
 }
 
+/* M8x: fp8 tensor cores.  Ada (sm_89) has 2x the bf16 rate for E4M3/E5M2, and
+ * unlike int8 -- which cuBLAS only drove at 26% of peak on this card -- fp8 is
+ * what the library's fast paths are tuned for.  This probe decides whether a
+ * W8A8-fp8 DiT path is worth building, before any kernel work.  alpha/beta are
+ * left at 1/0: per-tensor scaling is the caller's epilogue and does not change
+ * the tensor-core rate. */
+static int run_fp8(int m, int k, int n, int rep, int e5m2) {
+    void *da = NULL, *db = NULL;
+    float *dc = NULL;
+    cudaMalloc(&da, (size_t)m * k);
+    cudaMalloc(&db, (size_t)k * n);
+    cudaMalloc(&dc, (size_t)m * n * sizeof(float));
+    cudaMemset(da, 0x3c, (size_t)m * k);
+    cudaMemset(db, 0x3c, (size_t)k * n);
+    cublasHandle_t h; cublasCreate(&h);
+    const float alpha = 1.0f, beta = 0.0f;
+    cudaDataType_t t = e5m2 ? CUDA_R_8F_E5M2 : CUDA_R_8F_E4M3;
+    cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k,
+        &alpha, db, t, n, da, t, k, &beta, dc, CUDA_R_32F, n,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        printf("fp8 %s m=%d k=%d n=%d -> cublas status %d (unsupported)\n",
+               e5m2 ? "e5m2" : "e4m3", m, k, n, (int)st);
+        cudaFree(da); cudaFree(db); cudaFree(dc); cublasDestroy(h);
+        return 0;
+    }
+    cudaDeviceSynchronize();
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventRecord(e0, 0);
+    for (int i = 0; i < rep; ++i)
+        cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha,
+                     db, t, n, da, t, k, &beta, dc, CUDA_R_32F, n,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    cudaEventRecord(e1, 0); cudaEventSynchronize(e1);
+    cudaError_t le = cudaGetLastError();
+    if (le != cudaSuccess) printf("fp8 launch error: %s\n", cudaGetErrorString(le));
+    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+    double flop = 2.0 * m * k * (double)n;
+    printf("fp8 %s m=%d k=%d n=%d  mean=%.2f ms  %.1f TFLOPS\n",
+           e5m2 ? "e5m2" : "e4m3", m, k, n, ms / rep, flop / (ms / rep) / 1e9);
+    cudaFree(da); cudaFree(db); cudaFree(dc); cublasDestroy(h);
+    return 1;
+}
+
 int main(void) {
     int m = env_int("GB_M", 8192), k = env_int("GB_K", 4096),
         n = env_int("GB_N", 11008), rep = env_int("GB_REP", 5);
@@ -109,6 +153,14 @@ int main(void) {
         run_fp16(37440, k, n, rep, mode);
         run_fp16(512, k, n, rep, mode);
         run_fp16(8192, n, 4096, rep, mode);
+        return 0;
+    }
+    if (getenv("GB_FP8")) {
+        int e5 = atoi(getenv("GB_FP8")) == 2;
+        run_fp8(8192, k, n, rep, e5);
+        run_fp8(37440, k, n, rep, e5);
+        run_fp8(512, k, n, rep, e5);
+        run_fp8(8192, n, 4096, rep, e5);
         return 0;
     }
     if (getenv("GB_INT8")) {

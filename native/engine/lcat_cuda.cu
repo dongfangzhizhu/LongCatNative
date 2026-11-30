@@ -2956,8 +2956,19 @@ static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
                          desc->kernel_h * desc->kernel_w;
     const long n_total = (long)out_t * out_h * out_w;
     const long out_c = desc->out_channels;
+    /* M9j: bf16 is now the default for the decoder's im2col GEMM.
+     *
+     * TF32 halves the tensor-core rate for no accuracy the VAE can use: the
+     * decoder's convs measured 11.7 TFLOPS, i.e. 7% of the bf16 roof, and the
+     * per-stage split (LCAT_VAE_PROF) put 15.0 s of a 37.4 s segment in them.
+     * Switching to bf16 takes a segment to 28.5 s (up2 14.9 -> 10.7 s,
+     * up3 16.2 -> 11.9 s), i.e. -17.8 s on a two-segment job.
+     *
+     * It is not bit-exact: against the TF32 decode the finished MP4 measures
+     * PSNR y 46.41 dB (min 44.75), and lcat_l5_vae_test still reports
+     * cosine > 0.999.  LCAT_VAE_CONV_BF16=0 restores the TF32 path exactly. */
     const char *be = getenv("LCAT_VAE_CONV_BF16");
-    int use_bf16 = be && ((!strcmp(be, "1") || !strcmp(be, "on")));
+    int use_bf16 = !(be && (be[0] == '0' || !strcmp(be, "off")));
     const char *fe = getenv("LCAT_VAE_F32");
     int use_tf32 = !use_bf16 && !(fe && (!strcmp(fe, "1") || !strcmp(fe, "true")));
 

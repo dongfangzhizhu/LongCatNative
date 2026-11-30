@@ -1315,3 +1315,37 @@ GPU 时间**。
 不在反量化（3 ms）、也不在已知的五个链条里，只可能藏在链条之间的设备池分配
 （每条链每层 10–19 次 `lcat_cuda_dev_alloc`）、小张量 H2D、以及各链自身的 sync 尾巴里。
 下一步应该给「链间」加同样的探针（分配/释放/H2D 各自计时），而不是继续猜。
+
+## 23. M8y-4：设备池的 cap-free 抖动（真实但只有 1.4 s，不改默认）
+
+`LCAT_ALLOC_STAT=1` 的整次任务汇总（`m8y-alloc`，589.3 s）：
+
+```
+alloc-stat malloc 1147.0 ms (2108 calls)  free 5037.1 ms (2088 calls)
+           pool hit 58898 miss 2108 recycle 61006
+           oom-purge 5  purged-blocks 1214  cap-free 874  peak 18664 MB
+```
+
+**`cudaFree` 花了 5.04 s（2088 次，平均 2.4 ms/次）**——因为 `cudaFree` 会隐式
+同步整个设备。来源是 `dev_pool_enforce_cap()` 在采样期按「剩余显存 < reserve
+（默认 2560 MB）」回收空闲块：cap-free 874 次 + oom-purge 清掉 1214 块，
+之后下一层又要 `cudaMalloc` 回来（2108 次）。这是典型的池抖动。
+
+把 reserve 降到 512 MB（`LCAT_POOL_RESERVE_MB=512`）后，同样是直接计数：
+
+| 指标 | 默认 2560 MB | 512 MB |
+|---|---:|---:|
+| `cudaMalloc` | 1147.0 ms / 2108 次 | **895.8 ms / 1845 次** |
+| `cudaFree` | 5037.1 ms / 2088 次 | **3912.5 ms / 1825 次** |
+| `cap-free` | 874 | **611** |
+| `oom-purge` | 5 | 5（不变，来自 VAE） |
+| 合计 | 6.18 s | **4.81 s** |
+
+**只省 1.4 s，低于单次运行的噪声，而且 reserve 压到 512 MB 会在 VAE 解码前
+挤掉 I8 驻留的空间。所以默认值不动**，`LCAT_POOL_RESERVE_MB` 保留为诊断开关。
+
+（这一次运行在生成结束、alloc-stat 打印完之后卡在 harness 里，没拿到干净的端到端
+数字，因此上面只引用两个不受环境漂移影响的直接计数。）
+
+真正的结论是：**池抖动只占 1%，不值得动。** 单层那 52 ms 的未归因块（§22.1）
+不在这里。

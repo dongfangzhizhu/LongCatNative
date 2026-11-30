@@ -70,13 +70,21 @@ static int run_fp16(int m, int k, int n, int rep, int mode) {
     cudaMemset(da, 0x3c, (size_t)m * k * sizeof(uint16_t));
     cudaMemset(db, 0x3c, (size_t)k * n * sizeof(uint16_t));
     cublasHandle_t h; cublasCreate(&h);
-    const float alpha = 1.0f, beta = 0.0f;
+    /* CUBLAS_COMPUTE_16F takes __half alpha/beta; passing float* there is
+     * undefined behaviour and made the earlier mode-2 numbers meaningless
+     * (3883 "TFLOPS" is 12x the card's peak, i.e. the GEMM never ran). */
+    const float alpha_f = 1.0f, beta_f = 0.0f;
+    /* fp16 bit patterns: 1.0 = 0x3C00, 0.0 = 0x0000.  Avoids depending on
+     * cuda_fp16.h, which does not expose __half to this C translation unit. */
+    const uint16_t alpha_h = 0x3C00u, beta_h = 0x0000u;
+    const void *ap = mode == 1 ? (const void *)&alpha_f : (const void *)&alpha_h;
+    const void *bp = mode == 1 ? (const void *)&beta_f : (const void *)&beta_h;
     cublasComputeType_t ct = mode == 1 ? CUBLAS_COMPUTE_32F_FAST_16F
                                        : CUBLAS_COMPUTE_16F;
     cudaDataType_t cdt = mode == 1 ? CUDA_R_32F : CUDA_R_16F;
     void *cptr = mode == 1 ? (void *)dc32 : (void *)dc16;
     cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k,
-        &alpha, db, CUDA_R_16F, n, da, CUDA_R_16F, k, &beta, cptr, cdt, n,
+        ap, db, CUDA_R_16F, n, da, CUDA_R_16F, k, bp, cptr, cdt, n,
         ct, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS) {
         printf("fp16 mode=%d m=%d k=%d n=%d -> status %d\n", mode, m, k, n, (int)st);
@@ -88,8 +96,8 @@ static int run_fp16(int m, int k, int n, int rep, int mode) {
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     cudaEventRecord(e0, 0);
     for (int i = 0; i < rep; ++i)
-        cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha,
-                     db, CUDA_R_16F, n, da, CUDA_R_16F, k, &beta, cptr, cdt, n,
+        cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, ap,
+                     db, CUDA_R_16F, n, da, CUDA_R_16F, k, bp, cptr, cdt, n,
                      ct, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cudaEventRecord(e1, 0); cudaEventSynchronize(e1);
     cudaError_t le = cudaGetLastError();

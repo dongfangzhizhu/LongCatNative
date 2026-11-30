@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define ENC_Z_DIM 16
 #define ENC_IN_CHANNELS 3
@@ -111,6 +112,19 @@ struct lcat_wan21_vae_encoder {
 /* M8c/M9: the K2 kernels have device implementations; the host ones stay the
  * reference path so the alignment tests can pin them with LCAT_VAE_CPU=1. */
 static int g_enc_gpu = 0;
+/* M9j: LCAT_ENC_PROF=1 splits the encoder's wall time into the three things it
+ * actually does -- convs (which round-trip through CUDA one call at a time),
+ * norms, and host elementwise passes over the activation -- so the 41 s it
+ * costs on a real job can be attributed instead of guessed at. */
+static int g_enc_prof = 0;
+static double g_enc_conv_ms = 0.0, g_enc_norm_ms = 0.0, g_enc_ew_ms = 0.0;
+static long g_enc_conv_calls = 0;
+
+static double enc_now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
 
 static const float ENC_MEAN[ENC_Z_DIM] = {
     -0.7571f, -0.7089f, -0.9113f, 0.1075f, -0.1745f, 0.9653f,
@@ -256,6 +270,7 @@ lcat_wan21_vae_encoder *lcat_wan21_vae_encoder_load(const char *path,
         const char *force_cpu = getenv("LCAT_VAE_CPU");
         int pin_cpu = force_cpu && *force_cpu && *force_cpu != '0';
         g_enc_gpu = !pin_cpu && lcat_cuda_runtime_available();
+        g_enc_prof = getenv("LCAT_ENC_PROF") != NULL;
     }
     e = (lcat_wan21_vae_encoder *)calloc(1, sizeof(*e));
     if (!e) {
@@ -336,6 +351,18 @@ lcat_wan21_vae_encoder *lcat_wan21_vae_encoder_load(const char *path,
 static int enc_conv3d(const lcat_conv3d_desc *d, int t, int h, int w,
                       const float *x, const float *weight, const float *bias,
                       float *out, char *error, size_t error_size) {
+    if (g_enc_prof) {
+        double t0 = enc_now_ms();
+        int rc = g_enc_gpu
+            ? (lcat_cuda_vae_conv3d_f32(d, t, h, w, x, weight, bias, out) ? 1 : 0)
+            : lcat_vae_conv3d_f32(d, t, h, w, x, weight, bias, out, error, error_size);
+        g_enc_conv_ms += enc_now_ms() - t0;
+        g_enc_conv_calls++;
+        if (!rc && g_enc_gpu)
+            enc_fail(error, error_size, "vae encode conv3d (cuda): %s",
+                     lcat_cuda_last_error());
+        return rc;
+    }
     if (g_enc_gpu) {
         if (lcat_cuda_vae_conv3d_f32(d, t, h, w, x, weight, bias, out)) return 1;
         return enc_fail(error, error_size, "vae encode conv3d (cuda): %s",
@@ -348,6 +375,18 @@ static int enc_conv3d(const lcat_conv3d_desc *d, int t, int h, int w,
 static int enc_norm_run(const float *x, const float *gamma, int channels,
                         int t, int h, int w, float *out,
                         char *error, size_t error_size) {
+    if (g_enc_prof) {
+        double t0 = enc_now_ms();
+        int rc = g_enc_gpu
+            ? (lcat_cuda_vae_rms_norm_f32(x, gamma, channels, t, h, w, 1e-12f, out) ? 1 : 0)
+            : lcat_vae_rms_norm_f32(x, gamma, channels, t, h, w, 1e-12f, out,
+                                    error, error_size);
+        g_enc_norm_ms += enc_now_ms() - t0;
+        if (!rc && g_enc_gpu)
+            enc_fail(error, error_size, "vae encode rms_norm (cuda): %s",
+                     lcat_cuda_last_error());
+        return rc;
+    }
     if (g_enc_gpu) {
         if (lcat_cuda_vae_rms_norm_f32(x, gamma, channels, t, h, w, 1e-12f, out))
             return 1;
@@ -359,14 +398,18 @@ static int enc_norm_run(const float *x, const float *gamma, int channels,
 }
 
 static void silu_inplace(float *x, size_t n) {
+    double t0 = g_enc_prof ? enc_now_ms() : 0.0;
     for (size_t i = 0; i < n; ++i) {
         float v = x[i];
         x[i] = v / (1.0f + expf(-v));
     }
+    if (g_enc_prof) g_enc_ew_ms += enc_now_ms() - t0;
 }
 
 static void add_inplace(float *x, const float *y, size_t n) {
+    double t0 = g_enc_prof ? enc_now_ms() : 0.0;
     for (size_t i = 0; i < n; ++i) x[i] += y[i];
+    if (g_enc_prof) g_enc_ew_ms += enc_now_ms() - t0;
 }
 
 typedef struct {
@@ -926,6 +969,13 @@ int lcat_wan21_vae_encode(lcat_wan21_vae_encoder *e,
     memset(slots, 0, sizeof(slots));
     used = 1 + ((t - 1) / 4) * 4;
     iter = 1 + (used - 1) / 2;
+    if (g_enc_prof) {
+        g_enc_conv_ms = g_enc_norm_ms = g_enc_ew_ms = 0.0;
+        g_enc_conv_calls = 0;
+        lcat_cuda_xfer_stat_reset();
+        fprintf(stderr, "enc-prof t=%d h=%d w=%d passes=%d\n", t, h, w, iter);
+        fflush(stderr);
+    }
 
     for (int i = 0; i < iter; ++i) {
         const int n = i == 0 ? 1 : 2;
@@ -1017,6 +1067,16 @@ int lcat_wan21_vae_encode(lcat_wan21_vae_encoder *e,
     }
     ok = 1;
 cleanup:
+    if (g_enc_prof) {
+        fprintf(stderr,
+                "enc-prof conv %8.1f ms (%ld calls, %5.1f ms each)  "
+                "norm %7.1f ms  host-ew %7.1f ms\n",
+                g_enc_conv_ms, g_enc_conv_calls,
+                g_enc_conv_calls ? g_enc_conv_ms / (double)g_enc_conv_calls : 0.0,
+                g_enc_norm_ms, g_enc_ew_ms);
+        lcat_cuda_xfer_stat_dump("vae-encode");
+        fflush(stderr);
+    }
     for (int i = 0; i < ENC_CACHE_SLOTS; ++i) slot_free(&slots[i]);
     free(acc);
     free(chunk);

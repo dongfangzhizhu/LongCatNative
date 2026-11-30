@@ -1349,3 +1349,105 @@ alloc-stat malloc 1147.0 ms (2108 calls)  free 5037.1 ms (2088 calls)
 
 真正的结论是：**池抖动只占 1%，不值得动。** 单层那 52 ms 的未归因块（§22.1）
 不在这里。
+
+## 24. M9c：VAE 的两处传输浪费（有效：单段解码 52.1 → 39.9 s）
+
+### 24.1 先把「慢多少」逐条对齐
+
+原版（ComfyUI/PyTorch，`bench/reports/performance_comparison.md`）与 Native 的
+逐阶段对照（Native 用 M9b 之后的实测，Python 用报告里的冷启动分解）：
+
+| 阶段 | Python | Native（M9b） | 倍数 |
+|---|---:|---:|---:|
+| 模型/前置加载 | 30 s | 28 s | 0.9× |
+| DiT 采样（16 次前向） | 85 s | 370 s | **4.4×** |
+| VAE 解码（2 段） | 12 s | 146 s | **12.2×** |
+| vae_encode_prev | 含在上面 | 41 s | — |
+
+VAE 是倍数最大的一项，而且它的账目最干净：`LCAT_VAE_PROF=1` 的单段分解是
+
+```
+up0 2709.0  up1 21552.4  up2 15106.0  up3 12710.0  head 77.0 ms
+stream_dev t=93 416x240 step=8  conv 3333.9  copy 125.2  ew 455.6  io 10663.4
+stream_dev t=93 832x480 step=8  conv 6114.1  copy 238.8  ew 837.4  io  4860.0
+HOST silu 12012.9 ms  add 1633.4 ms
+```
+
+两笔可疑的开销：`io` 合计 15.5 s，`HOST silu` 12.0 s。
+
+### 24.2 `io` 不是 PCIe 带宽，是可分页内存
+
+`lcat_cuda_vae_upload_frames_strided` 用 `cudaMemcpy2D` 直接在调用方的 `malloc`
+缓冲上按通道跨步搬。可分页内存的每一次拷贝都要驱动先做一次暂存，实测有效带宽
+只有 ~2.3 GB/s（35 GB / 15.5 s）。改成「先 gather 到 pinned 缓冲，再一次 DMA」：
+
+- `vae_stage_get()`：`cudaHostAlloc` 的 pinned 缓冲，上限 `LCAT_VAE_STAGE_MB`
+  （默认 512，0 = 关闭退回旧路径）；超过上限就按通道分批，保证非分页内存不随
+  480×832 的 chunk 无限增长。
+- `vae_conv3d_sgemm()`（主机路径卷积的包装）：把每次调用的
+  `cudaMalloc`/`cudaFree` 换成设备池（`cudaFree` 会隐式同步整个设备），并把
+  两端拷贝也走 pinned 暂存。up1 每个 chunk 有 11 个这样的卷积，单段 132 个。
+
+### 24.3 `HOST silu` 是标量 `expf`，不是带宽
+
+up1 走主机路径，3 个 resblock 共 14.4 s，其中 12.0 s 是 `silu_inplace` 的
+标量 `expf`（5.5 G 个元素，约 9 cycle/元素）。§M8l 记过「16 线程反而更慢」，
+原因是线程抢 H2D 带宽；这里换的是**同一条线程上的向量化**，不改变流水线：
+
+- AVX2 + Cephes 归约 + 5 次多项式（`LCAT_VAE_SILU_AVX=0` 可关），带 CPUID 检查。
+- `LCAT_VAE_SILU_SELFTEST=1` 在真实函数上跑一遍扫描，实测
+  `max_abs 9.5e-07  max_rel 3.2e-06`——比 bf16 的 4e-3 低三个数量级。
+
+### 24.4 结果（`m9c-silu-stage2`，同机同参）
+
+| 项 | M9b | M9c | 变化 |
+|---|---:|---:|---:|
+| `io` 240×416 | 10663 ms | **5406 ms** | −5.3 s |
+| `io` 480×832 | 4860 ms | **3741 ms** | −1.1 s |
+| `HOST silu` | 12013 ms | **1074 ms** | −10.9 s |
+| up0 | 2709 ms | **2049 ms** | −0.7 s |
+| up1 | 21552 ms | **16800 ms** | −4.8 s |
+| up2 | 15106 ms | **9422 ms** | −5.7 s |
+| up3 | 12710 ms | **11608 ms** | −1.1 s |
+| 单段解码 | 52.1 s | **39.9 s** | −12.2 s |
+| 两段 `vae_decode_done` | ~113 s | **41 + 49 = 90 s** | −23 s |
+| 端到端 | 540.2 s | **456.0 s** | −84 s |
+
+端到端那 84 s 里有一部分是环境漂移（同一次运行的采样 316 s，之前是 370 s），
+所以只把 **VAE 的 −23 s** 当作这次改动的确定收益。
+
+### 24.5 一致性证据
+
+- **传输改造是逐位一致的**：`m9d-stage-only`（暂存开启、`LCAT_VAE_SILU_AVX=0`）
+  的输出 md5 = `93df05deae811e77f476cabaf0f2566f`，与 bf16 基线 `m9a-vaebf16`
+  **完全相同**。pinned 暂存与设备池只改运输方式，不碰数值。
+- `lcat_l5_vae_test`：`ALL PASS`，`max 4.77e-06  rms_err 8.78e-07  cosine 1.000000000`。
+- silu 自检：`max_abs 9.5e-07  max_rel 3.2e-06`（见 24.3）。
+- **silu 不是逐位一致的**：`m9c-silu-stage2`（两者都开）与基线 PSNR =
+  **42.39 dB**（y），min 41.78。同代码连跑两次 md5 相同（流水线是确定性的），
+  所以这 42 dB 是 3e-6 扰动经过 4 个 up 块 + 第二段 cond 回灌后的真实放大。
+  量级与「f32 卷积换 bf16 卷积」（42.86 dB）一致——**这个 VAE 对任何精度级扰动
+  的放大都落在 42 dB 附近**，不是 silu 特有的问题。需要逐位复现时用
+  `LCAT_VAE_SILU_AVX=0`。
+
+### 24.6 收益归因（同一台机器，两两对照）
+
+| 运行 | 暂存 | AVX silu | 两段解码 | 端到端 |
+|---|---|---:|---:|---:|
+| `m9a-vaebf16`（基线） | — | — | ~113 s | 540.2 s |
+| `m9d-stage-only` | 开 | 关 | **99 s** | 468.6 s |
+| `m9c-silu-stage2` | 开 | 开 | **90 s** | 456.0 s |
+
+所以 **暂存 ≈ −14 s、silu ≈ −9 s**。端到端那 84 s 里剩下的部分是环境漂移
+（同一次运行的采样 316 s，基线是 370 s），只把 VAE 的 **−23 s** 当作确定收益。
+
+
+### 24.6 下一步（已测量，未实施）
+
+- **LoRA 折叠**：`LCAT_DIT_NOLORA=1` 的 A/B 显示采样 361 → 338 s，
+  即 bypass LoRA 的 delta GEMM 占 **23 s**。把 delta 在反量化时并入 bf16 权重
+  （每层一次 0.4 ms）可以拿回大部分。
+- **up1 的 t_up 设备链**：up1 仍是主机路径（16.8 s），`spatial` 5.5 s 是 185 次
+  单帧卷积；t_up 一旦进设备链，up1 与它的 io 一起消失。
+- **VAE 编码器跨段复用**：`vae_encode_prev` 27–41 s 里有相当一部分是
+  `lcat_wan21_vae_encoder_load/free`（每段一次）。

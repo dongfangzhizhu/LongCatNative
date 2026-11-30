@@ -579,6 +579,47 @@ __global__ void lcat_f32_to_bf16_kernel(const float *__restrict__ src,
         dst[i] = __float2bfloat16(src[i]);
 }
 
+/* M9f: the scalar cast above ran at ~44 GB/s on a 1 TB/s card and cost as much
+ * as a whole 8192x4096x11008 GEMM (lcat_ffn_bench: 4.6 ms per chunk, i.e.
+ * 21 ms per layer for the w1/w3 input alone).  Eight elements per thread with
+ * 16-byte loads and 16-byte stores; __floats2bfloat162_rn is the same
+ * round-to-nearest-even as __float2bfloat16, so the result is bit-identical. */
+__global__ void lcat_f32_to_bf16_vec_kernel(const float *__restrict__ src,
+                                            __nv_bfloat16 *__restrict__ dst,
+                                            int64_t total) {
+    const int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x * 8;
+    int64_t i = tid * 8;
+    for (; i + 7 < total; i += stride) {
+        const float4 a = *reinterpret_cast<const float4 *>(src + i);
+        const float4 b = *reinterpret_cast<const float4 *>(src + i + 4);
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(a.x, a.y);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(a.z, a.w);
+        const __nv_bfloat162 p2 = __floats2bfloat162_rn(b.x, b.y);
+        const __nv_bfloat162 p3 = __floats2bfloat162_rn(b.z, b.w);
+        uint4 v;
+        v.x = *reinterpret_cast<const unsigned *>(&p0);
+        v.y = *reinterpret_cast<const unsigned *>(&p1);
+        v.z = *reinterpret_cast<const unsigned *>(&p2);
+        v.w = *reinterpret_cast<const unsigned *>(&p3);
+        *reinterpret_cast<uint4 *>(dst + i) = v;
+    }
+    /* Tail: elements [total & ~7, total). */
+    const int64_t tail0 = total & ~(int64_t)7;
+    for (int64_t j = tail0 + tid; j < total; j += stride / 8)
+        dst[j] = __float2bfloat16(src[j]);
+}
+
+static void launch_f32_to_bf16(const float *src, __nv_bfloat16 *dst,
+                               int64_t total) {
+    if (total <= 0) return;
+    int64_t threads = (total + 7) / 8;
+    int blocks = (int)((threads + 255) / 256);
+    if (blocks < 1) blocks = 1;
+    if (blocks > 65535) blocks = 65535;
+    lcat_f32_to_bf16_vec_kernel<<<blocks, 256>>>(src, dst, total);
+}
+
 /* Every DiT linear layer lands here.  The F32 SGEMM path measured ~1 TFLOPS
  * (37k tokens x 4096 x 4096 took ~1.3 s per matmul), i.e. two orders of
  * magnitude below the 4090's bf16 tensor-core peak, because it also uploaded
@@ -5451,9 +5492,7 @@ int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim
                          h_elems * sizeof(__nv_bfloat16), "lora h_bf16"))
         return 0;
     {
-        int xb = (int)((x_elems + 255) / 256);
-        if (xb > 65535) xb = 65535;
-        lcat_f32_to_bf16_kernel<<<xb, 256>>>(x_dev, sc->x_bf16, (int64_t)x_elems);
+        launch_f32_to_bf16(x_dev, (__nv_bfloat16 *)sc->x_bf16, (int64_t)x_elems);
     }
     const float one = 1.0f, zero = 0.0f;
     /* H[rows, rank] = X[rows, in_dim] @ down[rank, in_dim]^T */
@@ -5466,9 +5505,7 @@ int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
         return 0;
     {
-        int hb = (int)((h_elems + 255) / 256);
-        if (hb > 65535) hb = 65535;
-        lcat_f32_to_bf16_kernel<<<hb, 256>>>(sc->h_f32, sc->h_bf16, (int64_t)h_elems);
+        launch_f32_to_bf16(sc->h_f32, (__nv_bfloat16 *)sc->h_bf16, (int64_t)h_elems);
     }
     /* Out[rows, out_dim] += scale * (H[rows, rank] @ up[out_dim, rank]^T) */
     if (!set_cublas_error("cublasGemmEx(lora up)",
@@ -5570,6 +5607,40 @@ int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k,
 
 /* Same product on bf16 tensor cores; `w` is a bf16 buffer of [k,n] and
  * `scratch` is a caller-owned bf16 buffer of at least m*k elements. */
+/* M9f: split lcat_cuda_dev_linear_wbf16 so a caller that reuses the same
+ * activation for several weights (FFN w1/w3) casts it once. */
+int lcat_cuda_dev_cast_bf16(void *dst_bf16, const float *src, size_t n) {
+    if (!dst_bf16 || !src || !n)
+        return set_error_msg("dev_cast_bf16: bad arguments");
+    launch_f32_to_bf16(src, (__nv_bfloat16 *)dst_bf16, (int64_t)n);
+    return set_cuda_error("dev_cast_bf16", cudaGetLastError());
+}
+
+int lcat_cuda_dev_gemm_bf16(const void *a_bf16, int64_t m, int64_t k,
+                            const void *w, int64_t n, const float *bias,
+                            float *out) {
+    if (!a_bf16 || !w || !out || m <= 0 || k <= 0 || n <= 0)
+        return set_error_msg("dev_gemm_bf16: bad arguments");
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+    const float alpha = 1.0f, beta = 0.0f;
+    if (!set_cublas_error("cublasGemmEx(dev_gemm_bf16)",
+            cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                         (int)n, (int)m, (int)k, &alpha,
+                         w, CUDA_R_16BF, (int)n,
+                         a_bf16, CUDA_R_16BF, (int)k,
+                         &beta, out, CUDA_R_32F, (int)n,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+        return 0;
+    if (bias) {
+        int64_t total = m * n;
+        if (total <= INT_MAX)
+            lcat_add_bias_kernel<<<(int)((total + 255) / 256), 256>>>(
+                out, bias, out, (int)total, (int)n);
+    }
+    return 1;
+}
+
 int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
                                const void *w, int64_t n, const float *bias,
                                float *out, void *scratch) {
@@ -5578,9 +5649,7 @@ int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
         return set_error_msg("dev_linear_wbf16: bad arguments");
     const size_t x_elems = (size_t)m * (size_t)k;
     {
-        int blocks = (int)((x_elems + 255) / 256);
-        if (blocks > 65535) blocks = 65535;
-        lcat_f32_to_bf16_kernel<<<blocks, 256>>>(x, cast, (int64_t)x_elems);
+        launch_f32_to_bf16(x, cast, (int64_t)x_elems);
     }
     if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
         return 0;

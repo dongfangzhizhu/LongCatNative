@@ -1440,10 +1440,15 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
         const int64_t count = rows - start < blk ? rows - start : blk;
         const float *xs = d_nm + start * LCAT_DIT_DIM;
         float *ys = d_x + start * LCAT_DIT_DIM;
-        if (!lcat_cuda_dev_linear_wbf16(xs, count, LCAT_DIT_DIM, w1b, ffn, NULL,
-                                        d_h1, d_scratch) ||
-            !lcat_cuda_dev_linear_wbf16(xs, count, LCAT_DIT_DIM, w3b, ffn, NULL,
-                                        d_h3, d_scratch) ||
+        /* M9f: w1 and w3 share the same activation, so cast it once.  The
+         * scalar cast cost as much as a whole GEMM (4.6 ms per 8192-row
+         * chunk), and it was being paid twice. */
+        if (!lcat_cuda_dev_cast_bf16(d_scratch, xs,
+                                     (size_t)count * LCAT_DIT_DIM) ||
+            !lcat_cuda_dev_gemm_bf16(d_scratch, count, LCAT_DIT_DIM, w1b, ffn,
+                                     NULL, d_h1) ||
+            !lcat_cuda_dev_gemm_bf16(d_scratch, count, LCAT_DIT_DIM, w3b, ffn,
+                                     NULL, d_h3) ||
             (!g_dit_nolora &&
              !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W1,
                                   xs, count, d_h1, error, size)) ||

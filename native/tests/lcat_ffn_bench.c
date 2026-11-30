@@ -204,7 +204,7 @@ int main(int argc, char **argv) {
 
     /* --- per-op pass (sync after each op: upper bounds) ----------------- */
     static const char *const oname[] = {
-        "cast x (w1)", "gemm w1", "gemm w3", "lora w1", "lora w3",
+        "linear w1", "linear w1 (again)", "linear w3", "lora w1", "lora w3",
         "silu_mul", "gemm w2", "lora w2", "residual", "norm+affine"
     };
     double op[10] = {0};
@@ -229,10 +229,11 @@ int main(int argc, char **argv) {
         OP_BEGIN(6); lcat_cuda_dev_linear_wbf16(d_g, cnt, FFN, w[1], DIM, NULL, d_f, d_scr); OP_END();
         OP_BEGIN(7); lcat_lora_delta_dev(&lora, layer, LCAT_LORA_FFN_W2, d_g, cnt, d_f, err, sizeof(err)); OP_END();
         OP_BEGIN(8); lcat_cuda_dev_gated_residual(ys, d_f, d_gate, cnt * DIM, DIM); OP_END();
+        OP_BEGIN(10); lcat_cuda_dev_cast_bf16(d_scr, xs, (size_t)cnt * DIM); OP_END();
         #undef OP_BEGIN
         #undef OP_END
     }
-    for (int i = 0; i < 10; ++i) op[i] /= OPREP;
+    for (int i = 0; i < 11; ++i) op[i] /= OPREP;
 
     /* --- report -------------------------------------------------------- */
     const double tflop = 3.0 * 2.0 * (double)rows * DIM * FFN / 1e12;

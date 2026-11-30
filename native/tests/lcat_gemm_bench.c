@@ -6,6 +6,7 @@
 #include <time.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <stdint.h>
 #include "lcat_cuda.h"
 #ifdef _WIN32
@@ -156,6 +157,226 @@ static int run_fp8(int m, int k, int n, int rep, int e5m2) {
     return 1;
 }
 
+/* M9h: every DiT projection runs m=35880, k=4096, n=4096 through
+ * lcat_cuda_dev_linear_wbf16, i.e. a bf16 GEMM with an fp32 accumulator and
+ * CUBLAS_GEMM_DEFAULT -- cuBLAS's own heuristic.  The layer profiler puts the
+ * four self-attention projections at ~55 ms, 88 TFLOPS against a 165 TFLOPS
+ * bf16 peak, so the question is whether the heuristic is the thing leaving
+ * 47% on the table or whether the shape simply cannot do better.
+ *
+ * This sweeps every algorithm cuBLAS exposes for that exact shape with the
+ * exact operand types and layout the engine uses, then repeats the sweep with
+ * n=12288 to see what a fused q/k/v projection would buy.  GB_ALGO_CAST=1
+ * prepends the fp32->bf16 cast of the activation, so the numbers are directly
+ * comparable to the profiler's. */
+static int run_algo(int m, int k, int n, int rep, int with_cast) {
+    float *da = NULL;
+    void *dcast = NULL, *db = NULL, *dc = NULL;
+    if (cudaMalloc((void **)&da, (size_t)m * k * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&dcast, (size_t)m * k * 2) != cudaSuccess ||
+        cudaMalloc(&db, (size_t)k * n * 2) != cudaSuccess ||
+        cudaMalloc(&dc, (size_t)m * n * sizeof(float)) != cudaSuccess) {
+        printf("algo m=%d k=%d n=%d: alloc failed (%s)\n", m, k, n,
+               cudaGetErrorString(cudaGetLastError()));
+        cudaFree(da); cudaFree(dcast); cudaFree(db); cudaFree(dc);
+        return 0;
+    }
+    cudaMemset(da, 0x3c, (size_t)m * k * sizeof(float));
+    cudaMemset(db, 0x3c, (size_t)k * n * 2);
+    cublasHandle_t h; cublasCreate(&h);
+    const float alpha = 1.0f, beta = 0.0f;
+    const double flop = 2.0 * m * k * (double)n;
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    static const struct { int v; const char *name; } algos[] = {
+        {CUBLAS_GEMM_DEFAULT, "DEFAULT"},
+        {CUBLAS_GEMM_DEFAULT_TENSOR_OP, "TENSOR_OP"},
+        {CUBLAS_GEMM_ALGO0, "ALGO0"},  {CUBLAS_GEMM_ALGO1, "ALGO1"},
+        {CUBLAS_GEMM_ALGO2, "ALGO2"},  {CUBLAS_GEMM_ALGO3, "ALGO3"},
+        {CUBLAS_GEMM_ALGO4, "ALGO4"},  {CUBLAS_GEMM_ALGO5, "ALGO5"},
+        {CUBLAS_GEMM_ALGO6, "ALGO6"},  {CUBLAS_GEMM_ALGO7, "ALGO7"},
+        {CUBLAS_GEMM_ALGO8, "ALGO8"},  {CUBLAS_GEMM_ALGO9, "ALGO9"},
+        {CUBLAS_GEMM_ALGO10, "ALGO10"}, {CUBLAS_GEMM_ALGO11, "ALGO11"},
+        {CUBLAS_GEMM_ALGO12, "ALGO12"}, {CUBLAS_GEMM_ALGO13, "ALGO13"},
+        {CUBLAS_GEMM_ALGO14, "ALGO14"}, {CUBLAS_GEMM_ALGO15, "ALGO15"},
+        {CUBLAS_GEMM_ALGO16, "ALGO16"}, {CUBLAS_GEMM_ALGO17, "ALGO17"},
+        {CUBLAS_GEMM_ALGO18, "ALGO18"}, {CUBLAS_GEMM_ALGO19, "ALGO19"},
+        {CUBLAS_GEMM_ALGO20, "ALGO20"}, {CUBLAS_GEMM_ALGO21, "ALGO21"},
+        {CUBLAS_GEMM_ALGO22, "ALGO22"}, {CUBLAS_GEMM_ALGO23, "ALGO23"},
+        /* DEFAULT again, measured last: if this matches the first DEFAULT the
+         * difference is a residual clock ramp, if it matches the plateau the
+         * heuristic really is picking a slower kernel. */
+        {CUBLAS_GEMM_DEFAULT, "DEFAULT_2"}
+    };
+    const int nalgo = (int)(sizeof(algos) / sizeof(algos[0]));
+    double best_ms = 1e30;
+    const char *best_name = "-";
+    printf("algo sweep m=%d k=%d n=%d rep=%d cast=%d  (%.3f TFLOP/call)\n",
+           m, k, n, rep, with_cast, flop / 1e12);
+    /* Warm-up pass over EVERY candidate before timing any of them.
+     *
+     * Without this the first candidate is measured while the card is still
+     * ramping its clocks, and it comes out 5-7% slow -- which reads exactly
+     * like a real algorithmic difference.  The tell was a monotone decreasing
+     * sequence across the first three candidates followed by a flat plateau
+     * (7.40, 7.21, 6.94, 6.97, 6.98).  In situ, after a full forward, DEFAULT
+     * measured 6.93 ms, i.e. the plateau.  Never compare candidates cold. */
+    for (int i = 0; i < nalgo; ++i)
+        cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha,
+                     db, CUDA_R_16BF, n, dcast, CUDA_R_16BF, k,
+                     &beta, dc, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                     (cublasGemmAlgo_t)algos[i].v);
+    cudaDeviceSynchronize();
+    for (int i = 0; i < nalgo; ++i) {
+        /* Same call the engine makes, only the trailing algo differs. */
+        cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k,
+            &alpha, db, CUDA_R_16BF, n, dcast, CUDA_R_16BF, k,
+            &beta, dc, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+            (cublasGemmAlgo_t)algos[i].v);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            cudaGetLastError();
+            printf("  %-9s unsupported (%d)\n", algos[i].name, (int)st);
+            continue;
+        }
+        cudaDeviceSynchronize();
+        cudaEventRecord(e0, 0);
+        for (int r = 0; r < rep; ++r) {
+            if (with_cast)
+                lcat_cuda_dev_cast_bf16(dcast, da, (size_t)m * k);
+            cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha,
+                         db, CUDA_R_16BF, n, dcast, CUDA_R_16BF, k,
+                         &beta, dc, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                         (cublasGemmAlgo_t)algos[i].v);
+        }
+        cudaEventRecord(e1, 0); cudaEventSynchronize(e1);
+        float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+        const double per = ms / rep;
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) {
+            printf("  %-9s launch error: %s\n", algos[i].name,
+                   cudaGetErrorString(le));
+            continue;
+        }
+        if (per < best_ms) { best_ms = per; best_name = algos[i].name; }
+        printf("  %-9s %7.2f ms  %6.1f TFLOPS\n", algos[i].name, per,
+               flop / per / 1e9);
+    }
+    printf("algo sweep best = %s at %.2f ms (%.1f TFLOPS)\n", best_name, best_ms,
+           flop / best_ms / 1e9);
+    cudaFree(da); cudaFree(dcast); cudaFree(db); cudaFree(dc);
+    cublasDestroy(h); cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return 1;
+}
+
+/* M9h: cuBLASLt for the same shape.  Two questions at once:
+ *
+ *  (a) does Lt's heuristic land on the ALGO3..23 kernel family that the raw
+ *      cublasGemmEx heuristic misses by 6% (7.41 -> 6.94 ms at n=4096), and
+ *  (b) can the bias add ride along as an epilogue, which would delete a
+ *      whole m*n fp32 read-modify-write per projection -- 147M elements,
+ *      ~0.7 ms each, four of them per layer.
+ *
+ * The layouts mirror the engine exactly: C^T[n,m] = w^T[n,k] * x^T[k,m] with
+ * `w` a row-major [k,n] bf16 buffer read as column-major [n,k] ld=n, and `x`
+ * a row-major [m,k] bf16 buffer read as column-major [k,m] ld=k. */
+static int run_lt(int m, int k, int n, int rep, int with_bias) {
+    void *db = NULL, *da = NULL, *dws = NULL;
+    float *dc = NULL, *dbias = NULL;
+    if (cudaMalloc(&db, (size_t)k * n * 2) != cudaSuccess ||
+        cudaMalloc(&da, (size_t)m * k * 2) != cudaSuccess ||
+        cudaMalloc((void **)&dc, (size_t)m * n * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void **)&dbias, (size_t)n * sizeof(float)) != cudaSuccess) {
+        printf("lt: alloc failed\n");
+        cudaFree(db); cudaFree(da); cudaFree(dc); cudaFree(dbias);
+        return 0;
+    }
+    cudaMemset(db, 0x3c, (size_t)k * n * 2);
+    cudaMemset(da, 0x3c, (size_t)m * k * 2);
+    cudaMemset(dbias, 0, (size_t)n * sizeof(float));
+
+    cublasLtHandle_t lt = NULL;
+    if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) {
+        printf("lt: handle create failed\n");
+        cudaFree(db); cudaFree(da); cudaFree(dc); cudaFree(dbias);
+        return 0;
+    }
+    cublasLtMatmulDesc_t op = NULL;
+    cublasLtMatrixLayout_t Ad = NULL, Bd = NULL, Cd = NULL;
+    cublasLtMatmulPreference_t pref = NULL;
+    cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    const cublasOperation_t nn = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &nn, sizeof(nn));
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &nn, sizeof(nn));
+    if (with_bias) {
+        const cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                       &dbias, sizeof(dbias));
+    }
+    cublasLtMatrixLayoutCreate(&Ad, CUDA_R_16BF, n, k, n);
+    cublasLtMatrixLayoutCreate(&Bd, CUDA_R_16BF, k, m, k);
+    cublasLtMatrixLayoutCreate(&Cd, CUDA_R_32F, n, m, n);
+    cublasLtMatmulPreferenceCreate(&pref);
+    /* The kernels that win here are split-k/stream-k; they need workspace. */
+    const size_t ws_bytes = 128u << 20;
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                         &ws_bytes, sizeof(ws_bytes));
+    cudaMalloc(&dws, ws_bytes);
+    cublasLtMatmulHeuristicResult_t heur;
+    int nret = 0;
+    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(lt, op, Ad, Bd, Cd, Cd,
+                                                       pref, 1, &heur, &nret);
+    if (st != CUBLAS_STATUS_SUCCESS || nret < 1) {
+        printf("lt: no heuristic (status %d, n=%d)\n", (int)st, nret);
+        goto done;
+    }
+    /* cublasLtMatmulAlgo_t is opaque, so identify the pick by its tunables. */
+    {
+        uint32_t tile = 0, stages = 0, splitk = 0, red = 0;
+        size_t got = 0;
+        cublasLtMatmulAlgoConfigGetAttribute(&heur.algo, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                                            &tile, sizeof(tile), &got);
+        cublasLtMatmulAlgoConfigGetAttribute(&heur.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID,
+                                            &stages, sizeof(stages), &got);
+        cublasLtMatmulAlgoConfigGetAttribute(&heur.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                            &splitk, sizeof(splitk), &got);
+        cublasLtMatmulAlgoConfigGetAttribute(&heur.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                            &red, sizeof(red), &got);
+        printf("lt m=%d k=%d n=%d bias=%d  tile %u stages %u splitk %u red %u  "
+               "ws %.1f MB  waves %d\n",
+               m, k, n, with_bias, tile, stages, splitk, red,
+               heur.workspaceSize / 1048576.0, (int)heur.wavesCount);
+    }
+    {
+        const float alpha = 1.0f, beta = 0.0f;
+        const double flop = 2.0 * m * k * (double)n;
+        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        /* warmup + algo check */
+        st = cublasLtMatmul(lt, op, &alpha, db, Ad, da, Bd, &beta, dc, Cd, dc, Cd,
+                            &heur.algo, dws, ws_bytes, 0);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            printf("lt: matmul failed (%d)\n", (int)st);
+            goto done;
+        }
+        cudaDeviceSynchronize();
+        cudaEventRecord(e0, 0);
+        for (int r = 0; r < rep; ++r)
+            cublasLtMatmul(lt, op, &alpha, db, Ad, da, Bd, &beta, dc, Cd, dc, Cd,
+                           &heur.algo, dws, ws_bytes, 0);
+        cudaEventRecord(e1, 0); cudaEventSynchronize(e1);
+        float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+        printf("lt m=%d k=%d n=%d bias=%d  %7.2f ms  %6.1f TFLOPS\n",
+               m, k, n, with_bias, ms / rep, flop / (ms / rep) / 1e9);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
+done:
+    cublasLtMatmulPreferenceDestroy(pref);
+    cublasLtMatrixLayoutDestroy(Ad); cublasLtMatrixLayoutDestroy(Bd);
+    cublasLtMatrixLayoutDestroy(Cd); cublasLtMatmulDescDestroy(op);
+    cublasLtDestroy(lt);
+    cudaFree(db); cudaFree(da); cudaFree(dc); cudaFree(dbias); cudaFree(dws);
+    return 1;
+}
+
 /* M8y: how long does the ConvRot -> bf16 dequant kernel actually take?
  *
  * The per-layer profiler attributes 53-57 ms per block to `devdeq`, but that
@@ -293,6 +514,27 @@ int main(void) {
     int m = env_int("GB_M", 8192), k = env_int("GB_K", 4096),
         n = env_int("GB_N", 11008), rep = env_int("GB_REP", 5);
     if (getenv("GB_DEQ")) return run_deq(env_int("GB_REP", 10)) ? 0 : 1;
+    if (getenv("GB_LT")) {
+        const int lm = env_int("GB_AM", 35880), lk = env_int("GB_AK", 4096);
+        const int ln = env_int("GB_AN", 4096);
+        const int lr = env_int("GB_REP", 5);
+        run_lt(lm, lk, ln, lr, 0);
+        run_lt(lm, lk, ln, lr, 1);
+        run_lt(lm, lk, 11008, lr, 0);
+        run_lt(lm, lk, 11008, lr, 1);
+        return 0;
+    }
+    if (getenv("GB_ALGO")) {
+        const int am = env_int("GB_AM", 35880), ak = env_int("GB_AK", 4096);
+        const int an = env_int("GB_AN", 4096);
+        const int cast = env_int("GB_ALGO_CAST", 0);
+        run_algo(am, ak, an, env_int("GB_REP", 5), cast);
+        /* n=12288: the same three q/k/v products as one GEMM, which is what a
+         * fused projection would issue. */
+        if (env_int("GB_ALGO_FUSED", 1))
+            run_algo(am, ak, an * 3, env_int("GB_REP", 5), cast);
+        return 0;
+    }
     if (getenv("GB_FP16")) {
         int mode = atoi(getenv("GB_FP16"));
         run_fp16(8192, k, n, rep, mode);

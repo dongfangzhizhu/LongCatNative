@@ -2434,6 +2434,28 @@ __global__ void lcat_silu_mul_kernel(const float *a, const float *b,
     out[i] = (a[i] / (1.0f + __expf(-a[i]))) * b[i];
 }
 
+/* M9i: same arithmetic as lcat_silu_mul_kernel, but rounded to bf16 in the
+ * same store.  The FFN's swiglu result is only ever consumed as the w2 GEMM's
+ * bf16 input, and dev_linear_wbf16 would otherwise write it as f32 (1.58 GB at
+ * 35880x11008) and immediately read it back to cast it.  The rounding is
+ * __float2bfloat16 on the same f32 product, so the result is bit-identical. */
+__global__ void lcat_silu_mul_bf16_kernel(const float *a, const float *b,
+                                          __nv_bfloat16 *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = __float2bfloat16((a[i] / (1.0f + __expf(-a[i]))) * b[i]);
+}
+
+int lcat_cuda_dev_silu_mul_bf16(const float *a, const float *b, int64_t n,
+                                void *out_bf16) {
+    if (!a || !b || !out_bf16 || n <= 0)
+        return set_error_msg("dev_silu_mul_bf16: bad arguments");
+    if (n > INT_MAX) return set_error_msg("dev_silu_mul_bf16: too large");
+    lcat_silu_mul_bf16_kernel<<<(int)((n + 255) / 256), 256>>>(
+        a, b, (__nv_bfloat16 *)out_bf16, (int)n);
+    return set_cuda_error("dev_silu_mul_bf16", cudaGetLastError());
+}
+
 int lcat_cuda_silu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     if (!a || !b || !out || !a->data || !b->data) return 0;

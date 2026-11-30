@@ -1406,6 +1406,12 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
     const int64_t rows = x->shape[0];
     if (rows <= 0) return 0;
     const int64_t blk = chunk > 0 && chunk < rows ? chunk : rows;
+    /* M9i: with the bypass LoRA folded into the weights there is no W2 delta,
+     * so the swiglu result is only ever consumed as the w2 GEMM's bf16 input.
+     * It can then be rounded in the silu kernel itself and d_g -- 1.58 GB at
+     * the production width -- is never allocated.  A live W2 delta still needs
+     * the f32 copy, so that case keeps the old chain. */
+    const int need_g32 = !g_dit_nolora && lora && lora->active >= 0;
     float *d_x = NULL, *d_nm = NULL, *d_gate = NULL, *d_scale = NULL;
     float *d_shift = NULL, *d_gain = NULL, *d_bias = NULL;
     float *d_h1 = NULL, *d_h3 = NULL, *d_g = NULL, *d_f = NULL;
@@ -1424,11 +1430,11 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
     d_shift = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
     d_h1 = lcat_cuda_dev_alloc((size_t)blk * ffn);
     d_h3 = lcat_cuda_dev_alloc((size_t)blk * ffn);
-    d_g = lcat_cuda_dev_alloc((size_t)blk * ffn);
+    if (need_g32) d_g = lcat_cuda_dev_alloc((size_t)blk * ffn);
     d_f = lcat_cuda_dev_alloc((size_t)blk * LCAT_DIT_DIM);
     d_scratch = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
     if (!d_x || !d_nm || !d_gate || !d_scale || !d_shift || !d_h1 || !d_h3 ||
-        !d_g || !d_f || !d_scratch) {
+        !d_f || !d_scratch || (need_g32 && !d_g)) {
         failf(error, size, "ffn dev(normed): device OOM");
         goto done;
     }
@@ -1472,9 +1478,15 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
             (!g_dit_nolora &&
              !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W3,
                                   xs, count, d_h3, error, size)) ||
-            !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g) ||
-            !lcat_cuda_dev_linear_wbf16(d_g, count, ffn, w2b, LCAT_DIT_DIM, NULL,
-                                        d_f, d_scratch) ||
+            (need_g32
+                 ? !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g)
+                 : !lcat_cuda_dev_silu_mul_bf16(d_h1, d_h3, count * ffn,
+                                                d_scratch)) ||
+            (need_g32
+                 ? !lcat_cuda_dev_linear_wbf16(d_g, count, ffn, w2b,
+                                               LCAT_DIT_DIM, NULL, d_f, d_scratch)
+                 : !lcat_cuda_dev_gemm_bf16(d_scratch, count, ffn, w2b,
+                                            LCAT_DIT_DIM, NULL, d_f)) ||
             (!g_dit_nolora &&
              !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W2,
                                   d_g, count, d_f, error, size)) ||
@@ -1960,9 +1972,13 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     }
     ok = lcat_cuda_dev_layernorm(d_x, NULL, NULL, rows, D, d_nm) &&
          lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
-         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wq, D, d_qb, d_q, scratch) &&
-         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wk, D, d_kb, d_k, scratch) &&
-         lcat_cuda_dev_linear_wbf16(d_nm, rows, D, wv, D, d_vb, d_v, scratch);
+         /* M9i: q, k and v all read d_nm, so the f32->bf16 cast runs once
+          * instead of three times (0.88 GB of traffic each at the production
+          * width).  The GEMMs then take the shared bf16 copy. */
+         lcat_cuda_dev_cast_bf16(scratch, d_nm, (size_t)rows * D) &&
+         lcat_cuda_dev_gemm_bf16(scratch, rows, D, wq, D, d_qb, d_q) &&
+         lcat_cuda_dev_gemm_bf16(scratch, rows, D, wk, D, d_kb, d_k) &&
+         lcat_cuda_dev_gemm_bf16(scratch, rows, D, wv, D, d_vb, d_v);
     /* M8f: add the bypass LoRA deltas to q/k/v on the device before rmsnorm
      * and RoPE, matching the host path's linear_lora_fwd ordering. */
     if (ok && lora && lora->active >= 0) {

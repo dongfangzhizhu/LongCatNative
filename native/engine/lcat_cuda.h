@@ -108,6 +108,9 @@ int lcat_cuda_dev_affine(const float *x, const float *scale, const float *shift,
 int lcat_cuda_dev_silu(const float *x, int64_t n, float *out);
 int lcat_cuda_dev_silu_mul(const float *a, const float *b, int64_t n,
                            float *out);
+/* Same product, rounded to bf16 in the store (see M9i). */
+int lcat_cuda_dev_silu_mul_bf16(const float *a, const float *b, int64_t n,
+                                void *out_bf16);
 int lcat_cuda_dev_gated_residual(float *x, const float *y, const float *gate,
                                  int64_t n, int64_t dim);
 /* dst += src, elementwise. */

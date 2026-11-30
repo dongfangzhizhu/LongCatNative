@@ -712,6 +712,35 @@ fail:
     return 0;
 }
 
+/* M8u: the RoPE cos/sin table depends only on the token geometry (frame,
+ * height and width ids), never on the timestep, so inside a segment every
+ * sampling step rebuilds a table that is byte-for-byte identical.  One rebuild
+ * costs ~1.06 s of host pow/cosf/sinf (2.3 M pairs at 32k tokens), ~3.5 GB of
+ * host copies and a 1.18 GB H2D.  Cache it per segment, keyed on everything
+ * that feeds the positions, and drop it in lcat_dit_release_cache() so the
+ * 1.44 GB of device tables does not sit in VRAM during the VAE decode. */
+typedef struct {
+    int valid;
+    int noise_len, cond_len, t_noise, tc;
+    int hw, gh, gw, ref_len_frames, ref_index, n_cond;
+    float *pe_noise, *pe_cond;
+    float *d_pe_noise, *d_pe_cond;
+} lcat_rope_cache;
+static lcat_rope_cache g_rope_cache;
+
+static void rope_cache_free(void) {
+    free(g_rope_cache.pe_noise);
+    free(g_rope_cache.pe_cond);
+    lcat_cuda_dev_free(g_rope_cache.d_pe_noise);
+    lcat_cuda_dev_free(g_rope_cache.d_pe_cond);
+    memset(&g_rope_cache, 0, sizeof(g_rope_cache));
+}
+
+static int rope_cache_enabled(void) {
+    const char *e = getenv("LCAT_DIT_ROPECACHE");
+    return !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+}
+
 /* Persistent process-level DiT header + GPU weight pool cache. Reuses the
  * opened mmap header and the 12-15 GB resident I8 weight layers across all 8
  * sampling steps (saving ~120 GB of redundant PCIe uploads per segment).
@@ -734,6 +763,7 @@ void lcat_dit_release_cache(void) {
         lcat_st_close(&g_dit_cache.h);
         memset(&g_dit_cache, 0, sizeof(g_dit_cache));
     }
+    rope_cache_free();
     lcat_dit_audio_release_cache();
     lcat_cuda_release_scratch();
 }
@@ -765,6 +795,16 @@ static int dit_cache_acquire(const char *model_path, int num_layers,
             if (prof && *prof && *prof != '0')
                 fprintf(stderr, "dit-prof weight pool disabled: %s\n", wperr);
         }
+    }
+    /* M8v: opt-in only.  Queueing the 12.9 GB page-in *before* the resident
+     * upload measured as a loss: the prefetch competes with the 5.4 GB of
+     * synchronous I8 reads, so the cold setup grows 6270 -> 8007 ms and the
+     * first segment-1 forward 49.3 -> 55.7 s.  Kept behind LCAT_ST_PREFETCH=1
+     * and issued after the upload so a narrower prefetch can be tried later. */
+    {
+        const char *pe = getenv("LCAT_ST_PREFETCH");
+        if (pe && (!strcmp(pe, "1") || !strcmp(pe, "on")))
+            lcat_st_prefetch(&g_dit_cache.h);
     }
     snprintf(g_dit_cache.model_path, sizeof(g_dit_cache.model_path), "%s", model_path);
     g_dit_cache.num_layers = num_layers;
@@ -2864,6 +2904,9 @@ int lcat_dit_forward(const char *model_path,
                                ? (opts->audio_strength < 0.0f ? 0.0f : opts->audio_strength)
                                : (opts && opts->audio_strength > 0.0f ? opts->audio_strength : 1.0f);
     lcat_f32_tensor projected = {0}, projected_null = {0};
+    /* M8u: declared up here so an early `goto cleanup` cannot skip the
+     * initialiser and hand the cleanup block an indeterminate value. */
+    int rope_owned = 0;
     lcat_f32_tensor audio = {0}, audio_null = {0};
     /* M10: one device copy of the audio tokens, shared by all 48 blocks. */
     float *audio_dev_buf = NULL, *audio_null_dev_buf = NULL;
@@ -3107,7 +3150,29 @@ int lcat_dit_forward(const char *model_path,
     float *pe_cond = NULL, *pe_noise = NULL;
     float *d_pe_noise = NULL;  /* M8e: cos/sin uploaded once for the whole forward */
     float *d_pe_cond = NULL;   /* M2-2: same, for the device cond stream */
-    if (cond_len > 0) {
+    /* M8u: the table is a function of the token geometry only, so every step
+     * inside a segment would rebuild the identical 1.44 GB table.  Reuse it
+     * when the key matches; lcat_dit_release_cache() drops it before the VAE. */
+    const int rope_hit = rope_cache_enabled() && g_rope_cache.valid &&
+                         g_rope_cache.noise_len == noise_len &&
+                         g_rope_cache.cond_len == cond_len &&
+                         g_rope_cache.t_noise == T_noise &&
+                         g_rope_cache.tc == Tc &&
+                         g_rope_cache.hw == hw && g_rope_cache.gh == gh &&
+                         g_rope_cache.gw == gw &&
+                         g_rope_cache.ref_len_frames == ref_len_frames &&
+                         g_rope_cache.ref_index == ref_index &&
+                         g_rope_cache.n_cond == n_cond;
+    if (rope_hit) {
+        pe_noise = g_rope_cache.pe_noise;
+        pe_cond = g_rope_cache.pe_cond;
+        d_pe_noise = g_rope_cache.d_pe_noise;
+        d_pe_cond = g_rope_cache.d_pe_cond;
+        rope_owned = 1;
+    } else {
+        rope_cache_free();
+    }
+    if (!rope_hit && cond_len > 0) {
         pos_cond = (int32_t *)malloc((size_t)cond_len * 3 * sizeof(int32_t));
         if (!pos_cond) { failf(error, error_size, "OOM pos_cond"); goto cleanup; }
         for (int f = 0; f < n_cond; ++f) {
@@ -3126,47 +3191,68 @@ int lcat_dit_forward(const char *model_path,
         memcpy(pe_cond + cond_len * LCAT_DIT_DIM, s, (size_t)cond_len * LCAT_DIT_DIM * sizeof(float));
         free(c); free(s);
     }
-    pos_noise = (int32_t *)malloc((size_t)noise_len * 3 * sizeof(int32_t));
-    if (!pos_noise) { failf(error, error_size, "OOM pos_noise"); goto cleanup; }
-    for (int f = 0; f < T_noise; ++f) {
-        /* Reference: t_ids = [ref]*n_ref + range(T); noise frames are the
-         * tail, so their temporal id is Tc + f (not 0 + f). */
-        int fid = Tc + f;
-        for (int hh = 0; hh < gh; ++hh) for (int ww = 0; ww < gw; ++ww) {
-            int32_t *p = pos_noise + ((size_t)f * hw + hh * gw + ww) * 3;
-            p[0] = fid; p[1] = hh; p[2] = ww;
+    if (!rope_hit) {
+        pos_noise = (int32_t *)malloc((size_t)noise_len * 3 * sizeof(int32_t));
+        if (!pos_noise) { failf(error, error_size, "OOM pos_noise"); goto cleanup; }
+        for (int f = 0; f < T_noise; ++f) {
+            /* Reference: t_ids = [ref]*n_ref + range(T); noise frames are the
+             * tail, so their temporal id is Tc + f (not 0 + f). */
+            int fid = Tc + f;
+            for (int hh = 0; hh < gh; ++hh) for (int ww = 0; ww < gw; ++ww) {
+                int32_t *p = pos_noise + ((size_t)f * hw + hh * gw + ww) * 3;
+                p[0] = fid; p[1] = hh; p[2] = ww;
+            }
         }
-    }
-    {
-        float *c = NULL, *s = NULL;
-        if (!build_rope(pos_noise, noise_len, LCAT_DIT_HEADS, &c, &s) ||
-            !c || !s) { failf(error, error_size, "rope noise failed"); free(c); free(s); goto cleanup; }
-        pe_noise = (float *)malloc((size_t)noise_len * 2 * LCAT_DIT_DIM * sizeof(float));
-        memcpy(pe_noise, c, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
-        memcpy(pe_noise + noise_len * LCAT_DIT_DIM, s, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
-        free(c); free(s);
-    }
-    /* M8e: upload the RoPE table to the device once per forward instead of
-     * twice per layer (48 layers x ~1 GB at 32k tokens).  Failure is benign:
-     * d_pe_noise stays NULL, self_attn_dev reports it and the host path (still
-     * holding pe_noise) takes over. */
-    d_pe_noise = lcat_cuda_dev_alloc((size_t)noise_len * 2 * LCAT_DIT_DIM);
-    if (!d_pe_noise ||
-        !lcat_cuda_dev_upload(d_pe_noise, pe_noise,
-                              (size_t)noise_len * 2 * LCAT_DIT_DIM)) {
-        lcat_cuda_dev_free(d_pe_noise);
-    lcat_cuda_dev_free(d_pe_cond);
-        d_pe_noise = NULL;
-    }
-    /* M2-2: same table for the cond stream, which now runs on the device too.
-     * Uploaded once per forward because the cond chain runs 48 times. */
-    if (dit_dev_enabled() && cond_len > 0 && pe_cond) {
-        d_pe_cond = lcat_cuda_dev_alloc((size_t)cond_len * 2 * LCAT_DIT_DIM);
-        if (!d_pe_cond ||
-            !lcat_cuda_dev_upload(d_pe_cond, pe_cond,
-                                  (size_t)cond_len * 2 * LCAT_DIT_DIM)) {
-            lcat_cuda_dev_free(d_pe_cond);
-            d_pe_cond = NULL;
+        {
+            float *c = NULL, *s = NULL;
+            if (!build_rope(pos_noise, noise_len, LCAT_DIT_HEADS, &c, &s) ||
+                !c || !s) { failf(error, error_size, "rope noise failed"); free(c); free(s); goto cleanup; }
+            pe_noise = (float *)malloc((size_t)noise_len * 2 * LCAT_DIT_DIM * sizeof(float));
+            memcpy(pe_noise, c, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
+            memcpy(pe_noise + noise_len * LCAT_DIT_DIM, s, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
+            free(c); free(s);
+        }
+        /* M8e: upload the RoPE table to the device once per forward instead of
+         * twice per layer (48 layers x ~1 GB at 32k tokens).  Failure is benign:
+         * d_pe_noise stays NULL, self_attn_dev reports it and the host path
+         * (still holding pe_noise) takes over. */
+        d_pe_noise = lcat_cuda_dev_alloc((size_t)noise_len * 2 * LCAT_DIT_DIM);
+        if (!d_pe_noise ||
+            !lcat_cuda_dev_upload(d_pe_noise, pe_noise,
+                                  (size_t)noise_len * 2 * LCAT_DIT_DIM)) {
+            lcat_cuda_dev_free(d_pe_noise);
+            d_pe_noise = NULL;
+        }
+        /* M2-2: same table for the cond stream, which now runs on the device
+         * too.  Uploaded once per forward because the cond chain runs 48 times. */
+        if (dit_dev_enabled() && cond_len > 0 && pe_cond) {
+            d_pe_cond = lcat_cuda_dev_alloc((size_t)cond_len * 2 * LCAT_DIT_DIM);
+            if (!d_pe_cond ||
+                !lcat_cuda_dev_upload(d_pe_cond, pe_cond,
+                                      (size_t)cond_len * 2 * LCAT_DIT_DIM)) {
+                lcat_cuda_dev_free(d_pe_cond);
+                d_pe_cond = NULL;
+            }
+        }
+        /* Hand ownership to the segment cache.  The tables stay alive for the
+         * rest of the segment and are released by lcat_dit_release_cache(). */
+        if (rope_cache_enabled()) {
+            g_rope_cache.valid = 1;
+            g_rope_cache.noise_len = noise_len;
+            g_rope_cache.cond_len = cond_len;
+            g_rope_cache.t_noise = T_noise;
+            g_rope_cache.tc = Tc;
+            g_rope_cache.hw = hw;
+            g_rope_cache.gh = gh;
+            g_rope_cache.gw = gw;
+            g_rope_cache.ref_len_frames = ref_len_frames;
+            g_rope_cache.ref_index = ref_index;
+            g_rope_cache.n_cond = n_cond;
+            g_rope_cache.pe_noise = pe_noise;
+            g_rope_cache.pe_cond = pe_cond;
+            g_rope_cache.d_pe_noise = d_pe_noise;
+            g_rope_cache.d_pe_cond = d_pe_cond;
+            rope_owned = 1;
         }
     }
 
@@ -3375,9 +3461,15 @@ int lcat_dit_forward(const char *model_path,
     lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
     lcat_cuda_dev_free(d_t2_buf); lcat_cuda_dev_free(d_e_noise_buf);
     if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
-    free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
-    lcat_cuda_dev_free(d_pe_noise);
-    lcat_cuda_dev_free(d_pe_cond);
+    /* M8u: with the cache on, the segment owns the RoPE tables
+     * (rope_cache_free in lcat_dit_release_cache); with it off, they are still
+     * per-forward and must be released here or every step leaks 1.44 GB. */
+    if (!rope_owned) {
+        free(pe_cond); free(pe_noise);
+        lcat_cuda_dev_free(d_pe_noise);
+        lcat_cuda_dev_free(d_pe_cond);
+    }
+    free(pos_cond); free(pos_noise);
     if (!using_cached_dit) {
         dev_wpool_free(&wpool_local);
         lcat_st_close(&h_local);
@@ -3398,9 +3490,15 @@ cleanup:
     lcat_cuda_dev_free(audio_dev_buf); lcat_cuda_dev_free(audio_null_dev_buf);
     lcat_cuda_dev_free(d_t2_buf); lcat_cuda_dev_free(d_e_noise_buf);
     if (noise_act.ptr) lcat_cuda_dev_free(noise_act.ptr);
-    free(pos_cond); free(pos_noise); free(pe_cond); free(pe_noise);
-    lcat_cuda_dev_free(d_pe_noise);
-    lcat_cuda_dev_free(d_pe_cond);
+    /* M8u: with the cache on, the segment owns the RoPE tables
+     * (rope_cache_free in lcat_dit_release_cache); with it off, they are still
+     * per-forward and must be released here or every step leaks 1.44 GB. */
+    if (!rope_owned) {
+        free(pe_cond); free(pe_noise);
+        lcat_cuda_dev_free(d_pe_noise);
+        lcat_cuda_dev_free(d_pe_cond);
+    }
+    free(pos_cond); free(pos_noise);
     if (!using_cached_dit) {
         dev_wpool_free(&wpool_local);
         lcat_st_close(&h_local);

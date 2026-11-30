@@ -57,6 +57,10 @@ typedef struct {
 /* --- safetensors header (no weights loaded) ----------------------------- */
 int  lcat_st_open(const char *path, lcat_st_header *out, char *error, size_t error_size);
 void lcat_st_close(lcat_st_header *h);
+/* M8v: queue an asynchronous page-in of the whole mapping (hint only; never
+ * changes results).  Used once per DiT cache build so the first forward of a
+ * segment does not block on 12.9 GB of cold reads. */
+void lcat_st_prefetch(const lcat_st_header *h);
 const lcat_st_tensor *lcat_st_find(const lcat_st_header *h, const char *name);
 uint64_t lcat_st_elements(const lcat_st_tensor *t);
 size_t lcat_st_dtype_size(lcat_t_dtype dt);

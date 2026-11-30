@@ -76,6 +76,45 @@ static void st_unmap_file(lcat_st_header *h) {
     h->map_size = 0;
 }
 
+/* M8v: ask the OS to fault the mapped weights in asynchronously.
+ *
+ * The 12.9 GB DiT file is mapped read-only and paged in on first touch, so the
+ * first forward of every segment pays ~16 s of *synchronous* disk reads: the
+ * layer loop blocks on whichever page it needs next.  Segment 1 pays it a
+ * second time because the VAE decode in between peaks at 14.3 GB of host RAM
+ * and evicts the pages again.
+ *
+ * PrefetchVirtualMemory (Win8+) and madvise(MADV_WILLNEED) only *queue* the
+ * reads and return immediately, so the paging overlaps with the rest of the
+ * setup and the first blocks instead of stopping the loop.  Purely a hint: a
+ * failure costs nothing and the output cannot change. */
+void lcat_st_prefetch(const lcat_st_header *h) {
+    if (!h || !h->map_base || h->map_size < (1u << 20)) return;
+    if (getenv("LCAT_ST_PREFETCH") &&
+        !strcmp(getenv("LCAT_ST_PREFETCH"), "0")) return;
+#ifdef _WIN32
+    /* Resolved at runtime: the declaration needs _WIN32_WINNT >= 0x0602 and
+     * this build does not pin that.  Absent on Win7, where this is a no-op. */
+    typedef BOOL (WINAPI *pfn_prefetch)(HANDLE, ULONG_PTR,
+                                        PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static pfn_prefetch fn = NULL;
+    static int probed = 0;
+    if (!probed) {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) fn = (pfn_prefetch)(void *)GetProcAddress(k32, "PrefetchVirtualMemory");
+        probed = 1;
+    }
+    if (!fn) return;
+    /* WIN32_MEMORY_RANGE_ENTRY is {PVOID VirtualAddress; SIZE_T NumberOfBytes}. */
+    struct { void *addr; SIZE_T bytes; } range;
+    range.addr = h->map_base;
+    range.bytes = (SIZE_T)h->map_size;
+    fn(GetCurrentProcess(), 1, (PWIN32_MEMORY_RANGE_ENTRY)&range, 0);
+#else
+    madvise((void *)h->map_base, (size_t)h->map_size, MADV_WILLNEED);
+#endif
+}
+
 static uint64_t u64le(const unsigned char *p) {
     uint64_t v = 0;
     for (int i = 7; i >= 0; --i) v = (v << 8) | (uint64_t)p[i];

@@ -85,6 +85,28 @@ static int chunk6(const lcat_f32_tensor *t, float out[6][LCAT_DIT_DIM]) {
     return 1;
 }
 
+/* M8w: the four time-embedding matrices never change, but every forward used
+ * to re-open the safetensors file (fopen + full header JSON parse of ~1.5k
+ * tensors) and re-read + re-transpose them, twice per forward.  Cache them;
+ * 8.5 MB of host RAM total, so no release hook is needed. */
+typedef struct {
+    int valid;
+    char path[1400];
+    lcat_f32_tensor w0, b0, w2, b2;
+} lcat_time_emb_cache;
+static lcat_time_emb_cache g_time_emb;
+
+static void time_emb_cache_free(void) {
+    lcat_f32_free(&g_time_emb.w0); lcat_f32_free(&g_time_emb.b0);
+    lcat_f32_free(&g_time_emb.w2); lcat_f32_free(&g_time_emb.b2);
+    memset(&g_time_emb, 0, sizeof(g_time_emb));
+}
+
+static int time_emb_cache_enabled(void) {
+    const char *e = getenv("LCAT_DIT_TIMECACHE");
+    return !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+}
+
 int lcat_dit_time_embedding(const char *model_path, float t,
                             float *out512, char *error, size_t error_size) {
     if (error && error_size) error[0] = 0;
@@ -92,13 +114,25 @@ int lcat_dit_time_embedding(const char *model_path, float t,
         failf(error, error_size, "time_embedding: bad arguments"); return 0;
     }
     lcat_st_header h;
-    if (!lcat_st_open(model_path, &h, error, error_size)) return 0;
+    memset(&h, 0, sizeof(h));
+    const int hit = time_emb_cache_enabled() && g_time_emb.valid &&
+                    !strcmp(g_time_emb.path, model_path);
+    lcat_f32_tensor *pw0, *pb0, *pw2, *pb2;
+    if (hit) {
+        pw0 = &g_time_emb.w0; pb0 = &g_time_emb.b0;
+        pw2 = &g_time_emb.w2; pb2 = &g_time_emb.b2;
+    } else {
+        time_emb_cache_free();
+        if (!lcat_st_open(model_path, &h, error, error_size)) return 0;
+        pw0 = &g_time_emb.w0; pb0 = &g_time_emb.b0;
+        pw2 = &g_time_emb.w2; pb2 = &g_time_emb.b2;
+    }
     float freq[256];
     for (int i = 0; i < 128; ++i) {
         float angle = t / powf(10000.0f, (float)i / 128.0f);  /* 10000^(-i/128), ref: arange(128)/128 */
         freq[i] = cosf(angle); freq[128 + i] = sinf(angle);
     }
-    lcat_f32_tensor emb = {0}, w0 = {0}, b0 = {0}, w2 = {0}, b2 = {0};
+    lcat_f32_tensor emb = {0};
     lcat_f32_tensor a = {0}, g = {0}, z = {0};
     int ok = 0;
     emb.ndim = 2; emb.shape[0] = 1; emb.shape[1] = 256;
@@ -107,23 +141,36 @@ int lcat_dit_time_embedding(const char *model_path, float t,
     memcpy(emb.data, freq, sizeof(freq));
 #define LOAD(name, var, tr) \
     do { if (!load_f32(&h, (name), &(var), error, error_size, (tr))) goto cleanup; } while (0)
-    LOAD("time_embedding.mlp.0.weight", w0, 1);
-    LOAD("time_embedding.mlp.0.bias", b0, 0);
-    LOAD("time_embedding.mlp.2.weight", w2, 1);
-    LOAD("time_embedding.mlp.2.bias", b2, 0);
-    if (!linear_fwd(&emb, &w0, &b0, &a, error, error_size, "time.mlp.0") ||
+    if (!hit) {
+        LOAD("time_embedding.mlp.0.weight", *pw0, 1);
+        LOAD("time_embedding.mlp.0.bias", *pb0, 0);
+        LOAD("time_embedding.mlp.2.weight", *pw2, 1);
+        LOAD("time_embedding.mlp.2.bias", *pb2, 0);
+        if (time_emb_cache_enabled()) {
+            snprintf(g_time_emb.path, sizeof(g_time_emb.path), "%s", model_path);
+            g_time_emb.valid = 1;
+        }
+    }
+    if (!linear_fwd(&emb, pw0, pb0, &a, error, error_size, "time.mlp.0") ||
         !lcat_cuda_silu_f32(&a, &g) ||
-        !linear_fwd(&g, &w2, &b2, &z, error, error_size, "time.mlp.2")) goto cleanup;
+        !linear_fwd(&g, pw2, pb2, &z, error, error_size, "time.mlp.2")) goto cleanup;
     memcpy(out512, z.data, sizeof(float) * LCAT_DIT_ADALN);
     dump_dit("time_emb", &z);
     dump_dit("time_a", &a);
     ok = 1;
 #undef LOAD
 cleanup:
-    lcat_f32_free(&emb); lcat_f32_free(&w0); lcat_f32_free(&b0);
-    lcat_f32_free(&w2); lcat_f32_free(&b2);
+    lcat_f32_free(&emb);
     lcat_f32_free(&a); lcat_f32_free(&g); lcat_f32_free(&z);
-    lcat_st_close(&h);
+    if (!hit) {
+        /* With the cache on, ownership moved to g_time_emb; with it off the
+         * tensors are still local and must be released here. */
+        if (!g_time_emb.valid) {
+            lcat_f32_free(pw0); lcat_f32_free(pb0);
+            lcat_f32_free(pw2); lcat_f32_free(pb2);
+        }
+        lcat_st_close(&h);
+    }
     return ok;
 }
 

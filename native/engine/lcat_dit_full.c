@@ -2156,6 +2156,9 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     lcat_dev_weights devw = {0};
     int devw_ok = 0;
     int devw_owned = 0;  /* M8k: pool buffers are borrowed, not freed per layer */
+    /* M9e: the ctx handed to the device chains.  NULL once the adapter has
+     * been folded into the bf16 weights, so no delta is applied twice. */
+    const lcat_lora_ctx *dev_lora = lora;
     {
         const char *we = getenv("LCAT_DIT_WDEQ");
         int wdeq_off = we && (!strcmp(we, "0") || !strcmp(we, "off"));
@@ -2172,6 +2175,51 @@ static int block_two_stream(const lcat_st_header *h, int layer,
             }
             if (loaded) {
                 devw_ok = 1;
+                /* M9e: bake the bypass LoRA into the bf16 weights once per
+                 * layer.  Measured cost of the per-chunk deltas: 23 s per run
+                 * (LCAT_DIT_NOLORA=1 A/B); the fold is ~0.4 ms for a block.
+                 * Only the device chains get the folded weights, so the host
+                 * fallback below keeps using `lora` on its own F32 copies. */
+                if (lora && lcat_lora_fold_ready(lora, layer)) {
+                    static const int fold_map[LCAT_DIT_DEVW_COUNT] = {
+                        LCAT_LORA_SELF_ATTN_Q, LCAT_LORA_SELF_ATTN_K,
+                        LCAT_LORA_SELF_ATTN_V, LCAT_LORA_SELF_ATTN_O,
+                        LCAT_LORA_CROSS_ATTN_Q, LCAT_LORA_CROSS_ATTN_K,
+                        LCAT_LORA_CROSS_ATTN_V, -1,
+                        LCAT_LORA_FFN_W1, LCAT_LORA_FFN_W2, LCAT_LORA_FFN_W3,
+                        -1, -1, -1, -1
+                    };
+                    void **fslots[LCAT_DIT_DEVW_COUNT];
+                    dev_weights_slots(&devw, fslots);
+                    const int fn = has_audio ? LCAT_DIT_DEVW_COUNT
+                                             : LCAT_DIT_DEVW_BASE;
+                    /* All-or-nothing: a half-folded layer would silently
+                     * apply the folded modules twice and the rest never. */
+                    int fits = 1;
+                    for (int i = 0; i < fn && fits; ++i) {
+                        if (fold_map[i] < 0 || !*fslots[i]) continue;
+                        fits = lcat_lora_fold_fits(
+                            lora, layer, (lcat_lora_module_id)fold_map[i],
+                            *fslots[i]);
+                    }
+                    if (fits) {
+                        for (int i = 0; i < fn; ++i) {
+                            if (fold_map[i] < 0 || !*fslots[i]) continue;
+                            if (!lcat_lora_fold_into_dev(
+                                    lora, layer,
+                                    (lcat_lora_module_id)fold_map[i],
+                                    *fslots[i], werr, sizeof(werr)))
+                                failf(error, size, "L%d lora fold: %s",
+                                      layer, werr);
+                            /* keep folding: the layer is already half done */
+                        }
+                        dev_lora = NULL;
+                        if (g_dit_prof) {
+                            fprintf(stderr, "dit-lorafold layer %d\n", layer);
+                            fflush(stderr);
+                        }
+                    }
+                }
             } else {
                 (void)werr;  /* optional optimisation; host path remains valid */
                 memset(&devw, 0, sizeof(devw));
@@ -2276,7 +2324,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         int cond_dev_done = cond_dev_ok &&
             cond_attn_dev(x_cond, cond_len, d_pe_cond, ref_len, cond_act,
                           &qb, &kb, &vb, &ob, &qn, &kn, m_cond,
-                          lora, layer, &devw, cache, error, size);
+                          dev_lora, layer, &devw, cache, error, size);
         if (cond_dev_done) {
             if (g_dit_fine) g_dit_cond_ms += dit_now_ms() - t_cond0;
             goto cond_stream_done;
@@ -2388,7 +2436,7 @@ cond_stream_done:
                           kc_bf, vc_bf, cond_len,
                           ref_len, ref_mask_a, ref_mask_b,
                           speaker_masks, mask_speakers, frame_tokens, &attn_map,
-                          sol, sigma, lora, layer, devw_ok ? &devw : NULL,
+                          sol, sigma, dev_lora, layer, devw_ok ? &devw : NULL,
                           error, size);
         if (g_dit_fine) g_dit_self_ms += dit_now_ms() - fine0;
         if (self_ok) {
@@ -2601,7 +2649,7 @@ self_done:
         int cross_ok = dit_dev_enabled() &&
             cross_attn_dev(x_noise, context, d_context, &n3g, &n3b, &cqw, &cqb,
                            &ckw, &ckb, &cvw, &cvb, &cow, &cob, &cqn, &ckn,
-                           lora, layer, devw_ok ? &devw : NULL, act, error, size);
+                           dev_lora, layer, devw_ok ? &devw : NULL, act, error, size);
         if (g_dit_fine) g_dit_cross_ms += dit_now_ms() - cross0;
         if (cross_ok) {
             dump_dit("noise_after_cross", x_noise);
@@ -2764,12 +2812,12 @@ cross_done:
                 dev_ok = ffn_dev_run_normed(x_noise, act, NULL, NULL,
                                             m_noise[4], m_noise[3], m_noise[5],
                                             chunk, w1b, w2b, w3b, ffn_dim,
-                                            lora, layer, error, size);
+                                            dev_lora, layer, error, size);
                 if (dev_ok && cond_len > 0)
                     dev_ok = ffn_dev_run_normed(x_cond, cond_act, NULL, NULL,
                                                 m_cond[4], m_cond[3], m_cond[5],
                                                 chunk, w1b, w2b, w3b, ffn_dim,
-                                                lora, layer, error, size);
+                                                dev_lora, layer, error, size);
             }
             if (!devw_ok) {  /* M8j: borrowed weights are owned by dev_weights_free */
                 lcat_cuda_dev_free((float *)w1b);

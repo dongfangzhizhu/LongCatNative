@@ -5277,6 +5277,16 @@ static void *dev_alloc_impl(size_t bytes, const char *tag) {
     return p;
 }
 
+/* Size of the pool block that owns `p`, or 0 when it is not pool-managed.
+ * Used to refuse a fold whose [in,out] bf16 footprint would not fit the
+ * weight buffer (a model whose block dims differ from the adapter's). */
+size_t lcat_cuda_dev_block_bytes(const void *p) {
+    if (!p || !dev_pool_enabled()) return 0;
+    for (size_t i = 0; i < g_dev_pool_count; ++i)
+        if (g_dev_pool_blocks[i].ptr == p) return g_dev_pool_blocks[i].bytes;
+    return 0;
+}
+
 static void dev_free_impl(void *p) {
     if (!p) return;
     if (dev_pool_enabled()) {
@@ -5470,6 +5480,38 @@ int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
         return 0;
     return 1;
+}
+
+/* M9e: fold a bypass-LoRA delta into the bf16 weight itself, once per layer.
+ *
+ * W' = W + scale * up * down, evaluated in the exact layout the DiT GEMMs
+ * consume: the bf16 weight buffer is [in][out] row-major, i.e. [out][in]
+ * column-major with ld = out_dim, so the fold is a single beta=1 GEMM
+ *   C[out][in] += scale * up[out][rank] * down[rank][in].
+ * down/up are the raw safetensors payloads ([rank][in] and [out][rank]
+ * row-major), which is why A needs OP_T.  One GEMM per module per layer
+ * replaces two GEMMs per module per chunk in lcat_cuda_dev_lora_bf16_add. */
+int lcat_cuda_dev_lora_fold_bf16(void *w_bf16, int64_t in_dim, int64_t out_dim,
+                                 const void *down_bf16, int64_t rank,
+                                 const void *up_bf16, float scale) {
+    if (!w_bf16 || !down_bf16 || !up_bf16 || in_dim <= 0 || out_dim <= 0 ||
+        rank <= 0)
+        return set_error_msg("dev_lora_fold_bf16: bad arguments");
+    if (scale == 0.0f) return 1;
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+    const float one = 1.0f;
+    /* Both payloads are stored [rank][in] / [out][rank] row-major, i.e.
+     * [in][rank] / [rank][out] column-major, so cuBLAS must transpose both:
+     * A is (k,m) = (rank,out) with lda=rank, B is (n,k) = (in,rank) with
+     * ldb=in_dim. */
+    return set_cublas_error("cublasGemmEx(lora fold)",
+        cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_T,
+                     (int)out_dim, (int)in_dim, (int)rank, &scale,
+                     up_bf16, CUDA_R_16BF, (int)rank,
+                     down_bf16, CUDA_R_16BF, (int)in_dim,
+                     &one, w_bf16, CUDA_R_16BF, (int)out_dim,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n) {

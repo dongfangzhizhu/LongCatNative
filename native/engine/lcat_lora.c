@@ -201,8 +201,20 @@ static void lora_gpu_cache_clear(void) {
     g_lora_gpu_cache.layer = -1;
 }
 
+/* M9e: direct accounting of the bypass deltas, so "how much does the LoRA
+ * cost" is one number out of one run instead of a cross-run A/B on a box that
+ * drifts by 25%.  Printed at teardown under LCAT_DIT_PROF. */
+static long g_lora_delta_calls = 0;
+static long g_lora_fold_calls = 0;
+
 void lcat_lora_free(lcat_lora_ctx *ctx) {
     if (!ctx) return;
+    if (getenv("LCAT_DIT_PROF") &&
+        (g_lora_delta_calls || g_lora_fold_calls)) {
+        fprintf(stderr, "lora-stat delta calls %ld  fold calls %ld\n",
+                g_lora_delta_calls, g_lora_fold_calls);
+        fflush(stderr);
+    }
     if (g_lora_gpu_cache.ctx == ctx) lora_gpu_cache_clear();
     for (int i = 0; i < LCAT_LORA_ADAPTER_COUNT; ++i)
         if (ctx->adapters[i].loaded) lcat_st_close(&ctx->adapters[i].header);
@@ -375,10 +387,21 @@ static int lora_use_f32_env(void) {
     return v;
 }
 
-int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
-                        lcat_lora_module_id module,
-                        const float *x_dev, int64_t rows,
-                        float *out_dev, char *error, size_t error_size) {
+/* M9c diagnostic: LCAT_DIT_NOLORA=1 removes every delta at once so the
+ * caller-side buckets show what the bypass LoRA really costs. */
+static int lora_nolora_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_DIT_NOLORA");
+        v = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return v;
+}
+
+static int lora_delta_dev_impl(const lcat_lora_ctx *ctx, int layer,
+                               lcat_lora_module_id module,
+                               const float *x_dev, int64_t rows,
+                               float *out_dev, char *error, size_t error_size) {
     if (error && error_size) error[0] = 0;
     const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
     /* An absent module is not an error: cross_attn.o and some ffn slots have
@@ -390,15 +413,7 @@ int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
         return 0;
     }
     if (ctx->strength == 0.0f) return 1;
-    {   /* M9c diagnostic: LCAT_DIT_NOLORA=1 removes every delta at once so the
-         * caller-side buckets show what the bypass LoRA really costs. */
-        static int nolora = -1;
-        if (nolora < 0) {
-            const char *e = getenv("LCAT_DIT_NOLORA");
-            nolora = (e && *e && *e != '0') ? 1 : 0;
-        }
-        if (nolora) return 1;
-    }
+    if (lora_nolora_env()) return 1;
 
     char dn[256], un[256];
     snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
@@ -516,4 +531,140 @@ cleanup:
     lcat_f32_free(&down); lcat_f32_free(&up);
     lcat_f32_free(&down_t); lcat_f32_free(&up_t);
     return ok;
+}
+
+/* M9e: fold the bypass delta into the bf16 weight instead of adding it to
+ * every activation.  The per-chunk deltas cost 23 s per run (measured with
+ * LCAT_DIT_NOLORA=1: sampling 361 -> 338 s); the fold is one beta=1 GEMM per
+ * module per layer, ~0.4 ms for a whole block.
+ *
+ * Deliberately self-contained: it repeats the bf16 cache fill from
+ * lcat_lora_delta_dev rather than sharing it, so the hot delta path stays
+ * byte-for-byte as it was and LCAT_DIT_LORAFOLD=0 restores it exactly. */
+static int lora_fold_off_env(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_DIT_LORAFOLD");
+        v = (e && (!strcmp(e, "0") || !strcmp(e, "off"))) ? 1 : 0;
+    }
+    return v;
+}
+
+int lcat_lora_fold_ready(const lcat_lora_ctx *ctx, int layer) {
+    if (!ctx || ctx->active < 0 || ctx->strength == 0.0f) return 0;
+    if (lora_fold_off_env() || lora_nolora_env()) return 0;
+    const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    for (int i = 0; i < LCAT_LORA_MODULE_COUNT; ++i) {
+        const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, (lcat_lora_module_id)i);
+        if (!m) continue;
+        char dn[256], un[256];
+        snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
+        snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
+        const lcat_st_tensor *td = lcat_st_find(&a->header, dn);
+        const lcat_st_tensor *tu = lcat_st_find(&a->header, un);
+        if (!td || !tu || td->dtype != LCAT_T_DTYPE_BF16 ||
+            tu->dtype != LCAT_T_DTYPE_BF16)
+            return 0;   /* leave this layer on the delta path */
+    }
+    return 1;
+}
+
+/* 1 when the weight buffer really has room for the folded delta.  A model
+ * whose block dims differ from the adapter's (the reduced-dim unit test is
+ * one) must not be folded: the GEMM would write past the buffer. */
+int lcat_lora_fold_fits(const lcat_lora_ctx *ctx, int layer,
+                        lcat_lora_module_id module, const void *w_bf16) {
+    if (!ctx || ctx->active < 0 || !w_bf16) return 0;
+    const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
+    if (!m) return 1;   /* nothing to fold for this projection */
+    const size_t need = (size_t)m->in_dim * (size_t)m->out_dim *
+                        sizeof(uint16_t);
+    const size_t have = lcat_cuda_dev_block_bytes(w_bf16);
+    return have >= need;
+}
+
+static int lora_fold_impl(const lcat_lora_ctx *ctx, int layer,
+                          lcat_lora_module_id module, void *w_bf16,
+                          char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!ctx || ctx->active < 0 || !w_bf16) return 1;
+    const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
+    if (!m) return 1;   /* no delta for this projection: nothing to fold */
+    if (ctx->strength == 0.0f) return 1;
+
+    char dn[256], un[256];
+    snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
+    snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
+    const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    const float scale = ctx->strength * (m->alpha / (float)m->rank);
+
+    const lcat_st_tensor *td = lcat_st_find(&a->header, dn);
+    const lcat_st_tensor *tu = lcat_st_find(&a->header, un);
+    if (!td || !tu || td->dtype != LCAT_T_DTYPE_BF16 ||
+        tu->dtype != LCAT_T_DTYPE_BF16) {
+        failf(error, error_size, "lora_fold: %s is not bf16", m->name);
+        return 0;
+    }
+    if (g_lora_gpu_cache.ctx != ctx || g_lora_gpu_cache.active != ctx->active ||
+        g_lora_gpu_cache.layer != layer) {
+        lora_gpu_cache_clear();
+        g_lora_gpu_cache.ctx = ctx;
+        g_lora_gpu_cache.active = ctx->active;
+        g_lora_gpu_cache.layer = layer;
+    }
+    if (!g_lora_gpu_cache.down_dev[module] || !g_lora_gpu_cache.up_dev[module]) {
+        const void *dp = NULL, *up_p = NULL;
+        size_t dbytes = 0, ubytes = 0;
+        uint8_t *d_alloc = NULL, *u_alloc = NULL;
+        int ok_ptr = lcat_st_tensor_ptr(&a->header, dn, &dp, &dbytes) &&
+                     lcat_st_tensor_ptr(&a->header, un, &up_p, &ubytes);
+        if (!ok_ptr) {
+            if (!lcat_st_read_bytes(&a->header, dn, &d_alloc, &dbytes, error, error_size) ||
+                !lcat_st_read_bytes(&a->header, un, &u_alloc, &ubytes, error, error_size)) {
+                free(d_alloc); free(u_alloc);
+                return 0;
+            }
+            dp = d_alloc; up_p = u_alloc;
+        }
+        void *d_dn = lcat_cuda_dev_alloc_bytes(dbytes);
+        void *d_up = lcat_cuda_dev_alloc_bytes(ubytes);
+        int up_ok = d_dn && d_up &&
+                    lcat_cuda_dev_upload_bytes(d_dn, dp, dbytes) &&
+                    lcat_cuda_dev_upload_bytes(d_up, up_p, ubytes);
+        free(d_alloc); free(u_alloc);
+        if (!up_ok) {
+            lcat_cuda_dev_free((float *)d_dn);
+            lcat_cuda_dev_free((float *)d_up);
+            failf(error, error_size, "lora_fold: bf16 upload: %s",
+                  lcat_cuda_last_error());
+            return 0;
+        }
+        g_lora_gpu_cache.down_dev[module] = d_dn;
+        g_lora_gpu_cache.up_dev[module] = d_up;
+    }
+    if (!lcat_cuda_dev_lora_fold_bf16(w_bf16, (int64_t)m->in_dim,
+                                      (int64_t)m->out_dim,
+                                      g_lora_gpu_cache.down_dev[module],
+                                      (int64_t)m->rank,
+                                      g_lora_gpu_cache.up_dev[module], scale)) {
+        failf(error, error_size, "lora_fold: GEMM: %s", lcat_cuda_last_error());
+        return 0;
+    }
+    return 1;
+}
+
+int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
+                        lcat_lora_module_id module, const float *x_dev,
+                        int64_t rows, float *out_dev, char *error,
+                        size_t error_size) {
+    g_lora_delta_calls++;
+    return lora_delta_dev_impl(ctx, layer, module, x_dev, rows, out_dev,
+                               error, error_size);
+}
+
+int lcat_lora_fold_into_dev(const lcat_lora_ctx *ctx, int layer,
+                            lcat_lora_module_id module, void *w_bf16,
+                            char *error, size_t error_size) {
+    g_lora_fold_calls++;
+    return lora_fold_impl(ctx, layer, module, w_bf16, error, error_size);
 }

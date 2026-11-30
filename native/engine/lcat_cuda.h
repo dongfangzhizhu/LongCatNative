@@ -71,6 +71,7 @@ size_t lcat_cuda_pool_sampling_peak(void);
 size_t lcat_cuda_pool_live_bytes(void);
 void *lcat_cuda_dev_alloc_bytes(size_t n_bytes);
 void lcat_cuda_dev_free(float *p);
+size_t lcat_cuda_dev_block_bytes(const void *p);
 int lcat_cuda_dev_upload(float *dev, const float *host, size_t n);
 int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes);
 /* Widen packed bf16 to f32 on the device.  Used to consume the bf16 cond K/V
@@ -124,6 +125,10 @@ int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim
                                 const void *down_bf16, int64_t rank,
                                 const void *up_bf16, int64_t out_dim,
                                 float scale, float *out_dev);
+/* Fold the same delta into the bf16 weight itself (one GEMM per layer). */
+int lcat_cuda_dev_lora_fold_bf16(void *w_bf16, int64_t in_dim, int64_t out_dim,
+                                 const void *down_bf16, int64_t rank,
+                                 const void *up_bf16, float scale);
 /* In-place RoPE on device-resident q/k ([rows, dim]); cos/sin are [rows, dim]. */
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
                              const float *sin, int64_t rows, int64_t dim,

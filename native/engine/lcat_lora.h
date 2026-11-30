@@ -99,6 +99,18 @@ int  lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
                          const float *x_dev, int64_t rows,
                          float *out_dev, char *error, size_t error_size);
 
+/* M9e: bake the delta into the bf16 weight once per layer.  When
+ * lcat_lora_fold_ready() returns 1 every module of that layer has bf16
+ * payloads, so the caller may fold them all and then pass lora=NULL to the
+ * device chains (the host fallback still needs the real ctx, because the host
+ * weights are never folded).  Disable with LCAT_DIT_LORAFOLD=0. */
+int  lcat_lora_fold_ready(const lcat_lora_ctx *ctx, int layer);
+int  lcat_lora_fold_fits(const lcat_lora_ctx *ctx, int layer,
+                         lcat_lora_module_id module, const void *w_bf16);
+int  lcat_lora_fold_into_dev(const lcat_lora_ctx *ctx, int layer,
+                             lcat_lora_module_id module, void *w_bf16,
+                             char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

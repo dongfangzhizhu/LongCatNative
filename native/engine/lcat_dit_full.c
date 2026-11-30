@@ -44,6 +44,8 @@ static double g_dit_wdeq_ms = 0.0;   /* M8j: cumulative device-side dequant+H2D 
 
 /* M8q diagnostic: LCAT_DIT_FINE=1 splits each block's device chains. */
 static int g_dit_fine = 0;
+/* M8y-3: print the true GPU cost of the dequant launches (diagnostic). */
+static int g_dit_wdeq_probe = 0;
 static double g_dit_self_ms = 0.0;
 static double g_dit_cross_ms = 0.0;
 static double g_dit_ffn_ms = 0.0;
@@ -849,6 +851,18 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
             }
         }
         if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
+        /* M8y-3: LCAT_DIT_WDEQ_PROBE=1 separates "the CPU spent this long in
+         * the launch loop" from "the GPU needed this long for those kernels".
+         * The profiler's `devdeq` bucket is the former, and section 19/21
+         * showed the two differ by more than 20x. */
+        if (g_dit_wdeq_probe) {
+            double s0 = dit_now_ms();
+            lcat_cuda_dev_sync();
+            double s1 = dit_now_ms();
+            fprintf(stderr, "dit-deq layer %2d  launch %6.2f ms  gpu %6.2f ms\n",
+                    layer, t0 > 0 ? (s0 - t0) : 0.0, s1 - s0);
+            fflush(stderr);
+        }
         return 1;
     }
     for (int i = 0; i < count; ++i) {
@@ -3342,6 +3356,10 @@ int lcat_dit_forward(const char *model_path,
         {
             const char *fine = getenv("LCAT_DIT_FINE");
             g_dit_fine = fine && *fine && *fine != '0';
+            {
+                const char *wp = getenv("LCAT_DIT_WDEQ_PROBE");
+                g_dit_wdeq_probe = wp && *wp && *wp != '0';
+            }
             g_dit_self_ms = g_dit_cross_ms = g_dit_ffn_ms = 0.0;
             g_dit_mod_ms = g_dit_cond_ms = g_dit_norm_ms = 0.0;
             g_dit_kv_ms = g_dit_audio_ms = 0.0;

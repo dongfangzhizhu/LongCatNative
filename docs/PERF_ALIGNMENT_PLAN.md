@@ -1462,3 +1462,63 @@ silu 的 **−9 s** 是干净的：m9c 与 m9d 只差这一个开关。
   单帧卷积；t_up 一旦进设备链，up1 与它的 io 一起消失。
 - **VAE 编码器跨段复用**：`vae_encode_prev` 27–41 s 里有相当一部分是
   `lcat_wan21_vae_encoder_load/free`（每段一次）。
+
+## 25. M9e：把 bypass LoRA 折进权重（有效：采样 −34 s）
+
+### 25.1 先测清楚它到底多贵
+
+`LCAT_DIT_NOLORA=1` 的成对 A/B（`m8x-fine` vs `m8x-nolora`，同二进制）给出
+采样 361 → 338 s，也就是 **23 s**。但 `--no-lora` 同时把 `useBypassLora` 关掉，
+连 adapter 的加载都省了，所以 23 s 是上界。真正的成本来自
+`lcat_cuda_dev_lora_bf16_add`：每个模块 2 个 GEMM（K=128 或 N=128，tensor core
+利用率极低）+ 中间量的 f32→bf16 转换；FFN 每层 3 个模块 × 5 个 chunk = 15 次，
+self 4 次、cross 3 次。
+
+### 25.2 折叠的做法
+
+W' = W + scale·up·down，在每层反量化之后对 bf16 权重做一次 `beta=1` 的 GEMM：
+
+```
+cublasGemmEx(OP_T, OP_T, m=out_dim, n=in_dim, k=rank, &scale,
+             up, lda=rank, down, ldb=in_dim, &one, w_bf16, ldc=out_dim,
+             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+```
+
+**两个操作数都要转置**：up 存成 `[out][rank]` 行主序（= `[rank][out]` 列主序），
+down 存成 `[rank][in]` 行主序（= `[in][rank]` 列主序）。第一版把 down 写成
+`OP_N`，ldb=in_dim 会按错误步长读，直接 `illegal memory access`——这是这次唯一
+踩到的坑。代价：每模块 1 次 GEMM，整层约 0.4 ms。
+
+### 25.3 三个必须做对的细节
+
+1. **只折设备权重。** 主机回退路径用的是未折叠的 F32 权重，所以折叠后设备链拿
+   `lora=NULL`，主机回退仍拿真 ctx——否则回退时会少算 delta。
+2. **全有或全无。** 半折叠的层会把已折模块算两次、其余一次都不算。先用
+   `lcat_lora_fold_fits()` 按设备池块字节数校验每个模块（模型 dim 与 adapter
+   不一致时——比如降维的单元测试——直接不折），全部通过才动手。
+3. **bf16 二次舍入是可接受的。** W 本身是 int8×scale（量化步长 ~1/127 ≈ 0.8%），
+   折完再舍入到 bf16（~0.2%）比已有的量化噪声还小。
+
+### 25.4 结果（成对，同一小时内背靠背）
+
+| 运行 | 折叠 | 段 1 采样 | 段 2 采样 | 采样合计 | 端到端 |
+|---|---|---:|---:|---:|---:|
+| `m9e-lorafold-off` | 关 | 168 s | 204 s | 372 s | 587.0 s |
+| `m9e-lorafold-on` | 开 | 150 s | 188 s | **338 s** | **530.5 s** |
+
+**采样 −34 s（−9.1%）**。同一时段 `m9c`/`m9d` 的采样是 316 s，说明这一小时整机
+偏慢约 17%，所以只有成对数字可用；两段的差值（−18 s / −16 s）很一致，不是噪声。
+
+### 25.5 一致性
+
+- `lcat_dit_full_test`（`DIT_LORA=dmd`）：`ALL PASS`，折叠开 `rms=83.109132`、
+  折叠关 `rms=83.097532`、完全不挂 LoRA `rms=83.213042`。折叠值落在两者之间
+  且贴近 delta 路径，符合「同一次近似、只多一次 bf16 舍入」。
+- 端到端：折叠开 vs 关 PSNR = **39.10 dB**（y），min 35.10。比 silu 的 42.39 dB
+  略大，因为这里是权重级舍入而不是激活级。需要逐位复现时用
+  `LCAT_DIT_LORAFOLD=0`。
+
+### 25.6 诊断开关
+
+`LCAT_DIT_PROF=1` 会在 teardown 打印 `lora-stat delta calls N  fold calls M`，
+一次运行就能确认走的是哪条路，不需要再做跨运行 A/B（这台机器的漂移有 25%）。

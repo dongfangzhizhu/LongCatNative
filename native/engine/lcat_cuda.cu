@@ -4632,10 +4632,25 @@ __global__ void sol_out_kernel(const float *q, const float *k, const float *v,
     }
 }
 
+/* M9h probe: how much of the routing bitmap is exact.  Sol-Attn's cost is
+ * linear in this fraction, so it is the number to look at before blaming the
+ * kernel -- and it is the only way to tell "the sparse path is slow" from
+ * "the routing keeps too much". */
+__global__ void sol_count_kernel(const uint8_t *__restrict__ exact, size_t n,
+                                 unsigned long long *__restrict__ out) {
+    unsigned long long c = 0;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (size_t)gridDim.x * blockDim.x)
+        c += exact[i] ? 1ull : 0ull;
+    if (c) atomicAdd(out, c);
+}
+
 typedef struct {
     float *kc, *vc, *qc, *kmean, *kvar, *colmean, *thr;
     uint8_t *exact;
-    size_t kc_cap, vc_cap, qc_cap, kmean_cap, kvar_cap, colmean_cap, thr_cap, exact_cap;
+    unsigned long long *cnt;
+    size_t kc_cap, vc_cap, qc_cap, kmean_cap, kvar_cap, colmean_cap, thr_cap,
+           exact_cap, cnt_cap;
 } sol_attn_scratch;
 static sol_attn_scratch g_sol_sc = {0};
 
@@ -4693,12 +4708,29 @@ static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
         !attn_sc_reserve((void **)&sc->exact, &sc->exact_cap, route, "sol exact"))
         return 0;
 
+    const int sol_prof = getenv("LCAT_SOL_PROF") != NULL;
+    double sp0 = sol_prof ? lcat_now_ms() : 0.0, sp1 = 0.0;
     sol_pool_kernel<<<dim3(N, H), SOL_D>>>(dq, dk, dv, sc->kc, sc->vc, sc->qc, T, H);
     sol_stats_kernel<<<H, SOL_D>>>(sc->kc, sc->kmean, sc->kvar, H, N);
     sol_route_kernel<<<dim3(N, H), SOL_D>>>(sc->qc, sc->kc, sc->kmean, sc->kvar,
         sc->colmean, sc->thr, sc->exact, H, N, tau, token_aug,
         sink0, sink1, sink_q0, sink_q1);
+    if (sol_prof) { lcat_cuda_dev_sync(); sp1 = lcat_now_ms();
+                    fprintf(stderr, "sol-prof pool+route %6.1f ms\n", sp1 - sp0); }
 
+    if (getenv("LCAT_SOL_PROBE")) {
+        if (attn_sc_reserve((void **)&sc->cnt, &sc->cnt_cap,
+                            sizeof(unsigned long long), "sol cnt")) {
+            cudaMemsetAsync(sc->cnt, 0, sizeof(unsigned long long));
+            sol_count_kernel<<<256, 256>>>(sc->exact, route, sc->cnt);
+            unsigned long long h = 0;
+            cudaMemcpy(&h, sc->cnt, sizeof(h), cudaMemcpyDeviceToHost);
+            fprintf(stderr, "sol-probe T=%d H=%d  exact %llu / %llu = %.1f%%\n",
+                    T, H, h, (unsigned long long)route,
+                    100.0 * (double)h / (double)route);
+            fflush(stderr);
+        }
+    }
     if (sol_tc_enabled() && H <= 65535) {
         size_t kv_elems = (size_t)T * H * SOL_D;
         attn_tc_scratch *asc = &g_attn_sc;
@@ -4712,8 +4744,13 @@ static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
         if (pack_blocks > 65535) pack_blocks = 65535;
         sol_pack_centered_kv_kernel<<<pack_blocks, 256>>>(
             dk, dv, sc->kmean, asc->k, asc->v, T, H);
+        if (sol_prof) { lcat_cuda_dev_sync(); double p1 = lcat_now_ms();
+                        fprintf(stderr, "sol-prof pack        %6.1f ms\n", p1 - sp1);
+                        sp1 = p1; }
         sol_fa2_bf16_d128_kernel<<<dim3(N, H), 128>>>(
             dq, asc->k, asc->v, sc->vc, sc->colmean, sc->exact, dout, T, H, N);
+        if (sol_prof) { lcat_cuda_dev_sync(); double p2 = lcat_now_ms();
+                        fprintf(stderr, "sol-prof fa2         %6.1f ms\n", p2 - sp1); }
     } else {
         sol_out_kernel<<<dim3(T, H), 128>>>(dq, dk, dv, sc->vc, sc->kmean,
                                             sc->colmean, sc->exact, dout, T, H, N);
@@ -5501,8 +5538,15 @@ int lcat_cuda_bf16_to_f32_dev(const uint16_t *src, float *dst, size_t n) {
     return set_cuda_error("bf16_to_f32_dev", cudaGetLastError());
 }
 
+/* M9h tried hopping pageable uploads through a pinned buffer on the theory
+ * that the driver's bounce buffer was the 1.6 GB/s bottleneck.  A/B says no:
+ * once the file pages are in the OS cache the direct copy already runs at
+ * ~9 GB/s, and the extra memcpy made it 37 ms vs 30 ms per layer.  The slow
+ * first read is disk, not PCIe -- see plan 27.9. */
+
 int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes) {
-    if (!dev || !host || !bytes) return set_error_msg("dev_upload_bytes: bad arguments");    double t0 = xfer_now_ms();
+    if (!dev || !host || !bytes) return set_error_msg("dev_upload_bytes: bad arguments");
+    double t0 = xfer_now_ms();
     int rc = set_cuda_error("cudaMemcpy(dev_upload_bytes)",
                             cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice));
     xfer_account(bytes, xfer_now_ms() - t0);

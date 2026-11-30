@@ -25,8 +25,13 @@
 #define lcat_mkdir(p) mkdir((p), 0755)
 #endif
 
-#define W 32
-#define H 32
+/* Geometry is overridable so the same harness can drive a production-size
+ * job for profiling (LCAT_M3_W/H/SEG/OVL/LAYERS); the defaults are the small
+ * regression shape. */
+static int g_w = 32, g_h = 32, g_seg = 9, g_ovl = 1, g_layers = 2;
+static const char *g_mode = "1";
+#define W g_w
+#define H g_h
 #define FPS 25
 #define DURATION 0.4
 #define TARGET_FRAMES 10
@@ -207,9 +212,9 @@ static int run_longcat_modes(lcatrt_handle *h, const char *image, const char *au
         snprintf(request, sizeof(request),
             "{\"mode\":\"3\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
             "\"width\":%d,\"height\":%d,\"fps\":%d,\"seed\":42,"
-            "\"segment_frames\":9,\"overlap_frames\":1,\"dit_layers\":2,"
+            "\"segment_frames\":%d,\"overlap_frames\":%d,\"dit_layers\":%d,"
             "\"text_max_len\":160,\"dry_run\":false,\"output_path\":\"%s\"}",
-            image, audio, W, H, FPS, output);
+            image, audio, W, H, FPS, g_seg, g_ovl, g_layers, output);
         snprintf(final, sizeof(final), "%s/m3_mode3_sr2x.mp4", dir);
         slashify(final);
         {
@@ -233,11 +238,11 @@ static int run_longcat_modes(lcatrt_handle *h, const char *image, const char *au
         return probe_ok(h, "mode 3 sr2x", final, W * 2, H * 2, DURATION);
     }
     snprintf(request, sizeof(request),
-        "{\"mode\":\"%d\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
+        "{\"mode\":\"%s\",\"image_path\":\"%s\",\"audio_path\":\"%s\","
         "\"width\":%d,\"height\":%d,\"fps\":%d,\"seed\":42,"
-        "\"segment_frames\":9,\"overlap_frames\":1,\"dit_layers\":2,"
+        "\"segment_frames\":%d,\"overlap_frames\":%d,\"dit_layers\":%d,"
         "\"text_max_len\":160,\"dry_run\":false,\"output_path\":\"%s\"}",
-        mode, image, audio, W, H, FPS, output);
+        g_mode, image, audio, W, H, FPS, g_seg, g_ovl, g_layers, output);
     return generate_ok(h, label, request, output, W, H, &cb);
 }
 
@@ -281,6 +286,14 @@ int main(void) {
     const char *dir = getenv("LCAT_M3_OUT_DIR");
     const char *face_dir = getenv("LCAT_M3_FACE_DIR");
     const char *only = getenv("LCAT_M3_ONLY");
+    {
+        const char *e = getenv("LCAT_M3_W");      if (e && *e) g_w = atoi(e);
+        e = getenv("LCAT_M3_H");                  if (e && *e) g_h = atoi(e);
+        e = getenv("LCAT_M3_SEG");                if (e && *e) g_seg = atoi(e);
+        e = getenv("LCAT_M3_OVL");                if (e && *e) g_ovl = atoi(e);
+        e = getenv("LCAT_M3_LAYERS");             if (e && *e) g_layers = atoi(e);
+        e = getenv("LCAT_M3_MODE");               if (e && *e) g_mode = e;
+    }
     char image[600], audio[600], error[1024] = {0};
     lcatrt_handle *h = NULL;
     int rc, pass = 1;

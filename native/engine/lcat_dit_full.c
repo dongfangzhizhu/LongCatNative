@@ -348,10 +348,27 @@ static int load_dev_weight_bf16_into(const lcat_st_header *h, const char *name,
         ok = 0;
         goto done;
     }
-    ok = lcat_cuda_dev_upload_bytes(d_q, qp, qn) &&
-         lcat_cuda_dev_upload_bytes(d_sc, scp, sn) &&
-         lcat_cuda_convrot_dequantize_bf16_into((const int8_t *)d_q, d_sc,
-                                                rows, cols, 1, out);
+    {
+        double tu0 = g_dit_wdeq_probe ? dit_now_ms() : 0.0;
+        ok = lcat_cuda_dev_upload_bytes(d_q, qp, qn) &&
+             lcat_cuda_dev_upload_bytes(d_sc, scp, sn);
+        if (ok && g_dit_wdeq_probe) {
+            double tu1 = dit_now_ms();
+            ok = lcat_cuda_convrot_dequantize_bf16_into((const int8_t *)d_q, d_sc,
+                                                        rows, cols, 1, out);
+            if (ok) {
+                lcat_cuda_dev_sync();
+                double tu2 = dit_now_ms();
+                fprintf(stderr, "dit-deq-nr %-28s %6.1f MB  up %6.2f ms  "
+                        "kernel %6.2f ms\n", name,
+                        (double)qn / (1024.0 * 1024.0), tu1 - tu0, tu2 - tu1);
+                fflush(stderr);
+            }
+        } else if (ok) {
+            ok = lcat_cuda_convrot_dequantize_bf16_into((const int8_t *)d_q, d_sc,
+                                                        rows, cols, 1, out);
+        }
+    }
     if (!ok) {
         failf(error, size, "%s: staged device dequant: %s",
               name, lcat_cuda_last_error());

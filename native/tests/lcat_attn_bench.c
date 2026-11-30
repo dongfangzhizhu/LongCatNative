@@ -97,6 +97,26 @@ int main(void) {
             goto cleanup;
         }
     double elapsed = now_ms() - t0;
+    /* M9h: the batched entry is the only one that reaches the fused SM89
+     * FlashAttention-2 kernel, so time it too when the geometry allows. */
+    double elapsed_b = 0.0;
+    int tried_b = 0;
+    if (dim == 128) {
+        if (!lcat_cuda_attention_tc_batched_dev(dq, dk, dv, 1, seq, kseq, heads,
+                                                dim, 0, d_out)) {
+            printf("FAIL batched warmup: %s\n", lcat_cuda_last_error());
+            goto cleanup;
+        }
+        double tb = now_ms();
+        for (int i = 0; i < rep; ++i)
+            if (!lcat_cuda_attention_tc_batched_dev(dq, dk, dv, 1, seq, kseq,
+                                                    heads, dim, 0, d_out)) {
+                printf("FAIL batched rep %d: %s\n", i, lcat_cuda_last_error());
+                goto cleanup;
+            }
+        elapsed_b = now_ms() - tb;
+        tried_b = 1;
+    }
     if (!lcat_cuda_dev_download(ho, d_out, qn)) {
         printf("FAIL download: %s\n", lcat_cuda_last_error());
         goto cleanup;
@@ -104,8 +124,17 @@ int main(void) {
 
     double ss = 0.0;
     for (size_t i = 0; i < qn; ++i) ss += (double)ho[i] * ho[i];
-    printf("  timing reps=%d total=%.1f ms mean=%.1f ms\n", rep, elapsed,
-           elapsed / rep);
+    printf("  timing reps=%d total=%.1f ms mean=%.1f ms  (tile loop)\n", rep,
+           elapsed, elapsed / rep);
+    if (tried_b) {
+        double gflop = 2.0 * 2.0 * (double)seq * (double)kseq * (double)heads *
+                       (double)dim / 1e9;
+        printf("  batched (fa2) total=%.1f ms mean=%.1f ms  %.1f TFLOPS\n",
+               elapsed_b, elapsed_b / rep,
+               gflop / (elapsed_b / rep) * 1000.0);
+        printf("  tile loop                    %.1f TFLOPS\n",
+               gflop / (elapsed / rep) * 1000.0);
+    }
     printf("  checksum rms=%.6f first=[%.6f, %.6f, %.6f, %.6f]\n",
            sqrt(ss / qn), ho[0], ho[1], ho[2], ho[3]);
     printf("ALL PASS\n");

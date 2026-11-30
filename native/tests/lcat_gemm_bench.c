@@ -8,6 +8,9 @@
 #include <cublas_v2.h>
 #include <stdint.h>
 #include "lcat_cuda.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 static int env_int(const char *k, int d) {
     const char *v = getenv(k);
@@ -155,6 +158,25 @@ static int run_fp8(int m, int k, int n, int rep, int e5m2) {
  * report the achievable bandwidth so the 0.7 ms floor is checkable.
  * LCAT_DIT_WDEQ_T=0 selects the old scattered-store kernel for comparison. */
 static int run_deq(int rep) {
+    /* M8y: the kernel measures 2.07 ms per layer here, but the layer profiler
+     * attributes 34-57 ms per block to the same work.  The difference is the
+     * live VRAM: a real forward holds ~21.5 GB of 24 GB.  GB_DEQ_FILL=<MB>
+     * pads the card with a dummy allocation so the two states can be compared
+     * without running a whole job. */
+    void *fill = NULL;
+    int fill_mb = env_int("GB_DEQ_FILL", 0);
+    if (fill_mb > 0) {
+        if (cudaMalloc(&fill, (size_t)fill_mb << 20) != cudaSuccess) {
+            printf("deq: fill alloc of %d MB failed: %s\n", fill_mb,
+                   cudaGetErrorString(cudaGetLastError()));
+            return 0;
+        }
+        cudaMemset(fill, 0, (size_t)fill_mb << 20);
+        size_t fr = 0, tr = 0;
+        cudaMemGetInfo(&fr, &tr);
+        printf("deq: padded %d MB, free %zu MB / %zu MB\n", fill_mb,
+               fr >> 20, tr >> 20);
+    }
     static const struct { int rows, cols; } shapes[] = {
         {4096, 4096}, {4096, 4096}, {4096, 4096}, {4096, 4096},
         {11008, 4096}, {4096, 11008}, {11008, 4096}
@@ -178,7 +200,7 @@ static int run_deq(int rep) {
     size_t total_elems = 0;
     for (int i = 0; i < nshapes; ++i) {
         const int rows = shapes[i].rows, cols = shapes[i].cols;
-        cudaEventRecord(e0);
+        cudaEventRecord(e0, 0);
         for (int r = 0; r < rep; ++r) {
             if (!lcat_cuda_convrot_dequantize_bf16_into(q, sc, (uint64_t)rows,
                     (uint64_t)cols, 1, out)) {
@@ -186,7 +208,7 @@ static int run_deq(int rep) {
                 return 0;
             }
         }
-        cudaEventRecord(e1);
+        cudaEventRecord(e1, 0);
         cudaEventSynchronize(e1);
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, e0, e1);
@@ -200,7 +222,61 @@ static int run_deq(int rep) {
     }
     printf("deq layer total %7.2f ms  %zu elems  (floor ~%.2f ms at 900 GB/s)\n",
            total_ms, total_elems, (double)total_elems * 3 / 900e6);
-    cudaFree(q); cudaFree(sc); cudaFree(out);
+    /* GB_DEQ_CHAIN=1 reproduces the real per-block sequence: three FFN GEMMs
+     * followed by the 11 dequant launches, 48 times, with NO synchronisation
+     * in between -- exactly how block_two_stream runs when the activation is
+     * handed off.  Reports both the CPU-side launch interval (what the layer
+     * profiler calls `devdeq`) and the true GPU time of the same kernels. */
+    if (env_int("GB_DEQ_CHAIN", 0)) {
+        const int m = 8192, k = 4096, n = 11008;
+        uint16_t *da = NULL, *db = NULL;
+        float *dc = NULL;
+        cublasHandle_t h = NULL;
+        if (cudaMalloc((void **)&da, (size_t)m * k * 2) != cudaSuccess ||
+            cudaMalloc((void **)&db, (size_t)k * n * 2) != cudaSuccess ||
+            cudaMalloc((void **)&dc, (size_t)m * n * 4) != cudaSuccess ||
+            cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+            printf("chain: alloc failed\n");
+            return 0;
+        }
+        cudaMemset(da, 0, (size_t)m * k * 2);
+        cudaMemset(db, 0, (size_t)k * n * 2);
+        const float one = 1.0f, zero = 0.0f;
+        double cpu_ms = 0.0, gpu_ms = 0.0;
+        cudaEvent_t c0, c1, d0, d1;
+        cudaEventCreate(&c0); cudaEventCreate(&c1);
+        cudaEventCreate(&d0); cudaEventCreate(&d1);
+        for (int layer = 0; layer < 48; ++layer) {
+            for (int g = 0; g < 3; ++g)
+                cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &one,
+                             db, CUDA_R_16BF, n, da, CUDA_R_16BF, k, &zero,
+                             dc, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT);
+            cudaEventRecord(c0, 0);
+            LARGE_INTEGER f, a, b;
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&a);
+            for (int i = 0; i < nshapes; ++i)
+                lcat_cuda_convrot_dequantize_bf16_into(q, sc,
+                    (uint64_t)shapes[i].rows, (uint64_t)shapes[i].cols, 1, out);
+            QueryPerformanceCounter(&b);
+            const double wall0 =
+                (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+            cudaEventRecord(c1, 0);
+            cudaEventSynchronize(c1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, c0, c1);
+            cpu_ms += wall0;
+            gpu_ms += ms;
+        }
+        printf("chain 48 blocks: launch interval %.1f ms/block, "
+               "GPU time %.1f ms/block\n", cpu_ms / 48.0, gpu_ms / 48.0);
+        cudaFree(da); cudaFree(db); cudaFree(dc);
+        cublasDestroy(h);
+        cudaEventDestroy(c0); cudaEventDestroy(c1);
+        cudaEventDestroy(d0); cudaEventDestroy(d1);
+    }
+    cudaFree(q); cudaFree(sc); cudaFree(out); cudaFree(fill);
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     return 1;
 }

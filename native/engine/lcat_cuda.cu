@@ -4353,19 +4353,34 @@ __global__ void sol_route_kernel(const float *qc, const float *kc,
     float t = tau * sqrtf(svar_part[0] * log2s * log2s + 1e-6f);
     if (tid == 0) thr[(size_t)nb * H + h] = t;
 
-    for (int n = tid; n < N; n += SOL_D) {
-        float dot = 0.0f;
+    /* One warp per key block.  The previous loop gave every thread a
+     * different key block and had it walk all 128 dims sequentially, so
+     * consecutive lanes were 128 floats apart: every 4-byte load landed in
+     * its own 32-byte sector (8x read amplification) and the block ran at
+     * ~77 GB/s.  Splitting the dot product across the warp makes the loads
+     * fully coalesced and needs one shuffle reduction instead of a serial
+     * 128-step accumulation. */
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = (int)(blockDim.x >> 5);
+    for (int n = warp; n < N; n += nwarp) {
         const float *kcp = kc + sol_bidx(n, h, 0, H);
-        #pragma unroll 8
-        for (int d = 0; d < SOL_D; ++d)
-            dot += sqc[d] * (kcp[d] - skmean[d]);
-        float s = dot * log2s;
-        size_t e = sol_eidx(nb, h, n, H, N);
-        colmean[e] = s;
-        int diff = nb - n;
-        if (diff < 0) diff = -diff;
-        int forced = diff <= 1 || (n >= s0 && n < s1) || (nb >= sq0 && nb < sq1);
-        exact[e] = (uint8_t)((forced || s > t) ? 1 : 0);
+        float acc = 0.0f;
+        for (int d = lane; d < SOL_D; d += 32)
+            acc += sqc[d] * (kcp[d] - skmean[d]);
+        #pragma unroll
+        for (int off = 16; off; off >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) {
+            const float s = acc * log2s;
+            const size_t e = sol_eidx(nb, h, n, H, N);
+            colmean[e] = s;
+            int diff = nb - n;
+            if (diff < 0) diff = -diff;
+            const int forced = diff <= 1 || (n >= s0 && n < s1) ||
+                               (nb >= sq0 && nb < sq1);
+            exact[e] = (uint8_t)((forced || s > t) ? 1 : 0);
+        }
     }
     __syncthreads();
 

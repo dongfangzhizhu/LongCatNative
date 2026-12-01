@@ -95,7 +95,10 @@ int main(int argc, char **argv) {
             lcat_sol_attn_defaults(&sol_opts);
             sol_opts.enabled = 1;
             sol_opts.tau = 1.3f;
-            sol_opts.token_aug = 256;
+            {
+                const char *ta = getenv("DIT_SOL_AUG");
+                sol_opts.token_aug = (ta && *ta) ? atoi(ta) : 256;
+            }
             sol_opts.min_tokens = 12288;
             sol_opts.dense_blocks = (1ull << 0) | (1ull << 1) |
                                     (1ull << 46) | (1ull << 47);

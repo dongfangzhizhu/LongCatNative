@@ -6210,6 +6210,203 @@ int lcat_cuda_dev_gemm_i8(const void *a_i8, int64_t m, int64_t k,
     return 1;
 }
 
+/* ========================================================================
+ * M11g: int8 TN GEMM on the tensor cores.
+ *
+ *   C[m,n] (int32) = A[m,k] * B[n,k]^T      A, B int8, row-major, k contiguous
+ *
+ * That is exactly the ConvRot checkpoint layout: the stored weight is
+ * [n,k] int8 with a per-output-channel scale, and the activation rotquant
+ * output is [m,k] int8, so neither operand needs a transpose.  The previous
+ * cuBLAS route had to transpose the weight first (lcat_cuda_i8_transpose_into)
+ * because cublasGemmEx only takes the k-major form.
+ *
+ * Why this exists: cuBLAS reaches 162 TOPS on these shapes (49% of the 330
+ * dense int8 peak on a 4090) which is barely ahead of the 150 TFLOPS the bf16
+ * path already gets, so §39.4 concluded int8 was not worth it.  The tensor
+ * core can do better than that; this kernel is the attempt.
+ *
+ * Tiling: 128x128 block, BK=64, 8 warps in a 4x2 grid (warp tile 32x64),
+ * two cp.async stages.  Each warp holds 2x8 mma accumulators (64 int32) and
+ * issues mma.sync.aligned.m16n8k32.s8.s8.s32.
+ * ======================================================================== */
+#define I8MM_BM 128
+#define I8MM_BN 128
+#define I8MM_BK 64
+/* 64 data bytes + 16 pad.  The pad has to be a multiple of 16 because
+ * cp.async's shared destination must be 16-byte aligned, and 80 bytes per row
+ * happens to be ideal for the fragment reads as well: bank = (row*20 + col4)
+ * mod 32 maps the 8 row groups x 4 column groups of one A fragment onto all
+ * 32 banks exactly once, so the shared loads are conflict-free. */
+#define I8MM_ROW (I8MM_BK + 16)
+
+__device__ __forceinline__ void i8mm_cp16(void *dst, const void *src, int bytes) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(s), "l"(src), "r"(bytes));
+}
+
+__device__ __forceinline__ void i8mm_mma(int32_t *c, const uint32_t *a,
+                                         const uint32_t *b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__global__ void __launch_bounds__(256, 2)
+lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
+                 int32_t *__restrict__ C, int M, int N, int K) {
+    __shared__ int8_t As[2][I8MM_BM * I8MM_ROW];
+    __shared__ int8_t Bs[2][I8MM_BN * I8MM_ROW];
+
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * I8MM_BM;
+    const int n0 = blockIdx.x * I8MM_BN;
+    const int nk = K / I8MM_BK;
+
+    /* --- staging ------------------------------------------------------- */
+    #define I8MM_PREFETCH(stage, kb)                                          \
+        do {                                                                  \
+            const int koff = (kb) * I8MM_BK;                                  \
+            _Pragma("unroll")                                                 \
+            for (int i = tid; i < I8MM_BM * 4; i += 256) {                    \
+                const int r = i >> 2, c = (i & 3) * 16;                       \
+                const int gm = m0 + r;                                        \
+                const int ok = gm < M;                                        \
+                const int8_t *src = A + (size_t)(ok ? gm : M - 1) * K + koff + c; \
+                i8mm_cp16(&As[stage][r * I8MM_ROW + c], src, ok ? 16 : 0);    \
+            }                                                                 \
+            _Pragma("unroll")                                                 \
+            for (int i = tid; i < I8MM_BN * 4; i += 256) {                    \
+                const int r = i >> 2, c = (i & 3) * 16;                       \
+                const int gn = n0 + r;                                        \
+                const int ok = gn < N;                                        \
+                const int8_t *src = B + (size_t)(ok ? gn : N - 1) * K + koff + c; \
+                i8mm_cp16(&Bs[stage][r * I8MM_ROW + c], src, ok ? 16 : 0);    \
+            }                                                                 \
+        } while (0)
+
+    #define I8MM_COMMIT() asm volatile("cp.async.commit_group;\n" ::)
+    #define I8MM_WAIT(n)  asm volatile("cp.async.wait_group %0;\n" :: "n"(n))
+
+    I8MM_PREFETCH(0, 0);
+    I8MM_COMMIT();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = warp >> 1;          /* 0..3 -> 32 rows each */
+    const int wn = warp & 1;           /* 0..1 -> 64 cols each */
+    const int g = lane >> 2;           /* fragment row inside a 16x8 tile */
+    const int t = lane & 3;            /* fragment 4-byte column group */
+
+    int32_t acc[2][8][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) acc[i][j][kk] = 0;
+
+    for (int kb = 0; kb < nk; ++kb) {
+        const int stage = kb & 1;
+        if (kb + 1 < nk) {
+            I8MM_PREFETCH(stage ^ 1, kb + 1);
+            I8MM_COMMIT();
+            I8MM_WAIT(1);
+        } else {
+            I8MM_WAIT(0);
+        }
+        __syncthreads();
+
+        const int8_t *Ab = As[stage] + (wm * 32) * I8MM_ROW;
+        const int8_t *Bb = Bs[stage] + (wn * 64) * I8MM_ROW;
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int kof = ks * 32;
+            uint32_t af[2][4];
+            uint32_t bf[8][2];
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int8_t *r0 = Ab + (mt * 16 + g) * I8MM_ROW + kof;
+                const int8_t *r1 = r0 + 8 * I8MM_ROW;
+                af[mt][0] = *(const uint32_t *)(r0 + t * 4);
+                af[mt][1] = *(const uint32_t *)(r1 + t * 4);
+                af[mt][2] = *(const uint32_t *)(r0 + t * 4 + 16);
+                af[mt][3] = *(const uint32_t *)(r1 + t * 4 + 16);
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int8_t *b0 = Bb + (nt * 8 + g) * I8MM_ROW + kof;
+                bf[nt][0] = *(const uint32_t *)(b0 + t * 4);
+                bf[nt][1] = *(const uint32_t *)(b0 + t * 4 + 16);
+            }
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+                #pragma unroll
+                for (int nt = 0; nt < 8; ++nt)
+                    i8mm_mma(acc[mt][nt], af[mt], bf[nt]);
+        }
+        __syncthreads();
+    }
+
+    /* --- epilogue: int32 -> C, 4 bytes per lane per tile ----------------
+     * Kept as a plain int32 store: the per-row activation scale, the
+     * per-column weight scale and the bias are applied by lcat_i32_scale_kernel
+     * afterwards, which keeps this kernel's contract identical to the cuBLAS
+     * one it replaces. */
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int row0 = m0 + wm * 32 + mt * 16 + g;
+            const int col0 = n0 + wn * 64 + nt * 8 + t * 2;
+            if (row0 < M) {
+                C[(size_t)row0 * N + col0] = acc[mt][nt][0];
+                C[(size_t)row0 * N + col0 + 1] = acc[mt][nt][1];
+            }
+            const int row1 = row0 + 8;
+            if (row1 < M) {
+                C[(size_t)row1 * N + col0] = acc[mt][nt][2];
+                C[(size_t)row1 * N + col0 + 1] = acc[mt][nt][3];
+            }
+        }
+    }
+    #undef I8MM_PREFETCH
+    #undef I8MM_COMMIT
+    #undef I8MM_WAIT
+}
+
+static int i8mm_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("LCAT_I8MMA");
+        cached = (e && (!strcmp(e, "0") || !strcmp(e, "off"))) ? 0 : 1;
+    }
+    return cached;
+}
+
+int lcat_cuda_dev_gemm_i8_mma(const void *a_i8, int64_t m, int64_t k,
+                              const void *b_i8, int64_t n, void *acc_i32) {
+    if (!a_i8 || !b_i8 || !acc_i32 || m <= 0 || k <= 0 || n <= 0 ||
+        m > INT_MAX || k > INT_MAX || n > INT_MAX)
+        return set_error_msg("dev_gemm_i8_mma: bad arguments");
+    if (!i8mm_enabled())
+        return set_error_msg("dev_gemm_i8_mma: disabled by LCAT_I8MMA=0");
+    /* The k-major B layout this kernel wants is the checkpoint layout, so a
+     * caller that cannot supply it has to stay on the cuBLAS path (which
+     * needs a transposed weight) rather than silently getting a wrong answer. */
+    if (k % I8MM_BK)
+        return set_error_msg("dev_gemm_i8_mma: k must be a multiple of 64");
+    dim3 grid((unsigned)((n + I8MM_BN - 1) / I8MM_BN),
+              (unsigned)((m + I8MM_BM - 1) / I8MM_BM));
+    lcat_i8mm_kernel<<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
+                                    (int32_t *)acc_i32, (int)m, (int)n, (int)k);
+    return set_cuda_error("dev_gemm_i8_mma", cudaGetLastError());
+}
+
 int lcat_cuda_dev_scale_i32(const void *acc_i32, const float *xs,
                             const float *w_scale, const float *bias,
                             int64_t m, int64_t n, float *out) {

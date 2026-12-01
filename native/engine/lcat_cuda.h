@@ -107,6 +107,11 @@ int lcat_cuda_dev_rotquant(const float *x, int64_t m, int64_t k,
                            void *q_i8, float *xs);
 int lcat_cuda_dev_gemm_i8(const void *a_i8, int64_t m, int64_t k,
                           const void *w_i8, int64_t n, void *acc_i32);
+/* M11g: same product, but B is the raw checkpoint layout [n,k] (k contiguous)
+ * instead of the [k,n] form cuBLAS needs, so no transpose pass is required.
+ * Only supports k % 64 == 0 and LCAT_I8MMA != 0. */
+int lcat_cuda_dev_gemm_i8_mma(const void *a_i8, int64_t m, int64_t k,
+                              const void *b_i8, int64_t n, void *acc_i32);
 int lcat_cuda_dev_scale_i32(const void *acc_i32, const float *xs,
                             const float *w_scale, const float *bias,
                             int64_t m, int64_t n, float *out);

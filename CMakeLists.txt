@@ -416,6 +416,12 @@ target_link_libraries(lcat_w8a8_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_w8a8_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M11g int8 mma.sync GEMM vs cuBLAS vs bf16 at DiT shapes ---------------
+add_executable(lcat_i8mm_test "${E}/native/tests/lcat_i8mm_test.c")
+target_link_libraries(lcat_i8mm_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_i8mm_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- M8i ConvRot -> bf16 device weight correctness -------------------------
 add_executable(lcat_convrot_bf16_test "${E}/native/tests/lcat_convrot_bf16_test.c")
 target_link_libraries(lcat_convrot_bf16_test PRIVATE lcat_engine lcatrt)

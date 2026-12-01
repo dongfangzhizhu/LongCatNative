@@ -114,6 +114,36 @@ int main(int argc, char **argv) {
     }
     double msB = now_ms() - tB;
 
+    /* M11g: split path B into its two halves.  "weights 37 ms/layer" was
+     * being read as "the butterfly kernel is slow", but path B also contains
+     * the H2D of the whole I8 payload, and a pageable copy runs at ~11 GB/s.
+     * 270 MB of I8 per layer is 25 ms on its own, so the split has to be
+     * measured before anything is rewritten. */
+    double tC = now_ms();
+    for (int r = 0; r < reps; ++r) {
+        for (int i = 0; i < n; ++i) {
+            if (!lcat_cuda_dev_upload(d_q, (const float *)q[i],
+                                      (int64_t)(rows[i] * cols[i] / sizeof(float))) ||
+                !lcat_cuda_dev_upload(d_sc, sc[i], (int64_t)(rows[i]))) {
+                printf("FAIL path C upload: %s\n", lcat_cuda_last_error()); return 1;
+            }
+        }
+    }
+    double msC = now_ms() - tC;
+
+    double tD = now_ms();
+    for (int r = 0; r < reps; ++r) {
+        for (int i = 0; i < n; ++i) {
+            if (!lcat_cuda_convrot_dequantize_bf16_into(
+                    (const int8_t *)d_q, d_sc, rows[i], cols[i], 1, out[i])) {
+                printf("FAIL path D kernel: %s\n", lcat_cuda_last_error()); return 1;
+            }
+        }
+    }
+    double msD = now_ms() - tD;
+    size_t tot_q = 0, tot_bf = 0;
+    for (int i = 0; i < n; ++i) { tot_q += rows[i] * cols[i]; tot_bf += rows[i] * cols[i] * 2; }
+
     for (int i = 0; i < n; ++i) lcat_cuda_free_device((float *)out[i]);
     lcat_cuda_dev_free(d_q); lcat_cuda_dev_free(d_sc);
     for (int i = 0; i < n; ++i) { free(q[i]); free(sc[i]); }
@@ -125,6 +155,14 @@ int main(int argc, char **argv) {
            msB, reps, msB / reps);
     printf("  speedup: %.2fx  (saved %.1f ms/layer)\n",
            msB > 0 ? msA / msB : 0.0, (msA - msB) / reps);
+    printf("  path C (H2D only):          %8.1f ms / %d layers = %.1f ms/layer"
+           "  (%.1f MB I8 -> %.1f GB/s)\n",
+           msC, reps, msC / reps, tot_q / 1e6,
+           reps ? (double)tot_q * reps / (msC * 1e6) : 0.0);
+    printf("  path D (kernel only):       %8.1f ms / %d layers = %.1f ms/layer"
+           "  (%.1f MB read + %.1f MB written -> %.1f GB/s)\n",
+           msD, reps, msD / reps, tot_q / 1e6, tot_bf / 1e6,
+           reps ? (double)(tot_q + tot_bf) * reps / (msD * 1e6) : 0.0);
     printf("\nALL PASS\n");
     return 0;
 }

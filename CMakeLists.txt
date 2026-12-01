@@ -173,6 +173,12 @@ target_link_libraries(lcatrt_smoke PRIVATE lcatrt)
 set_target_properties(lcatrt_smoke PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- headless end-to-end run, for A/B against the Python reference ---------
+add_executable(lcat_e2e_run "${E}/native/tests/lcat_e2e_run.c")
+target_link_libraries(lcat_e2e_run PRIVATE lcatrt)
+set_target_properties(lcat_e2e_run PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- M1 operator unit tests: ConvRot dequant + CPU reference operators ------
 add_executable(lcat_ops_test "${E}/native/tests/lcat_ops_test.c")
 target_link_libraries(lcat_ops_test PRIVATE lcat_engine lcatrt)

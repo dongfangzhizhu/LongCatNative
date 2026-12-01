@@ -5657,12 +5657,21 @@ static double xfer_now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
-static void xfer_account(size_t bytes, double ms) {
+static void xfer_account(size_t bytes, double ms, const char *what) {
     if (g_xfer_stat < 0) g_xfer_stat = getenv("LCAT_XFER_STAT") ? 1 : 0;
     if (!g_xfer_stat) return;
     g_xfer_bytes += (long long)bytes;
     g_xfer_ms += ms;
     g_xfer_calls += 1;
+    /* LCAT_XFER_VERBOSE=1 logs every hop.  The aggregate only says "658 MB per
+     * layer"; the size of each call is what identifies which chain moved it,
+     * because the activation (rows*4096*4) and the cond stream (cond_len*4096*4)
+     * differ by an order of magnitude. */
+    static int verbose = -1;
+    if (verbose < 0) verbose = getenv("LCAT_XFER_VERBOSE") ? 1 : 0;
+    if (verbose)
+        fprintf(stderr, "xfer-call %-18s %8.1f MB  %7.2f ms\n", what,
+                (double)bytes / (1024.0 * 1024.0), ms);
 }
 
 void lcat_cuda_xfer_stat_reset(void) {
@@ -5695,7 +5704,7 @@ int lcat_cuda_dev_upload(float *dev, const float *host, size_t n) {
     int rc = set_cuda_error("cudaMemcpy(dev_upload)",
                             cudaMemcpy(dev, host, n * sizeof(float),
                                        cudaMemcpyHostToDevice));
-    xfer_account(n * sizeof(float), xfer_now_ms() - t0);
+    xfer_account(n * sizeof(float), xfer_now_ms() - t0, "dev_upload");
     return rc;
 }
 
@@ -5719,7 +5728,7 @@ int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes) {
     double t0 = xfer_now_ms();
     int rc = set_cuda_error("cudaMemcpy(dev_upload_bytes)",
                             cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice));
-    xfer_account(bytes, xfer_now_ms() - t0);
+    xfer_account(bytes, xfer_now_ms() - t0, "dev_upload_bytes");
     return rc;
 }
 
@@ -5808,7 +5817,7 @@ int lcat_cuda_dev_download(float *host, const float *dev, size_t n) {
     int rc = set_cuda_error("cudaMemcpy(dev_download)",
                             cudaMemcpy(host, dev, n * sizeof(float),
                                        cudaMemcpyDeviceToHost));
-    xfer_account(n * sizeof(float), xfer_now_ms() - t0);
+    xfer_account(n * sizeof(float), xfer_now_ms() - t0, "dev_download");
     return rc;
 }
 

@@ -2808,3 +2808,30 @@ head 只占 48 层里的 1 层，却是整个 block 里最不划算的一段 —
   RoPE 表（M8e 起设备常驻）、`x_noise`（handoff 生效）。
   剩余来源未定位，且它没有表现为 `other` 残值（`other` ≈ 0.1 ms），
   说明被计入了某个已插桩子段。若后续要再挖 DiT，这是第一条线索。
+
+### 37.6 追查结论：658 MB 是常驻预热，不是每层泄漏（2026-12-01 补充）
+
+给 `xfer_account` 加了来源标签和逐次打印（`LCAT_XFER_VERBOSE=1`）后，
+按层聚合的结果是：
+
+    L0  dev_upload_bytes 16 MB x24 = 384 MB   <- 48 层 I8 权重预热，只发生一次
+    L0  dev_upload_bytes 43 MB x9  = 387 MB
+    L0  dev_upload      1121 MB    x1        <- RoPE 表，每次前向一次
+    L0  dev_upload       560 MB    x1        <- 激活，每次前向一次
+    L11 dev_download     560 MB    x1        <- 该段最后一次前向的 keep=0
+    L1..L10 / L13..      24.4 MB   x4        <- 稳态，只有 cond 流
+
+所以 658 MB 是**第一层的常驻预热 + RoPE 上传被摊到了 L0 头上**，
+稳态每层只有 **97.9 MB（36 次调用，55 ms，1.9 GB/s）**，全部是 cond 流
+（`cond_len * 4096 * 4` = 24.4 MB 的四份拷贝）。之前那次测到的 658/97.9/658
+交替，是因为那个 run 的 pool 只有 3083 MB、bf16 权重没能跨层缓存。
+
+顺带确认 `other` 这个残值**不可信**：计时器之间有重叠，缓存命中的层里
+`other` 会算成负数（-8.4 ~ -10.9 ms）。所以「`other` 35 ms/层 = 27 s」
+这个推断作废，DiT 的可靠数据只有直接测到的
+self 197 / ffn 71 / cross 25 / mod 8 ms。
+
+**真正的 20 s 在权重反量化上**：48 层时 bf16 权重池装不下（每层 405 MB，
+48 层 19.4 GB），于是每层都要重跑 `lcat_convrot_dequantize_bf16_into`，
+实测 `weights 26.5 ms/层（devdeq 26.3）`。8 层时池装得下，`devdeq` 就是 0.0 ms。
+607 MB 的搬运跑 26 ms 只有 23 GB/s，说明 kernel 本身还有很大空间。

@@ -2741,3 +2741,70 @@ kernel 内按 tile 反量化），属于独立的大改动，尚未开始。
 次一级、成本低得多的是 `other` 的 35 ms/层（≈27 s）：它是 `total` 减掉所有
 已插桩区间后的残值，说明 `block_two_stream` 里还有一段没被计时覆盖。
 LoRA 增量已经用 `LCAT_DIT_NOLORA=1` A/B 排除（self/ffn 基本不变）。
+
+---
+
+## 37. M10c：DiT head 三段链设备化（已合入）
+
+### 37.1 问题：为 9.6 MB 结果搬了 3.1 GB
+
+head 是前向里最后一段纯主机链：
+
+```c
+lcat_cuda_layernorm_f32(&x_noise, NULL, NULL, EPS, &hnorm);   /* 上传+下载 613 MB */
+lcat_cuda_affine_f32(&hnorm, hmod+DIM, hmod, &hada);          /* 上传+下载 613 MB */
+linear_fwd(&hada, &hmw, &hmb, &hout);                        /* 再上传 613 MB */
+```
+
+`lcat_cuda_layernorm_f32` / `lcat_cuda_affine_f32`（`lcat_cuda.cu:2321/2354`）
+都是 `upload_array → kernel → finish_kernel → download_output` 的形态，
+而 `linear_fwd` 又要把激活重新上传一次。结果是：为了得到 `[noise_len, 64]`
+（9.6 MB），在 `[noise_len, 4096]`（613 MB）上往返了四次。
+
+实测（35880+1560 token，DIT_T=24 DIT_H=60 DIT_W=104，8 层）：
+
+    head 607.2 / 575.0 / 587.2 / 605.5 ms
+
+head 只占 48 层里的 1 层，却是整个 block 里最不划算的一段 ——
+16 次前向约 9 s 花在几乎不存在的算术上。
+
+### 37.2 改法
+
+`head_project_dev()`：激活只上传一次，layernorm → affine → 投影全部走设备指针，
+只下载 `[rows, 64]` 结果。
+
+    589 ms -> 110 ms（5.3x），每次前向省约 480 ms
+
+### 37.3 一致性：逐位相同，用 dump 对比而不是容差
+
+两个陷阱：
+
+1. **不能用 `lcat_cuda_dev_linear`（cublasSgemm，F32）。**
+   第一版就是这么写的，数值上比参考路径**更准**，因此必然不逐位相同。
+   `linear_fwd` 默认走 `lcat_cuda_matmul_bf16`，所以设备侧必须用
+   `lcat_cuda_dev_linear_wbf16`：同样的 `cublasGemmEx(CUDA_R_16BF,
+   COMPUTE_32F)`，同样的 `lcat_add_bias_kernel`。
+2. **layernorm/affine 必须是同一套 kernel 和同样的 block 形状。**
+   `lcat_cuda_dev_layernorm_eps` 与 `lcat_cuda_affine` 恰好就是
+   `lcat_layernorm_kernel<<<rows,256>>>` 和 `lcat_affine_kernel<<<ceil(n/256),256>>>`，
+   与主机路径完全一致。
+
+验证方式：`LCAT_DIT_DUMP` 跑一次 3 层前向，主机链与设备链各出一份 dump，
+`diff -rq` 报告 **26 个张量全部一致**（含 `head_out` 与最终 latent）。
+
+### 37.4 拒绝/回退路径
+
+设备链任何一步失败（显存不足、形状不符、`w->shape` 不是 `[4096,64]`）
+都返回 0 当作「拒绝」，调用方静默走主机链 —— 不会把能跑的前向变成失败。
+`LCAT_DIT_HEAD=0` 固定主机链做 A/B。
+
+### 37.5 顺带确认的两件事
+
+- **handoff 是有效的**：`LCAT_DIT_DUMP` 会强制 `allow_handoff=0`，
+  每层 total 从 502 ms 涨到 1624 ms（含权重也退回主机路径），
+  说明设备常驻激活确实在省 PCIe，不存在「handoff 名存实亡」的问题。
+- **每层仍有约 658 MB 的 PCIe 传输**（`LCAT_XFER_STAT=1`，28 次调用，
+  ~4.5 GB/s）。已排除：权重（`weights 0.3 ms`，I8 常驻命中）、
+  RoPE 表（M8e 起设备常驻）、`x_noise`（handoff 生效）。
+  剩余来源未定位，且它没有表现为 `other` 残值（`other` ≈ 0.1 ms），
+  说明被计入了某个已插桩子段。若后续要再挖 DiT，这是第一条线索。

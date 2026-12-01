@@ -15,6 +15,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#  include <windows.h>
+#else
+#  include <pthread.h>
+#endif
 
 /* Defaults are Whisper large-v3.  lcat_whisper_tiny.c includes this file with
  * the same macros overridden for Whisper tiny; keep every geometry constant
@@ -196,6 +203,123 @@ static float reflected_sample(const float *mono, int64_t idx) {
     return mono[idx];
 }
 
+/* M9n: the log-mel front end is 2.41e8 double multiply-adds for the DFT plus
+ * 7.7e7 for the filter bank, all single-threaded.  Both loops are independent
+ * per frame and each frame writes only its own slice of `spec`/`mel`, so
+ * splitting the frame range across threads is bit-exact: every frame keeps the
+ * original accumulation order.  LCAT_WHISPER_MEL_THREADS=1 restores the serial
+ * path; LCAT_WHISPER_PROF=1 prints the two phase times. */
+typedef struct {
+    const float *mono;
+    const float *window;
+    const float *cos_t;
+    const float *sin_t;
+    const float *fb;
+    float *spec;
+    lcat_f32_tensor *mel;
+    int t0, t1;
+} whisper_mel_range;
+
+static void whisper_mel_dft_run(const whisper_mel_range *r) {
+    for (int t = r->t0; t < r->t1; ++t) {
+        int64_t center = (int64_t)t * WH_HOP;
+        float frame[WH_FFT];
+        for (int n = 0; n < WH_FFT; ++n)
+            frame[n] = reflected_sample(r->mono, center - WH_FFT / 2 + n) * r->window[n];
+        for (int k = 0; k <= WH_FFT / 2; ++k) {
+            double re = 0.0, im = 0.0;
+            for (int n = 0; n < WH_FFT; ++n) {
+                re += frame[n] * r->cos_t[k * WH_FFT + n];
+                im -= frame[n] * r->sin_t[k * WH_FFT + n];
+            }
+            r->spec[(size_t)t * (WH_FFT / 2 + 1) + k] = (float)(re * re + im * im);
+        }
+    }
+}
+
+static void whisper_mel_fb_run(const whisper_mel_range *r) {
+    for (int t = r->t0; t < r->t1; ++t)
+        for (int m = 0; m < WH_MELS; ++m) {
+            double v = 0.0;
+            for (int k = 0; k <= WH_FFT / 2; ++k)
+                v += (double)r->spec[(size_t)t * (WH_FFT / 2 + 1) + k] * r->fb[k * WH_MELS + m];
+            r->mel->data[(size_t)(m * WH_FRAMES + t)] = (float)v;
+        }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI whisper_mel_dft_worker(LPVOID arg) {
+    whisper_mel_dft_run((const whisper_mel_range *)arg); return 0;
+}
+static DWORD WINAPI whisper_mel_fb_worker(LPVOID arg) {
+    whisper_mel_fb_run((const whisper_mel_range *)arg); return 0;
+}
+#else
+static void *whisper_mel_dft_worker(void *arg) {
+    whisper_mel_dft_run((const whisper_mel_range *)arg); return NULL;
+}
+static void *whisper_mel_fb_worker(void *arg) {
+    whisper_mel_fb_run((const whisper_mel_range *)arg); return NULL;
+}
+#endif
+
+static int whisper_mel_threads(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("LCAT_WHISPER_MEL_THREADS");
+        cached = e && *e ? atoi(e) : 8;
+        if (cached < 1) cached = 1;
+        if (cached > 64) cached = 64;
+        if (cached > WH_FRAMES) cached = WH_FRAMES;
+    }
+    return cached;
+}
+
+/* Run a per-frame phase over [0, WH_FRAMES) with the configured thread count.
+ * Returns 0 if a worker could not be created (caller falls back to serial). */
+static int whisper_mel_parallel(whisper_mel_range *r, int dft) {
+    int threads = whisper_mel_threads();
+    if (threads <= 1) {
+        if (dft) whisper_mel_dft_run(r); else whisper_mel_fb_run(r);
+        return 1;
+    }
+#ifdef _WIN32
+    HANDLE handles[64];
+#else
+    pthread_t handles[64];
+#endif
+    whisper_mel_range ranges[64];
+    int started = 0, base = WH_FRAMES / threads, extra = WH_FRAMES % threads, at = 0;
+    for (int i = 0; i < threads; ++i) {
+        int count = base + (i < extra ? 1 : 0);
+        ranges[i] = *r;
+        ranges[i].t0 = at;
+        ranges[i].t1 = at + count;
+        at += count;
+        if (!count) continue;
+#ifdef _WIN32
+        HANDLE h = CreateThread(NULL, 0,
+            dft ? whisper_mel_dft_worker : whisper_mel_fb_worker,
+            &ranges[i], 0, NULL);
+        if (h) { handles[started++] = h; continue; }
+#else
+        if (pthread_create(&handles[started], NULL,
+                dft ? whisper_mel_dft_worker : whisper_mel_fb_worker,
+                &ranges[i]) == 0) { ++started; continue; }
+#endif
+        /* Worker creation failed: finish what was not dispatched on this
+         * thread.  Already-started workers own their disjoint frame ranges. */
+        if (dft) whisper_mel_dft_run(&ranges[i]); else whisper_mel_fb_run(&ranges[i]);
+    }
+#ifdef _WIN32
+    if (started) WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
+    for (int i = 0; i < started; ++i) CloseHandle(handles[i]);
+#else
+    for (int i = 0; i < started; ++i) pthread_join(handles[i], NULL);
+#endif
+    return 1;
+}
+
 static int compute_mel(const lcat_f32_tensor *audio, lcat_f32_tensor *mel,
                        char *error, size_t size) {
     if (!audio || !audio->data || !mel) {
@@ -237,28 +361,23 @@ static int compute_mel(const lcat_f32_tensor *audio, lcat_f32_tensor *mel,
 
     float *spec = (float *)calloc((size_t)WH_FRAMES * (WH_FFT / 2 + 1), sizeof(float));
     if (!spec) { free(mono); free(window); free(cos_t); free(sin_t); free(fb); lcat_f32_free(mel); failf(error, size, "mel: OOM"); return 0; }
-    for (int t = 0; t < WH_FRAMES; ++t) {
-        int64_t center = (int64_t)t * WH_HOP;
-        float frame[WH_FFT];
-        for (int n = 0; n < WH_FFT; ++n)
-            frame[n] = reflected_sample(mono, center - WH_FFT / 2 + n) * window[n];
-        for (int k = 0; k <= WH_FFT / 2; ++k) {
-            double re = 0.0, im = 0.0;
-            for (int n = 0; n < WH_FFT; ++n) {
-                re += frame[n] * cos_t[k * WH_FFT + n];
-                im -= frame[n] * sin_t[k * WH_FFT + n];
-            }
-            spec[(size_t)t * (WH_FFT / 2 + 1) + k] = (float)(re * re + im * im);
-        }
-    }
+    const int mel_prof = getenv("LCAT_WHISPER_PROF") != NULL;
+    struct timespec tp0 = {0}, tp1 = {0}, tp2 = {0};
+    if (mel_prof) timespec_get(&tp0, TIME_UTC);
+    whisper_mel_range mr;
+    mr.mono = mono; mr.window = window; mr.cos_t = cos_t; mr.sin_t = sin_t;
+    mr.fb = fb; mr.spec = spec; mr.mel = mel; mr.t0 = 0; mr.t1 = WH_FRAMES;
+    whisper_mel_parallel(&mr, 1);
+    if (mel_prof) timespec_get(&tp1, TIME_UTC);
     memset(mel->data, 0, (size_t)WH_MELS * WH_FRAMES * sizeof(float));
-    for (int t = 0; t < WH_FRAMES; ++t)
-        for (int m = 0; m < WH_MELS; ++m) {
-            double v = 0.0;
-            for (int k = 0; k <= WH_FFT / 2; ++k)
-                v += (double)spec[(size_t)t * (WH_FFT / 2 + 1) + k] * fb[k * WH_MELS + m];
-            mel->data[(size_t)(m * WH_FRAMES + t)] = (float)v;
-        }
+    whisper_mel_parallel(&mr, 0);
+    if (mel_prof) {
+        timespec_get(&tp2, TIME_UTC);
+        double d1 = (double)(tp1.tv_sec - tp0.tv_sec) * 1e3 + (double)(tp1.tv_nsec - tp0.tv_nsec) / 1e6;
+        double d2 = (double)(tp2.tv_sec - tp1.tv_sec) * 1e3 + (double)(tp2.tv_nsec - tp1.tv_nsec) / 1e6;
+        fprintf(stderr, "whisper-mel dft %.1f ms  filterbank %.1f ms  threads %d\n",
+                d1, d2, whisper_mel_threads());
+    }
     float maxv = -1.0e30f;
     for (size_t i = 0; i < (size_t)WH_MELS * WH_FRAMES; ++i) {
         float v = mel->data[i];

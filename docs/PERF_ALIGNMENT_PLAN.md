@@ -2472,3 +2472,103 @@ step=8 都是 `e5a56b0bd8e54765`。
 实验记录：`bench/experiments/whisper-mel-threads/`、`bench/experiments/vae-chain-up23/`、
 `bench/experiments/m9o-combined/`、`bench/experiments/m9o-ab-off/`。
 
+
+---
+
+## 34. 阶段归因：差距在 .NET 调用层还是原生实现（2026-12-01）
+
+### 34.1 结论
+
+**差距全部在原生实现里，.NET 包装层不是原因。** 证据：.NET 各 `gen_progress`
+阶段区间之和 ≈ 382 s ≈ 作业总时长 383.44 s，没有未归因的缺口；一个 48 层前向
+在原生侧只是一次函数调用，FFI 边界是微秒级。
+
+按「封装写 MP4 → Whisper → VAE → DiT」逐项实测：
+
+| 阶段 | Python | .NET | 判定 |
+|---|---:|---:|---|
+| 写 MP4 | 1.69 s | 2 s | **原生更快，无差距**（归因口径问题） |
+| Whisper | 0.65 s | 7 s | 原生实现：逐算子主机往返 |
+| VAE 解码 | 10.34 s | 44 s | 原生实现：F32 im2col SGEMM |
+| DiT 采样 | 90.73 s | 317 s | 原生实现：丢掉 int8，bf16 GEMM 只到 34% |
+
+### 34.2 写 MP4：原生已经更快
+
+`bench/ref/mp4_write_bench.py` 用 ctypes 直接调发行版 DLL 的
+`lcatrt_write_mp4`（125 帧 480×832 + AAC + NVENC + faststart）：
+
+```
+rep1 623.6 ms   rep2 469.7 ms   rep3 467.8 ms   BEST 467.8 ms
+```
+
+同一批真实帧交给 ffmpeg 命令行：nvenc 387 ms / x264 fast 427 ms /
+x264 medium（≈ComfyUI 默认）511 ms。**原生 468 ms，比 Python 侧 1.69 s 快 3.6×，
+也快于任何命令行组合**，NVENC 选型正确。阶段日志里的 2–3 s 是归因口径：
+该区间还含 `lcat_vae_stitch_frames`（150 MB memcpy）与进度事件间隔。
+无优化项。
+
+### 34.3 Whisper：每层 166 ms vs Python 2.5 ms
+
+`lcat_whisper_test.exe` + fp16 checkpoint + `WHISPER_LAYERS` 扫描（热缓存）：
+
+| layers | 1 | 4 | 8 | 16 | 32 |
+|---|---:|---:|---:|---:|---:|
+| ms | 616 | 1101 | 1752 | 3040 | 5770 |
+
+线性拟合：**每层 166 ms + 固定 450 ms**。Python 纯前向 80.6 ms（每层 ~2.5 ms），
+每层差 66×。
+
+根因（读码确认）：`lcat_cuda.cu` 有 76 处 `upload_array`/`download_output`，
+每个算子都是「pageable H2D → kernel → `finish_kernel()` 全设备同步 → D2H」。
+`matmul` 连权重也每次重传（6.5–26 MB/个），每层约 250 MB 主机↔设备流量、
+20+ 次同步，且全程 F32（cuBLAS SGEMM 非张量核），权重不驻留。
+
+反证：DiT 与 VAE 的 `upload_array`/`download_output` 调用数是 **0**，
+全程设备指针。whisper 是唯一的「主机张量 + 逐算子往返」遗留写法。
+
+### 34.4 VAE：F32 im2col SGEMM vs fp16 cuDNN
+
+`lcat_cuda_vae_conv3d_dev` 在 MAC ≥ 1e7 时一律走 `vae_conv3d_sgemm_dev`
+（im2col + cuBLAS **SGEMM**）；全文件 bf16/fp16 命中 0 处。ComfyUI 的
+`vae_dtype` 在 GPU 上取 float16（`model_management.py:1286`），走张量核。
+按帧归一化：Python 0.065 s/帧 vs .NET 0.352 s/帧 = 5.4×，与 F32/fp16 的算力比吻合。
+M9o 的设备直连已经把「搬数据」吃掉了，剩下的是精度。
+
+### 34.5 DiT：int8 被反量化成 bf16
+
+`lcat_dit_full_test` 48 层 T=32（48360+1560 token）：单次前向 32.4 s，
+单层 570 ms = weights 26.5 ms（4.6%，其中 devdeq 26.3）+ attn 0 + rest 542 ms。
+
+token 扫描（8 层，扣 head/setup）：
+
+| T | 4680 | 10920 | 23400 | 48360 |
+|---|---:|---:|---:|---:|
+| ms/层 | 122.6 | 169.8 | 284.5 | 576.1 |
+
+**次线性**增长 → 注意力（对 token 二次方）不是主项；`LCAT_DIT_ATTN=f32`
+A/B 只差 0.7%（6391 vs 6438 ms），注意力占比 < 5%。
+
+单层 GEMM 算力 = 48360 × 673 MFLOP = 32.5 TFLOP，542 ms → **60 TFLOPS**，
+只有 bf16 稠密峰值（本机实测 174 TFLOPS）的 34%。原因是权重先整层反量化成
+bf16 再走 `cublasGemmEx(CUDA_R_16BF, COMPUTE_32F)`：既丢了 int8 的 1.9× 精度红利，
+bf16 段本身也只跑到 34%。1.9 × 2.3 ≈ 4.4×，与实测 3.5–4.8× 吻合。
+
+（§B0 的「cuBLAS int8 无收益 171 TOPS」指 cuBLAS 原生 int8 接口，
+不等于 convrot 自研 kernel 的天花板，两者不能混为一谈。）
+
+### 34.6 实施顺序（按回收量）
+
+| 优先级 | 阶段 | 现状 | 目标 | 回收 | 手段 |
+|---|---|---|---:|---:|---|
+| 1 | DiT | 317 s | 130–150 s | ~170 s | int8 convrot 融合 GEMM（60 → 250+ TOPS），取消整层反量化 |
+| 2 | VAE | 44 s | 12–15 s | ~30 s | bf16/fp16 conv3d + F32 累加，替代 F32 im2col SGEMM |
+| 3 | Whisper | 7 s | 0.3 s | ~6.7 s | 前向整体设备化 + 权重常驻 + bf16 GEMM |
+| 4 | 写 MP4 | 2 s | 2 s | 0 | 已优于 Python，不动 |
+
+三项做完预计 150–180 s，与 Python 104 s 收敛到 1.5× 以内；剩余差距来自
+token 数（原生 125 帧 vs Python 173 帧）与 kernel 成熟度。
+
+每项都必须先过数值门禁（ops/cuda/l1/dit_align/whisper/l5_vae）再做端到端 A/B。
+完整度量与复现脚本：`bench/stage_gap_analysis.log`、
+`bench/whisper_model_ab.log`、`bench/ref/mp4_write_bench.py`、
+`bench/ref/whisper_ab.py`、`bench/ref/run_ref_staged.py`（`WHISPER_MODEL` 环境变量切换）。

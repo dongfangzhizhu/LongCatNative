@@ -103,6 +103,9 @@ int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,
 int lcat_cuda_dev_layernorm(const float *x, const float *gain,
                             const float *bias, int64_t rows, int64_t dim,
                             float *out);
+int lcat_cuda_dev_layernorm_eps(const float *x, const float *gain,
+                                const float *bias, int64_t rows, int64_t dim,
+                                float eps, float *out);
 int lcat_cuda_dev_affine(const float *x, const float *scale, const float *shift,
                          int64_t n, int64_t dim, float *out);
 int lcat_cuda_dev_silu(const float *x, int64_t n, float *out);
@@ -243,6 +246,8 @@ int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out);
 /* Exact elementwise GELU used by Whisper: 0.5*x*(1+erf(x/sqrt(2))). */
 int lcat_cuda_gelu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
+/* Same GELU over device-resident buffers (x may alias out). */
+int lcat_cuda_dev_gelu(const float *x, int64_t n, float *out);
 
 /* --- LongCat DiT primitives --------------------------------------------- */
 /* LayerNorm over the last dimension. gain/bias may be NULL (no affine). */

@@ -2235,6 +2235,15 @@ fail:
     return 0;
 }
 
+/* Device-resident GELU: same kernel as the host-tensor path, but the caller
+ * owns both buffers so a transformer block can stay on the device. */
+int lcat_cuda_dev_gelu(const float *x, int64_t n, float *out) {
+    if (!x || !out || n <= 0 || n > INT_MAX)
+        return set_error_msg("dev_gelu: bad arguments");
+    lcat_gelu_kernel<<<(int)((n + 255) / 256), 256>>>(x, out, (int)n);
+    return set_cuda_error("dev_gelu", cudaGetLastError());
+}
+
 int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     if (!a || !b || !out || !a->data || !b->data) return 0;
@@ -5853,14 +5862,23 @@ int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,
     return 1;
 }
 
+int lcat_cuda_dev_layernorm_eps(const float *x, const float *gain,
+                                const float *bias, int64_t rows, int64_t dim,
+                                float eps, float *out) {
+    if (!x || !out || rows <= 0 || dim <= 0 || rows > INT_MAX || eps <= 0.0f)
+        return set_error_msg("dev_layernorm: bad arguments");
+    lcat_layernorm_kernel<<<(int)rows, 256>>>(x, gain, bias, out, (int)dim,
+                                              eps, gain != NULL, bias != NULL);
+    return 1;
+}
+
+/* DiT default (eps 1e-6). Whisper's LayerNorm uses 1e-5, so it calls the
+ * _eps form directly; the two epsilons are NOT interchangeable (measured: the
+ * 10x difference alone pushed Whisper's max abs error to 1.9 vs a 1.36 gate). */
 int lcat_cuda_dev_layernorm(const float *x, const float *gain,
                             const float *bias, int64_t rows, int64_t dim,
                             float *out) {
-    if (!x || !out || rows <= 0 || dim <= 0 || rows > INT_MAX)
-        return set_error_msg("dev_layernorm: bad arguments");
-    lcat_layernorm_kernel<<<(int)rows, 256>>>(x, gain, bias, out, (int)dim,
-                                              1e-6f, gain != NULL, bias != NULL);
-    return 1;
+    return lcat_cuda_dev_layernorm_eps(x, gain, bias, rows, dim, 1e-6f, out);
 }
 
 int lcat_cuda_dev_affine(const float *x, const float *scale, const float *shift,

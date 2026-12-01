@@ -492,6 +492,125 @@ static float *whisper_dev_bias(const lcat_f32_tensor *b) {
     return d;
 }
 
+/* M11d: stage one Linear's weight (and bias) on the device.
+ *
+ * The shipped checkpoints are ConvRot int8.  The old path read the payload,
+ * dequantised 19.66 M elements on the host, transposed them, and uploaded
+ * 78.6 MB of F32 -- 67.6 ms per layer, which is the whole 2.1 s of the encode
+ * (PERF_ALIGNMENT_PLAN §35.5).  Here the 19.66 MB payload goes up still
+ * quantised and the GPU does the multiply + butterfly, writing the natural
+ * [out, in] layout with coalesced stores.
+ *
+ * That layout is why the caller must use lcat_cuda_dev_linear_nt() for this
+ * buffer: C = X * W^T needs no transpose pass at all when W arrives as
+ * [n, k].  Any other dtype (the fp16 reference checkpoint) keeps the old F32
+ * [in, out] route and reports *out_in = 0.
+ *
+ * The arithmetic is unchanged -- same multiply by scale*0.0625, same four
+ * butterfly passes -- so the result is bit-identical to the host path. */
+static double whisper_now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+static int whisper_wdeq_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("LCAT_WHISPER_WDEQ");
+        cached = (v && (!strcmp(v, "0") || !strcmp(v, "off"))) ? 0 : 1;
+    }
+    return cached;
+}
+
+static int whisper_dev_weight(const lcat_st_header *h, const char *name,
+                              int64_t kk, int64_t nn, float **d_w,
+                              float **d_b, char *error, size_t size) {
+    *d_w = NULL; *d_b = NULL;
+
+    /* bias: k_proj has none, which load_linear reports as b.data == NULL */
+    {
+        char bname[512];
+        size_t len = strlen(name);
+        if (len > 7 && !strcmp(name + len - 7, ".weight"))
+            snprintf(bname, sizeof(bname), "%.*s.bias", (int)(len - 7), name);
+        else
+            snprintf(bname, sizeof(bname), "%s.bias", name);
+        if (lcat_st_find(h, bname)) {
+            lcat_f32_tensor b = {0};
+            if (!load_f32(h, bname, &b, error, size)) return 0;
+            *d_b = whisper_dev_bias(&b);
+            lcat_f32_free(&b);
+            if (!*d_b) {
+                failf(error, size, "%s: bias upload failed", name);
+                return 0;
+            }
+        }
+    }
+
+    /* ConvRot int8: keep the payload quantised across PCIe, dequantise on GPU */
+    {
+        int8_t *q = NULL;
+        float *sc = NULL;
+        uint64_t qr = 0, qc = 0;
+        if (whisper_wdeq_enabled() &&
+            lcat_st_read_convrot_raw(h, name, &q, &sc, &qr, &qc, NULL, 0) &&
+            (int64_t)qr == nn && (int64_t)qc == kk) {
+            int8_t *d_q = (int8_t *)lcat_cuda_dev_alloc_bytes((size_t)(qr * qc));
+            float *d_sc = lcat_cuda_dev_alloc((size_t)qr);
+            float *d_ww = lcat_cuda_dev_alloc((size_t)(qr * qc));
+            int ok = d_q && d_sc && d_ww &&
+                     lcat_cuda_dev_upload_bytes(d_q, q, (size_t)(qr * qc)) &&
+                     lcat_cuda_dev_upload(d_sc, sc, (size_t)qr) &&
+                     lcat_cuda_convrot_dequantize_f32_into(d_q, d_sc, qr, qc, 1,
+                                                           d_ww);
+            if (d_q) lcat_cuda_dev_free((float *)d_q);
+            if (d_sc) lcat_cuda_dev_free(d_sc);
+            free(q); free(sc);
+            if (!ok) {
+                if (d_ww) lcat_cuda_dev_free(d_ww);
+                if (*d_b) { lcat_cuda_dev_free(*d_b); *d_b = NULL; }
+                failf(error, size, "%s: device dequant: %s", name,
+                      lcat_cuda_last_error());
+                return 0;
+            }
+            *d_w = d_ww;
+            return 1;
+        }
+        free(q); free(sc);
+    }
+
+    /* Everything else: host dequant (if needed) + transpose, then F32 upload */
+    {
+        lcat_f32_tensor raw = {0}, w = {0};
+        int ok = 0;
+        if (!load_f32(h, name, &raw, error, size)) goto fallback_done;
+        if (!lcat_f32_transpose(&raw, &w)) {
+            lcat_f32_free(&raw);
+            failf(error, size, "%s: transpose failed", name);
+            goto fallback_done;
+        }
+        lcat_f32_free(&raw);
+        {
+            int64_t got = 1;
+            for (int i = 0; i < w.ndim && i < 4; ++i) got *= w.shape[i];
+            if (got != kk * nn) {
+                lcat_f32_free(&w);
+                failf(error, size, "%s: unexpected weight shape", name);
+                goto fallback_done;
+            }
+        }
+        *d_w = lcat_cuda_dev_alloc((size_t)(kk * nn));
+        if (*d_w && lcat_cuda_dev_upload(*d_w, w.data, (size_t)(kk * nn))) ok = 1;
+        else if (*d_w) { lcat_cuda_dev_free(*d_w); *d_w = NULL; }
+        lcat_f32_free(&w);
+        if (!ok && *d_b) { lcat_cuda_dev_free(*d_b); *d_b = NULL; }
+        if (!ok) failf(error, size, "%s: weight upload failed", name);
+fallback_done:
+        return ok;
+    }
+}
+
 /* Runs layers [0,layers) entirely on the device. `x0` is the host
  * [WH_TOKENS, WH_DIM] input embedding; `out` and `all_layers` are filled the
  * same way the host path fills them. */
@@ -526,10 +645,13 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
         goto cleanup;
     }
 
+    const int prof = getenv("LCAT_WHISPER_PROF") != NULL;
+    double t_ln = 0, t_lin = 0, t_attn = 0, t_misc = 0, t_lin_wait = 0;
     for (int layer = 0; layer < layers; ++layer) {
-        lcat_f32_tensor lnw = {0}, lnb = {0}, w = {0}, b = {0};
+        lcat_f32_tensor lnw = {0}, lnb = {0};
+        double t0 = prof ? whisper_now_ms() : 0.0, t1 = 0.0;
         float *d_lnw = NULL, *d_lnb = NULL, *d_b = NULL;
-        void *d_w = NULL;
+        float *d_w = NULL;
 
 /* LayerNorm weights for this layer. */
 #define DEV_LN(suffix)                                                          \
@@ -561,20 +683,15 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
         do {                                                                    \
             char p_[256];                                                       \
             int rok_;                                                           \
-            size_t nw_;                                                         \
             snprintf(p_, sizeof(p_), "model.encoder.layers.%d.%s.weight",        \
                      layer, (suffix));                                          \
-            if (!load_linear(h, p_, &w, &b, error, size)) goto layer_cleanup;    \
-            nw_ = (size_t)(kk) * (size_t)(nn);                                   \
-            d_w = lcat_cuda_dev_alloc(nw_);                                     \
-            rok_ = d_w && lcat_cuda_dev_upload((float *)d_w, w.data, nw_);       \
-            d_b = whisper_dev_bias(&b);                                         \
-            rok_ = rok_ && (!b.data || d_b) &&                                  \
+            rok_ = whisper_dev_weight(h, p_, (int64_t)(kk), (int64_t)(nn),       \
+                                      (float **)&d_w, &d_b, error, size) &&      \
                    lcat_cuda_dev_linear((xdev), (int64_t)rows, (int64_t)(kk),    \
-                                        (float *)d_w, (int64_t)(nn), d_b, (od)); \
+                                        (const float *)d_w, (int64_t)(nn),       \
+                                        d_b, (od));                              \
             if (d_w) { lcat_cuda_dev_free((float *)d_w); d_w = NULL; }           \
             if (d_b) { lcat_cuda_dev_free(d_b); d_b = NULL; }                    \
-            lcat_f32_free(&w); lcat_f32_free(&b);                                \
             if (!rok_) {                                                        \
                 failf(error, size, "layer %d %s: %s", layer, (suffix),           \
                       lcat_cuda_last_error());                                  \
@@ -592,9 +709,11 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
         lcat_cuda_dev_free(d_lnb); d_lnb = NULL;
         lcat_f32_free(&lnw); lcat_f32_free(&lnb);
 
+        if (prof) t1 = whisper_now_ms();
         DEV_LIN("self_attn.q_proj", d_norm, dim, dim, d_q);
         DEV_LIN("self_attn.k_proj", d_norm, dim, dim, d_k);
         DEV_LIN("self_attn.v_proj", d_norm, dim, dim, d_v);
+        if (prof) { lcat_cuda_dev_sync(); t_lin += whisper_now_ms() - t1; t1 = whisper_now_ms(); }
 
         /* F32 device attention: 11.5 GFLOP per layer, ~1 ms, so the tensor-core
          * variant would buy nothing while costing accuracy headroom. */
@@ -604,7 +723,9 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
             goto layer_cleanup;
         }
 
+        if (prof) { lcat_cuda_dev_sync(); t_attn += whisper_now_ms() - t1; t1 = whisper_now_ms(); }
         DEV_LIN("self_attn.out_proj", d_att, dim, dim, d_proj);
+        if (prof) { lcat_cuda_dev_sync(); t_lin += whisper_now_ms() - t1; t1 = whisper_now_ms(); }
         if (!lcat_cuda_dev_add(d_x, d_proj, (int64_t)act)) {
             failf(error, size, "layer %d residual1: %s", layer, lcat_cuda_last_error());
             goto layer_cleanup;
@@ -621,11 +742,13 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
         lcat_f32_free(&lnw); lcat_f32_free(&lnb);
 
         DEV_LIN("fc1", d_norm, dim, ff, d_a);
+        if (prof) { lcat_cuda_dev_sync(); t_lin += whisper_now_ms() - t1; t1 = whisper_now_ms(); }
         if (!lcat_cuda_dev_gelu(d_a, (int64_t)(rows * ff), d_a)) {
             failf(error, size, "layer %d gelu: %s", layer, lcat_cuda_last_error());
             goto layer_cleanup;
         }
         DEV_LIN("fc2", d_a, ff, dim, d_ffn);
+        if (prof) { lcat_cuda_dev_sync(); t_lin += whisper_now_ms() - t1; t1 = whisper_now_ms(); }
         if (!lcat_cuda_dev_add(d_x, d_ffn, (int64_t)act)) {
             failf(error, size, "layer %d residual2: %s", layer, lcat_cuda_last_error());
             goto layer_cleanup;
@@ -637,6 +760,14 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
             failf(error, size, "layer %d download: %s", layer, lcat_cuda_last_error());
             goto layer_cleanup;
         }
+        if (prof) {
+            double tot = whisper_now_ms() - t0;
+            t_misc = tot - t_lin - t_attn;
+            fprintf(stderr,
+                    "wh-prof layer %2d  total %6.1f  lin %6.1f  attn %6.1f  "
+                    "rest %6.1f\n", layer, tot, t_lin, t_attn, t_misc);
+            t_lin = t_attn = t_misc = 0.0;
+        }
         continue;
 
 layer_cleanup:
@@ -645,7 +776,6 @@ layer_cleanup:
         if (d_w) lcat_cuda_dev_free((float *)d_w);
         if (d_b) lcat_cuda_dev_free(d_b);
         lcat_f32_free(&lnw); lcat_f32_free(&lnb);
-        lcat_f32_free(&w); lcat_f32_free(&b);
         goto cleanup;
     }
 #undef DEV_LN

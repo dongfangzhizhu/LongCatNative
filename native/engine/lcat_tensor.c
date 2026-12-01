@@ -586,6 +586,53 @@ int lcat_st_read_convrot_rows(const lcat_st_header *h, const char *name,
     return 1;
 }
 
+/* Raw ConvRot payload + scale sidecar, no dequantisation.  Same validation as
+ * lcat_st_read_convrot_rows, minus the butterfly: the caller decides where the
+ * 16-op-per-element transform runs. */
+int lcat_st_read_convrot_raw(const lcat_st_header *h, const char *name,
+                             int8_t **q, float **scales,
+                             uint64_t *rows_out, uint64_t *cols_out,
+                             char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!q || !scales || !rows_out || !cols_out) return 0;
+    *q = NULL; *scales = NULL; *rows_out = 0; *cols_out = 0;
+    if (!h || !name) return 0;
+    const lcat_st_tensor *t = lcat_st_find(h, name);
+    if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2) {
+        if (error && error_size) snprintf(error, error_size, "'%s': not an I8 matrix", name);
+        return 0;
+    }
+    uint64_t rows = t->shape[0], cols = t->shape[1];
+    if (!rows || !cols || (cols % 256)) {
+        if (error && error_size) snprintf(error, error_size, "'%s': bad ConvRot shape", name);
+        return 0;
+    }
+    char sname[512];
+    size_t nl = strlen(name);
+    if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+    snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+    const lcat_st_tensor *st = lcat_st_find(h, sname);
+    if (!st || st->dtype != LCAT_T_DTYPE_F32 || lcat_st_elements(st) != rows) {
+        if (error && error_size) snprintf(error, error_size, "'%s': missing F32 '%s'", name, sname);
+        return 0;
+    }
+    int8_t *qb = (int8_t *)malloc((size_t)(rows * cols));
+    float *sb = (float *)malloc((size_t)rows * sizeof(float));
+    if (!qb || !sb) {
+        free(qb); free(sb);
+        if (error && error_size) snprintf(error, error_size, "'%s': out of memory", name);
+        return 0;
+    }
+    if (!read_data_range(h, t->data_begin, qb, (size_t)(rows * cols)) ||
+        !read_data_range(h, st->data_begin, sb, (size_t)rows * sizeof(float))) {
+        free(qb); free(sb);
+        if (error && error_size) snprintf(error, error_size, "'%s': raw read failed", name);
+        return 0;
+    }
+    *q = qb; *scales = sb; *rows_out = rows; *cols_out = cols;
+    return 1;
+}
+
 int lcat_st_read_f32(const lcat_st_header *h, const char *name,
                      lcat_f32_tensor *out, char *error, size_t error_size) {
     if (error && error_size) error[0] = 0;

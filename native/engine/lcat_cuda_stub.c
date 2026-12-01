@@ -169,6 +169,12 @@ int lcat_cuda_convrot_dequantize_bf16_into(const int8_t *q, const float *scales,
     (void)q; (void)scales; (void)rows; (void)columns; (void)transpose;
     (void)device_out; return 0;
 }
+int lcat_cuda_convrot_dequantize_f32_into(const int8_t *q, const float *scales,
+                                          uint64_t rows, uint64_t columns,
+                                          int transpose, float *device_out) {
+    (void)q; (void)scales; (void)rows; (void)columns; (void)transpose;
+    (void)device_out; return 0;
+}
 int lcat_cuda_convrot_dequantize_bf16(const int8_t *q, const float *scales,
                                       uint64_t rows, uint64_t columns,
                                       int transpose, void **device_out) {

@@ -86,6 +86,15 @@ int lcat_st_tensor_ptr(const lcat_st_header *h, const char *name,
 int lcat_st_read_convrot_rows(const lcat_st_header *h, const char *name,
                               uint64_t row_start, uint64_t row_count,
                               lcat_f32_tensor *out, char *error, size_t error_size);
+/* Read the raw ConvRot payload without dequantising: `*q` is a malloc'd
+ * [rows, cols] int8 block and `*scales` a malloc'd [rows] F32 sidecar.  The
+ * caller frees both with free().  This exists so a device consumer can do the
+ * butterfly and the transpose on the GPU instead of paying 19.7 M host
+ * multiply+butterfly+transpose per layer (PERF_ALIGNMENT_PLAN §42). */
+int lcat_st_read_convrot_raw(const lcat_st_header *h, const char *name,
+                             int8_t **q, float **scales,
+                             uint64_t *rows, uint64_t *cols,
+                             char *error, size_t error_size);
 void lcat_f32_free(lcat_f32_tensor *t);
 /* Row-major transpose of a 2-D tensor (used for PyTorch Linear weights,
  * whose safetensors layout is [out_features, in_features]). */

@@ -421,6 +421,36 @@ int lcat_cuda_convrot_dequantize_bf16_into(const int8_t *q, const float *scales,
     return set_cuda_error("convrot_bf16_into kernel", cudaGetLastError());
 }
 
+/* M11d: the same butterfly, but F32 and starting from device-resident int8 +
+ * scales into a caller-owned device buffer.  This is the primitive that lets a
+ * caller keep the quantised payload on the device (19.66 MB/layer) instead of
+ * dequantising 19.66 M elements on the host, transposing them and uploading
+ * 78.6 MB of F32 per layer.
+ *
+ * The arithmetic is character-identical to lcat_convrot_dequantize(): one
+ * multiply by (scale * 0.0625) followed by the same four butterfly passes, so
+ * the output is bit-identical to the host path.
+ *
+ * transpose=1 reproduces exactly the buffer lcat_f32_transpose() used to build
+ * on the host, so the following cublasSgemm sees identical operands and the
+ * GEMM stays bit-identical too.  transpose=0 stores [rows, cols] with
+ * coalesced writes; measured against CUBLAS_OP_T on that layout the product
+ * agrees to 1.2e-6 but is NOT bit-identical (different accumulation order),
+ * so the transposed form is the one used in production. */
+int lcat_cuda_convrot_dequantize_f32_into(const int8_t *d_q,
+                                          const float *d_scales,
+                                          uint64_t rows, uint64_t columns,
+                                          int transpose, float *d_out) {
+    if (!d_q || !d_scales || !d_out || !rows || !columns || (columns % 256))
+        return set_error_msg("convrot_f32_into: bad arguments");
+    uint64_t groups64 = columns / 256;
+    if (groups64 > INT_MAX || rows * groups64 > INT_MAX)
+        return set_error_msg("convrot_f32_into: shape too large");
+    lcat_convrot_dequant_kernel<<<(int)(rows * groups64), 256>>>(
+        d_q, d_scales, (int)columns, (int)groups64, (int)rows, transpose, d_out);
+    return set_cuda_error("convrot_f32_into kernel", cudaGetLastError());
+}
+
 /* Host-buffer convenience wrapper used by tests and by the first-stage
  * weight cache: upload int8/scales once, then dequantise on the device. */
 int lcat_cuda_convrot_dequantize_bf16(const int8_t *q, const float *scales,

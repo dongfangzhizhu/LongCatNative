@@ -201,6 +201,15 @@ int lcat_cuda_convrot_dequantize_bf16_into(const int8_t *quantized,
                                            const float *scales, uint64_t rows,
                                            uint64_t columns, int transpose,
                                            void *device_out);
+/* M11d: F32 butterfly from device-resident int8 + scales into a caller-owned
+ * device F32 buffer.  Bit-identical to lcat_convrot_dequantize() but leaves
+ * the 19.7 M-element multiply/butterfly/transpose off the host.  transpose=1
+ * reproduces the host lcat_f32_transpose() output exactly, which keeps the
+ * downstream GEMM bit-identical as well. */
+int lcat_cuda_convrot_dequantize_f32_into(const int8_t *quantized,
+                                          const float *scales, uint64_t rows,
+                                          uint64_t columns, int transpose,
+                                          float *device_out);
 int lcat_cuda_convrot_dequantize_bf16(const int8_t *quantized,
                                       const float *scales, uint64_t rows,
                                       uint64_t columns, int transpose,

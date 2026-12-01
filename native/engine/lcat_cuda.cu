@@ -4383,36 +4383,52 @@ __global__ void sol_route_kernel(const float *qc, const float *kc,
     float t = tau * sqrtf(svar_part[0] * log2s * log2s + 1e-6f);
     if (tid == 0) thr[(size_t)nb * H + h] = t;
 
-    /* One warp per key block.  The previous loop gave every thread a
-     * different key block and had it walk all 128 dims sequentially, so
-     * consecutive lanes were 128 floats apart: every 4-byte load landed in
-     * its own 32-byte sector (8x read amplification) and the block ran at
-     * ~77 GB/s.  Splitting the dot product across the warp makes the loads
-     * fully coalesced and needs one shuffle reduction instead of a serial
-     * 128-step accumulation. */
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int nwarp = (int)(blockDim.x >> 5);
-    for (int n = warp; n < N; n += nwarp) {
-        const float *kcp = kc + sol_bidx(n, h, 0, H);
-        float acc = 0.0f;
-        for (int d = lane; d < SOL_D; d += 32)
-            acc += sqc[d] * (kcp[d] - skmean[d]);
-        #pragma unroll
-        for (int off = 16; off; off >>= 1)
-            acc += __shfl_down_sync(0xffffffffu, acc, off);
-        if (lane == 0) {
-            const float s = acc * log2s;
-            const size_t e = sol_eidx(nb, h, n, H, N);
+    /* M11f: keep the serial accumulation order, fix the transaction count.
+     *
+     * Every thread walks its own key block's 128 contiguous floats, so the
+     * *bytes* fetched are not amplified -- successive d reuse the same 32-byte
+     * sector.  What is amplified is the transaction count: at a fixed d the
+     * 32 lanes sit 512 bytes apart, so one warp instruction touches 32
+     * sectors instead of 1.  Reading through shared memory fixes that without
+     * touching the arithmetic: the staging sweep is coalesced, and the dot
+     * product still runs one thread per block in exactly the reference order,
+     * so colmean and the exact bitmap are bit-identical.
+     *
+     * Rows are padded from 128 to 132 floats: 132*4 = 528 bytes keeps the
+     * float4 staging stores 16-byte aligned, and it spreads the row walk over
+     * four banks instead of collapsing 32 threads onto one. */
+    #define SOL_KC_GROUP 32
+    #define SOL_KC_STRIDE (SOL_D + 4)
+    __shared__ float skc[SOL_KC_GROUP * SOL_KC_STRIDE];
+    for (int n0 = 0; n0 < N; n0 += SOL_KC_GROUP) {
+        const int cnt = (N - n0) < SOL_KC_GROUP ? (N - n0) : SOL_KC_GROUP;
+        for (int i = tid; i < cnt * (SOL_D / 4); i += (int)blockDim.x) {
+            const int nbk = i >> 5;          /* i / (SOL_D/4) */
+            const int d4 = i & 31;           /* i % (SOL_D/4) */
+            *reinterpret_cast<float4 *>(skc + nbk * SOL_KC_STRIDE + d4 * 4) =
+                *reinterpret_cast<const float4 *>(
+                    kc + sol_bidx(n0 + nbk, h, d4 * 4, H));
+        }
+        __syncthreads();
+        if (tid < cnt) {
+            const int n = n0 + tid;
+            const float *kcp = skc + tid * SOL_KC_STRIDE;
+            float dot = 0.0f;
+            #pragma unroll 8
+            for (int d = 0; d < SOL_D; ++d)
+                dot += sqc[d] * (kcp[d] - skmean[d]);
+            float s = dot * log2s;
+            size_t e = sol_eidx(nb, h, n, H, N);
             colmean[e] = s;
             int diff = nb - n;
             if (diff < 0) diff = -diff;
-            const int forced = diff <= 1 || (n >= s0 && n < s1) ||
-                               (nb >= sq0 && nb < sq1);
+            int forced = diff <= 1 || (n >= s0 && n < s1) || (nb >= sq0 && nb < sq1);
             exact[e] = (uint8_t)((forced || s > t) ? 1 : 0);
         }
+        __syncthreads();
     }
-    __syncthreads();
+    #undef SOL_KC_GROUP
+    #undef SOL_KC_STRIDE
 
     /* token_aug: whole 64-token blocks with the highest centroid score.
      * Deterministic regardless of thread scheduling. */

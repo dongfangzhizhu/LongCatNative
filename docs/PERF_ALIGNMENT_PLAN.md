@@ -2894,3 +2894,98 @@ staging 进 `d_q` 的循环，而常驻之后这一步没有了，真正的反�
 DiT 与 Python 之间剩下的 ~150 s 全部是 bf16 对 int8 的差距，
 唯一出路是 convrot 融合的 W8A8 GEMM（330 TOPS 峰值，目标 250+）。
 这是下一轮的主项，也是唯一剩下的大项。
+
+---
+
+## 39. M11a：ConvRot int8 W8A8 —— 先证明 Python 到底在做什么，再证明 cuBLAS 走不通
+
+### 39.1 读 Python 源码得到的确定结论（不再是推断）
+
+前几轮一直把"Python 比我们快 2.7×"归给"int8 张量核"，但从没确认过
+Python 的 DiT 到底走哪条路。这次逐层读通了：
+
+1. `comfy/ops.py:1542 mixed_precision_ops(...)` 的 `full_precision_mm`
+   只有 **audio encoder / sd1_clip / gpt_oss / ming_image** 传 True
+   （`comfy/audio_encoders/audio_encoders.py:29` 等）。**DiT 没传**。
+2. 于是 `forward()` 里 `_use_quantized = True`；而
+   `QUANT_ALGOS["int8_tensorwise"]["quantize_input"] = False`
+   （`comfy/quant_ops.py:239`），所以走 `weight_only_quant=True` 分支。
+3. 该分支里 `CastBiasWeightContext(self, dtype=self.weight.dtype, ...)`
+   传的 dtype 是 **int8**，`comfy_kitchen/tensor/base.py:_handle_to` 里
+   `needs_dtype = target_dtype != qt._params.orig_dtype` → bf16 == bf16 →
+   **返回同一个 QuantizedTensor，不反量化**。
+4. 接着 `F.linear(input, weight_qint8, bias)` 被
+   `@register_layout_op(torch.ops.aten.linear.default, TensorWiseINT8Layout)`
+   接管，转给 `torch.ops.comfy_kitchen.int8_linear(...)`
+   （`comfy_kitchen/tensor/int8.py:337`）。
+5. `int8_linear` 的数学（`comfy_kitchen/backends/eager/quantization.py:985`）：
+
+       x_rot = _rotate_activation(x, H_norm, 256)   # 分组 Hadamard，在线做
+       xs    = rowmax|x_rot| / 127
+       xq    = round(x_rot / xs)                    # int8
+       acc   = xq @ wq^T                            # int32 张量核
+       y     = acc * (xs[:,None] * ws[None,:]) + bias
+
+   其中 `ws` 是**逐输出通道** `[N]` 的 scale（不是沿 K 的 per-block），
+   这条把上一轮"per-256-block scale 无法直接做 int8 GEMM"的顾虑直接消掉。
+6. 真正跑的快路是 CUDA 后端的 `cutlass_int8_dequant`
+   （`comfy_kitchen/backends/cuda/__init__.py:2300+`），即
+   **CUTLASS int8 GEMM + 融合反量化 epilogue**，不是 cuBLAS。
+
+所以 Python 的 DiT 确实是 W8A8，而且旋转是在线做的。原生是"反旋转回 bf16
+再跑 bf16 GEMM"，这就是差距的结构性来源。
+
+### 39.2 原生实现（已合入，`lcat_w8a8_test` 可复现）
+
+新增原语（`native/engine/lcat_cuda.cu`）：
+
+| 函数 | 作用 |
+|---|---|
+| `lcat_cuda_dev_rotquant` | 融合「256 分组 Hadamard + 逐行 int8 量化」，一行一个 block，x 只读一遍 |
+| `lcat_cuda_dev_gemm_i8` | `cublasGemmEx` + `CUDA_R_8I` + `CUBLAS_COMPUTE_32I` |
+| `lcat_cuda_dev_scale_i32` | `acc * (xs*ws) + bias`，可原地 |
+| `lcat_cuda_dev_linear_w8a8` | 三者串联 |
+| `lcat_cuda_i8_transpose_into` | `[n,k]` 权重载荷 → `[k,n]` GEMM 操作数 |
+| `lcat_cuda_dev_download_bytes` | `dev_upload_bytes` 的对称接口 |
+
+踩坑记录（都花了时间，写下来省下一轮）：
+- 蝴蝶变换产出的是**未归一化**的 H，即归一化旋转的 16 倍。第一版忘了 1/16，
+  结果整体放大 16×；而且 int8 码**完全一致**（只依赖比值），所以"码全等"
+  并不能证明结果对——必须比对反量化后的输出。
+- 1/16 不要乘到数值上再量化（那样要过两遍行），折进 scale 即可：
+  `qscale = rowmax/127`，`xs = qscale/16`，`inv = 1/qscale`。这样码和
+  scale 同时精确。
+
+### 39.3 数值验证（`lcat_w8a8_test verify`，m=4096 k=4096 n=4096）
+
+    rotquant vs 主机蝴蝶+参考量化器   0/262144 码不同，scale 相对误差 0.00e+00
+    w8a8 vs 同一反量化权重上的 f32 GEMM
+        cos 0.999962567  mean|e| 7.34e-03  max|e| 6.15e-02  peak 5.84
+
+达到计划 §8 定的 int8 门槛（单层 cos ≥ 0.9995）。
+
+### 39.4 关键负结论：cuBLAS int8 在 4090 上付不起这个账
+
+    m     k      n        int8 GEMM      bf16 GEMM     W8A8 全链
+    4096  4096   4096     162.9 TOPS     150.0 TFLOPS  0.90× bf16
+    4096  4096   11008    165.5 TOPS     149.8 TFLOPS  0.90×
+    4096  11008  4096     167.9 TOPS     141.8 TFLOPS  1.00×
+
+cuBLAS 的 int8 只跑到 330 TOPS 峰值的 **50%**，对 bf16 只有 1.1×，而
+旋转+量化+缩放三趟正好把这点收益吃干净。这是 §10.4（B0 探针，171 TOPS）
+在真实形状 + 真实缩放下的复现——上一轮还只是探针，这次是完整链路，所以
+**cuBLAS int8 这条路可以彻底关掉**。
+
+对照：ComfyUI 的 int8 吞吐来自 CUTLASS + 融合 epilogue，不是 cuBLAS。
+要真吃下这块，原生必须自己写同级别 kernel：
+`mma.sync.aligned.m16n8k32.s8.s8.s32`，128×128×64 tile，cp.async 三级流水，
+Hadamard 旋转折进 A 瓦片装载、per-channel scale 折进 epilogue。
+目标 250–280 TOPS（峰值的 75–85%），届时 self+ffn 268 ms/层 → 150–180 ms，
+单次前向 15.13 → 10.5 s 左右。
+
+### 39.5 本轮没做接入的原因
+
+原语本身是自洽、可测、和 Python 数学一致的，但**接进 DiT 只会变慢**
+（0.90×）。在没有自研 kernel 之前把 `LCAT_DIT_W8A8` 接到 self/ffn 上是
+负收益，所以这批代码只作为 kernel 的参考实现落地，不加开关、不被调用。
+下一步就是 §39.4 末尾那个 kernel。

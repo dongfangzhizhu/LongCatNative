@@ -3079,3 +3079,64 @@ SOL 打开后单层的账：
 路由（centroid 打分、tau 阈值、sink/对角强制）保持 F32 不变——
 路由必须和 Python 一致，否则选块不同，结果会偏。数值门禁用
 `lcat_l1_test` 的 sol_attn suite 加"与 F32 SOL 的 cos ≥ 0.9995"。
+
+---
+
+## 41. M11c：Sol-Attn 路由的访存是 8 倍放大 —— 已修；但度量被占用打断了
+
+### 41.1 先说纪律问题：这一轮的计时不可信
+
+17:57 起，同一张卡上跑着一个用户侧训练任务
+（`e2e.train_v9 --stage finetune`，占 51% 利用率 + 5.9 GB）。
+之后所有 GPU 采样都是被污染的：同一份代码连续三次跑，
+`sol-prof pool+route` 在 **8.0–54.7 ms** 之间跳，`fa2` 在 **30.8–93.9 ms** 之间跳。
+这与用户在上一轮明确要求的"先跑完 A 再跑 B，不要同时跑"是同一个问题，
+所以**这一轮不发布任何端到端性能数字**，只提交代码级确定的改动。
+需要等卡空下来重测。
+
+### 41.2 代码级确定的发现（不依赖计时）
+
+**（1）Python 的 int8 快路是 CUTLASS，不是 cuBLAS。**
+`comfy_kitchen/backends/cuda/__init__.py` 里 `int8_linear` 的通用路径走
+`_C.cutlass_int8_dequant`（融合反量化 epilogue），M=1/2 另有 GEMV 专用核。
+cuBLAS 的 int8 在 4090 上只有 ~165 TOPS（§39.4），cuBLASLt 更差；
+CUTLASS 才能到 265–374 TOPS。这决定了自研 kernel 的目标值。
+
+**（2）`sol_attn` 的开销结构**（`LCAT_SOL_PROF=1` 拆出来的）：
+`pool+route` → `pack`（K/V 转 bf16）→ `fa2`（块稀疏注意力）。
+`LCAT_SOL_PROBE=1` 显示 **exact 块只占 15–17%**，即路由本身是对的、
+确实只算了一小部分块。
+
+**（3）路由 kernel 的访存是 8 倍放大（已修，`5945382`）。**
+`sol_route_kernel` 原本让每个线程负责一个 key block，再串行走 128 个维度：
+
+    const float *kcp = kc + sol_bidx(n, h, 0, H);
+    for (int d = 0; d < SOL_D; ++d) dot += sqc[d] * (kcp[d] - skmean[d]);
+
+相邻 lane 相距 128 个 float，每次 4 字节读都落进独立的 32 字节 sector，
+放大 8 倍；而 `kc` 总共只有 9.6 MB，本来就该在 L2 里。
+改成"一个 warp 负责一个 key block、点积按 lane 切分"（`d = lane, lane+32, ...`）
+之后访存完全合并，归约从 128 步串行累加变成一次 shuffle 树。
+
+**数值完全不变**：`lcat_l1_test` 的 dit sparse vs dense `max_diff`
+改前改后都是 `6.480465e-01`，sol_attn 整套门禁通过。
+所以这是一个纯收益改动，不需要靠计时来成立。
+
+### 41.3 下一步（等卡空出来之后）
+
+1. **重测**：`LCAT_SOL_PROF` / `LCAT_SOL_PROBE` 拿干净的 pool+route / pack / fa2 三段，
+   再和 Python 的 `sol_attn` 全量 14.5 ms 对比（那个数也是被污染的，要重测）。
+2. **fa2 段**：15–17% 的块稀疏下，bf16 FA2 的理论量级是几 TFLOP；
+   若实测只有 36–78 TFLOPS，说明 tile 调度还有空间。
+   最终目标是 INT8 QK^T/PV（Python 走的就是这条），但路由必须保持 F32 一致。
+3. **GEMM 侧**：只有在自研 CUTLASS 级 kernel 能到 250+ TOPS 时才值得动
+   （cuBLAS 165 TOPS 的那条路已经在 §39.4 关掉）。
+   投影 + FFN 合计 108 ms/层，是 int8 能碰的最大一块。
+
+### 41.4 顺带修好的两个仪表问题
+
+- `LCAT_DIT_FINE` 下每个计时边界现在都 `lcat_cuda_dev_sync()`；
+  不同步的话时间戳只量到 launch（第一版量出 "qkv 1.3 ms" 而真实值是 28 ms）。
+- `other` 不再重复扣减 `attn`（`attn` 是 `self` 的子桶），之前每层都是负数。
+- 测试台加 `DIT_SOL=1` / `DIT_SOL_AUG=<n>`：之前它**从来没开过 SOL**，
+  而生产路径（mode "sol"）是开的，所以历史上的"每层 315 ms"是稠密注意力的数字。

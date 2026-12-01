@@ -2112,3 +2112,296 @@ FAIL 是既有问题，改前改后都是 `max=4.4681e-03`）；`lcat_l5_vae_tes
   `lcat_gemm_bench`、`tools/host_memcpy_probe.py`）或同进程交替 A/B。
 - §29 那条「冷启动比较让第一个候选看起来慢 5–7%」的教训，在整作业尺度上放大
   成了 50%。
+
+## 32. M9m：逐模块与原版对表——GEMM 已经在峰值，差距全在 GEMM 之外（v3.7，2026-12-01）
+
+这一节的目的是回答一个具体问题：**原版（ComfyUI/Python）能做到的，原生代码能不能做到？**
+答案要靠在**同一块卡、同一份权重、同一个形状**上把每个模块单独量出来，而不是拿两个整作业
+的总时长做差。
+
+### 32.1 先纠正一个认知：原版快的不是「Python 更快」
+
+「Python 能实现的，原生代码肯定也能实现」这句话在**原理上成立**——Python 的每一次
+`F.linear`、`F.conv3d` 最终都落到 cuBLAS/cuDNN/CUTLASS 的 CUDA kernel 上，没有哪一步是
+解释器魔法。所以原生代码一定能做到同样的事。
+
+但把这句话直接翻译成「我们把同样的 bf16 GEMM 调快一点就能追上」是**错的**，因为原版算的是
+**不同的算术**：
+
+| 路径 | 原版（ComfyUI） | 我们 | 比值 |
+|---|---|---:|---:|
+| DiT 投影 GEMM | `comfy_kitchen.int8_linear`（INT8 W8A8 + 融合 Hadamard-256）**424.5 TFLOPS**（n=4096）/ **520.9**（n=11008） | bf16 `cublasGemmEx` **160.5 TFLOPS** | **2.6× / 3.2×** |
+| DiT 稀疏注意力 | `sol_attn` INT8 MMA，64-token 块 **13.51 ms/层** | bf16 fa2 + fp32 路由 **43.7 ms/层** | **3.2×** |
+| VAE | cuDNN 卷积，全流程在显存里 | im2col + SGEMM，激活在**主机内存** | **5.9–6.0×** |
+
+关键事实：**在这块 4090 上，cuBLAS 的 int8 只跑到 180.5 TOPS**（`GB_INT8=1`，各形状
+169–183 TOPS），相对 bf16 的 160.5 TFLOPS 只有 1.08×。也就是说**原版那 456 TOPS 不是
+cuBLAS 给的**，是 `comfy_kitchen` 里手写（CUTLASS/WGMMA + 融合 epilogue）的 kernel 给的。
+原生代码能做到，但**不是包一层 cuBLAS，而是自己写一个 int8 kernel**。
+
+所以正确的结论是两句：
+1. 原理上能做到 —— 对；
+2. 但**优先级不在这里**。下面量出来的差距里，最大的一块根本不在算术上。
+
+### 32.2 总表：把整作业拆成模块，两边各自计时
+
+原版一侧用 `bench/ref/bench_*.py`（`venv_cu130`，同一块 4090，同一份
+`wan_2.1_vae.safetensors`），我们一侧用 `LCAT_DIT_PROF` / `LCAT_VAE_PROF` /
+`lcat_gemm_bench`。
+
+| 模块 | 原版 | 我们 | 比值 | 差在哪 |
+|---|---:|---:|---:|---|
+| DiT 单次前向（37,440 token，48 层） | **5.10 s** | **13.78 s** | 2.70× | GEMM 已到峰值，8.5 s 丢在 GEMM 之外 |
+| ├ 投影 GEMM 合计 | ≈1.9 s（INT8） | 5.28 s（bf16 峰值） | 2.8× | 需要手写 int8 kernel |
+| ├ sol 注意力 | 0.65 s | 2.11 s | 3.2× | bf16 已到峰值，要 int8 MMA |
+| ├ q/k/v 对齐搬用 | 0 | 1.63 s | ∞ | 每层 2×613 MB 分配 + 1.84 GB 拷贝 |
+| ├ FFN epilogue | — | 0.93 s | | 70% 峰值，只剩 30% |
+| ├ audio 块 | — | 1.29 s | | 未拆 |
+| └ 其它（mod/norm/cross/head/发射间隙） | — | 1.86 s | | |
+| VAE 解码（93 帧 480×832） | **4.81 s** | **68.4 s** | 14.2× | 46.6 s 是主机内存抖动 |
+| VAE 编码（93 帧 480×832） | **3.08 s** | 18.6 s | 6.0× | 同上（已从 30.5 s 降到 18.6 s） |
+| 文本 + Whisper + 封装 | ≈4 s | 16 s | 4× | 小头 |
+| **整作业** | **104.6 s** | **406 s** | 3.9× | |
+
+原版日志 `comfy_bench.log` 的 `s/it` 直接给了单步时间：稳态 **5.07–5.12 s/it**，
+每个 4 步循环的第一步 **5.5–6.0 s/it**（权重冷）。
+
+**前向次数两边其实一样，都是 16 次**（原版 2 段 × 2 个 4 步循环；我们是 2 段 × 8 步）。
+§31 里写的「14 次」是错的——`dit-prof` 数出来每段 8 次，见 §32.7。
+
+### 32.2b 真实作业的分段账（`m9m-module-map`）
+
+用 `LCAT_VAE_PROF=1 LCAT_VAE_IO_PROF=1 LCAT_DIT_PROF=1` 跑整作业，按 `gen_progress`
+打点算出的分段（这台机器当天偏慢，整作业 804 s，但**比例是稳的**）：
+
+| 阶段 | 秒 | 说明 |
+|---|---:|---|
+| `text_encode` | 9 | |
+| `whisper_encode` | 31 | 之前按 16 s 记的「其它」，实际 Whisper 就占 31 s |
+| `vae_encode_ref` | 17 | 参考图编码 |
+| `sample_segment` 段 0（8 次前向） | 191 | 首次 59.7 s（含 setup 22.5 s）→ 稳态 14.2 s |
+| `vae_decode` 段 0 | 52 | `io` 占 29 s |
+| `vae_encode_prev` | 83 | 只编码 13 帧，隔离基准只要 18.6 s |
+| `sample_segment` 段 1（8 次前向） | 295 | 首次 84.6 s（含 setup 8.8 s）→ 稳态 16.6 s |
+| `vae_decode` 段 1 | 109 | `io` 占 82 s（比段 0 差 3×） |
+| `write_mp4` | 8 | |
+| **整作业** | **804** | |
+
+由此得到两个**比 §31 更严重**的结论：
+
+1. **DiT 的 486 s 里只有 246 s 是「稳态前向」**，另外 **240 s 是每段重来的冷启动**
+   （setup 31 s + 首次前向多出的 82 s + 之后几次逐渐收敛的尾巴 127 s）。
+   段 1 的尾巴特别长：`62.8 → 38.7 → 29.0 → 22.8 → 20.1 → 16.6 → 17.4`，
+   因为日志里 **`dit weight residency: 22/48 layers I8 on device`**——只有 22 层的
+   I8 权重能常驻，其余 26 层每次前向都要 `devdeq`（`88–99 ms/层`）。
+2. **VAE 解码的主机抖动会随段数恶化**：段 0 的 `io` 是 29 s，段 1 是 82 s。
+   同一个函数、同一份数据，只因为前面多了 52 s 解码 + 83 s 编码，主机工作集就更碎了。
+
+### 32.3 DiT：GEMM 已经 160.5 TFLOPS，8.5 s 丢在 GEMM 之外
+
+先排除「我们的 GEMM 慢」这个假设。生产形状直接量：
+
+```
+GB_M=37440 GB_K=4096 GB_N=4096  ->  mean=7.83 ms  160.5 TFLOPS   （峰值 ~167）
+```
+
+按这个速率算每次前向的 GEMM 下限：
+
+| | FLOP | 时间 |
+|---|---:|---:|
+| q/k/v 投影（3 × 4096） | 3.77 TFLOP | 23.5 ms |
+| o 投影 | 1.26 | 7.8 ms |
+| FFN w1/w3/w2（3 × 11008） | 10.13 | 63.3 ms |
+| cross q + o | 2.51 | 15.7 ms |
+| **每层** | 17.67 TFLOP | **110.3 ms** |
+| **48 层** | **848 TFLOP** | **5.28 s** |
+
+实测 13.78 s − 5.28 s = **8.5 s/次前向**不在 GEMM 上。这 8.5 s 的分项（§31.2 的
+`LCAT_DIT_FINE` 数据）：
+
+| 项 | 每层 | 每次前向 | 说明 |
+|---|---:|---:|---|
+| sol 注意力 | 44 ms | 2.11 s | `pool+route 12.2 + pack 2.2 + fa2 29.3`，bf16 已到 118 TFLOPS |
+| q/k/v 对齐搬用 | 34 ms | 1.63 s | 见下 |
+| audio 块 | 27 ms | 1.29 s | |
+| FFN epilogue（norm + silu-mul + 残差） | 19 ms | 0.93 s | GEMM 3.04 s 之外的部分 |
+| mod + norm | 13 ms | 0.65 s | |
+| cross 非 GEMM 部分 | 11 ms | 0.51 s | |
+| head | — | 0.50 s | |
+| 发射间隙 | — | 0.87 s | |
+
+其中 **q/k/v 对齐搬用 1.63 s 是纯粹的浪费**，代码在
+`self_attn_dev`（`lcat_dit_full.c:2062`）：
+
+```c
+const int64_t pad_elems = total_kv * D;                    /* 37,440×4096×4 = 613 MB */
+float *d_qpad = lcat_cuda_dev_alloc((size_t)pad_elems);    /* 每层一次 cudaMalloc */
+float *d_sol  = lcat_cuda_dev_alloc((size_t)pad_elems);    /* 再来一次 */
+ok = ... lcat_cuda_dev_zero(d_qpad, pad_elems) &&          /* 613 MB memset */
+          lcat_cuda_dev_copy(d_qpad + cond_kv*D, d_q, ...) &&  /* 613 MB D2D */
+          lcat_cuda_sol_attn_dev(...) &&
+          lcat_cuda_dev_copy(d_att, d_sol + cond_kv*D, ...);   /* 613 MB D2D */
+```
+
+`sol_attn` 要求 q/k/v token 数相同（都是 64 的倍数），而 q 只有 `rows` 个 token、k/v 有
+`total_kv = cond_kv + rows` 个。于是我们每层**分配 2×613 MB、清零 613 MB、拷贝 1.84 GB**，
+只为了把 q 前面补上 `cond_kv` 个零 token，算完再切回来。
+
+48 层 × 1.84 GB = **88 GB/次前向的纯 D2D 流量**，再加 96 次 613 MB 的 `cudaMalloc`/`cudaFree`。
+
+**改法**：让 `lcat_cuda_sol_attn_dev` 接受独立的 `q_len` 与 `kv_len`（它本来就按 q 块循环，
+只需把 q 的块号偏移 `cond_kv/64`），补零和切回都不需要了。省 1.63 s/次前向 = **23 s/作业**，
+且**不改任何数值**。
+
+顺带：`d_kall`/`d_vall`/`d_x`/`d_nm`/`d_q`/`d_k`/`d_v`/`d_att`/`d_o` 每层各分配 613 MB，
+即每层 ~6.7 GB 的分配/释放。改成每次前向一个常驻 scratch arena，再省掉发射间隙那 0.87 s 的
+一部分。
+
+### 32.4 VAE：解码 68.4 s 里 46.6 s 是主机内存抖动，不是 PCIe
+
+这是本次最意外的发现。隔离基准（生产形状，latent `[16,24,60,104]` → 93 帧 480×832）：
+
+| 阶段 | 合计 | conv | copy | ew | **io** |
+|---|---:|---:|---:|---:|---:|
+| scale+conv2+conv1+mid0+attn+mid2 | 1.58 s | | | | |
+| up0（t=24, 60×104） | 0.48 | 0.18 | 0.01 | 0.02 | **0.26** |
+| up1（t=47, 120×208） | 9.20 | 1.62 | 0.11 | 0.25 | **5.70** |
+| up2（t=93, 240×416） | 36.48 | 3.61 | 0.27 | 0.87 | **29.03** |
+| up3（t=93, 480×832） | 20.50 | 6.11 | 0.26 | 1.05 | **11.61** |
+| head | 0.10 | | | | |
+| **合计** | **68.4 s** | **11.5 s** | **0.65** | **2.2** | **46.6 s（68%）** |
+
+卷积只占 11.5 s。原版整段解码 4.81 s。**46.6 s 全在 `io` 桶里**。
+
+`LCAT_VAE_IO_PROF=1` 把 `io` 再拆成「主机 memcpy」和「PCIe 传输」两半，结果很刺眼：
+
+```
+vae-io up   585.0 MB  cpu   498.7 ms ( 1.12 GB/s)  xfer    30.7 ms (18.17 GB/s)
+vae-io up  1170.0 MB  cpu  5230.5 ms ( 0.21 GB/s)  xfer   205.8 ms ( 5.42 GB/s)
+vae-io down 1170.0 MB  cpu  2493.8 ms ( 0.45 GB/s)  xfer    91.6 ms (12.18 GB/s)
+```
+
+**PCIe 跑 11–22 GB/s（正常），主机侧 memcpy 只有 0.16–1.2 GB/s（慢 20–100 倍）**，而且随着
+解码往后推进**越来越慢**（1.12 → 0.25 GB/s）。这是典型的**换页抖动**：
+
+- 本机物理内存 **31.8 GB**（空闲 19.4 GB）；
+- 解码器把**整段激活物化在主机内存**：up3 的输入是 93 × 480 × 832 × 96 × 4 B = **14.3 GB**，
+  同一时刻 up2 的 7.1 GB 缓冲还在，加上输出 1.7 GB → 工作集超过物理内存；
+- 于是 `memcpy` 每读一页都可能触发一次缺页 + 换页，退到 0.2 GB/s。
+
+原版根本不经过主机内存：激活全程在显存里，按时间维分块流式解码，所以 4.81 s。
+
+**改法（按性价比排序）**：
+
+1. **不再把整段激活物化到主机**：`up_dev_chunk` 已经有 `sink` 参数支持设备间交接
+   （`lcat_vae_decoder.c:1233`），把 `up0→up1→up2→up3` 全链成设备常驻即可。§15 试过两级
+   串联落在噪声里，但当时 `io` 还不是大头；现在 `io` 是 68%，收益完全不同。
+   显存账：up3 的 14.3 GB 是 f32，**改 bf16 后 7.1 GB**，24 GB 卡放得下（解码前
+   `lcat_dit_release_cache()` 已经把 DiT 池释放了）。
+2. **退一步的临时改法**：把主机激活缓冲改成 `VirtualAlloc` + 预触（first-touch）一次，
+   避免解码过程中反复缺页。`tools/host_memcpy_probe.py` 量过：新分配 3.07 GB/s，
+   预触过 5.98–8.57 GB/s。
+3. **再退一步**：主机 memcpy 已经按 `lcat_vae_parallel_ew` 的思路可以多线程切通道
+   （现在 `vae_frames_staged` 的 `for (int c...)` 是串行的）。
+
+### 32.5 优先级：先修胶水，再上 int8
+
+按「省下的秒数 ÷ 工程量」排序：
+
+| # | 项 | 省 | 工程量 | 风险 | 需要新算术？ |
+|---|---|---:|---|---|---|
+| 1 | VAE 全链设备常驻（消掉 46.6 s `io`） | **~85 s/作业** | 中 | 显存（bf16 后 7.1 GB） | 否 |
+| 2 | 消掉 q/k/v 补零搬用 | **~23 s** | 小 | 无（纯布局） | 否 |
+| 3 | 消掉每段 17.2 GB 权重池重建（§31.3） | **~54 s** | 中 | 显存（与 VAE 抢 24 GB） | 否 |
+| 4 | DiT 常驻 scratch arena | ~10 s | 小 | 无 | 否 |
+| 5 | 手写 int8 W8A8 GEMM（Hadamard-256 + 动态行量化 + fp32 反量化 epilogue） | **~48 s** | 大 | 数值一致性 | **是** |
+| 6 | sol 注意力 int8 MMA | **~20 s** | 大 | 数值一致性 | **是** |
+
+第 1–4 项合计 **~170 s**，全部不涉及新的数值路径，也不改任何输出；第 5–6 项再 **~68 s**。
+做完 1–4 就是 **406 → ~236 s**，做完 5–6 才可能摸到原版的 105 s。
+
+注意 3 和 1 会**抢同一块显存**：DiT 的 I8 池 12.2 GB + bf16 池 17.2 GB 与 VAE 的 7.1 GB
+不能同时驻留。可行的组合是「I8 池常驻（12.2 GB）+ VAE bf16 链（7.1 GB）」= 19.3 GB，
+把 bf16 池改成按层惰性构建；这条要单独验证。
+
+### 32.6 复现命令
+
+```bash
+# 原版：同卡同权重同形状
+D:/AI/ComfyUI_LongCat-Video-Avatar/venv_cu130/Scripts/python.exe bench/ref/bench_vae.py
+D:/AI/ComfyUI_LongCat-Video-Avatar/venv_cu130/Scripts/python.exe bench/ref/bench_vae_enc.py
+D:/AI/ComfyUI_LongCat-Video-Avatar/venv_cu130/Scripts/python.exe bench/ref/bench_int8_gemm.py
+D:/AI/ComfyUI_LongCat-Video-Avatar/venv_cu130/Scripts/python.exe bench/ref/bench_sol_attn.py
+
+# 我们：生产形状的隔离基准
+GB_M=37440 GB_K=4096 GB_N=4096 ./build-cuda/bin/lcat_gemm_bench.exe
+VAE_BENCH_T=24 VAE_BENCH_H=60 VAE_BENCH_W=104 LCAT_VAE_PROF=1 LCAT_VAE_IO_PROF=1 \
+    ./build-cuda/bin/lcat_vae_bench.exe
+
+# 整作业（含分模块计时）
+python bench/run_bench.py --tag m9m-module-map \
+    --env LCAT_VAE_PROF=1 --env LCAT_VAE_IO_PROF=1 --env LCAT_DIT_PROF=1
+```
+
+`lcat_vae_bench` 的 `VAE_BENCH_T` 是**潜空间**帧数：生产每段是 latent 24（= 93 个 RGB 帧）。
+用默认的 93 会得到 latent 93 → 369 帧，激活 4× 超内存，直接掉进主机 fallback（单段 >300 s），
+这个坑本身也是 §32.4 那个抖动问题的放大版。
+
+### 32.7 两个被证伪的假设：分配器和权重驻留都不是瓶颈
+
+在动手改之前，先用**隔离基准**把两个最像的原因排掉。新工具是
+`lcat_dit_full_test.exe <model> 48`（48 层、生产形状 `DIT_T=24 DIT_H=60 DIT_W=104`、
+`DIT_REPEAT=3`），单进程内反复跑同一次前向，不经过 WebUI、不跑 VAE。
+
+**假设 1：每层 2×613 MB 的 `cudaMalloc`/`cudaFree` 是「q/k/v 重排 34 ms/层」的真凶。**
+
+`LCAT_ALLOC_STAT=1` 的结果：
+
+```
+alloc-stat malloc 255.5 ms (664 calls)  free 747.4 ms (97 calls)
+           pool hit 16319 miss 664 recycle 16440  cap-free 97
+           idle 5533 MB live 7900 MB peak 13299 MB
+```
+
+3 次前向合计 malloc 0.26 s + free 0.75 s = **1.0 s/3 = 0.33 s/次前向**，而且 664 次分配里
+有 16319 次命中池。**分配器不是真凶，`dev_copy`/`dev_zero` 的搬运本身也不是**（1.84 GB/层
+按 D2D 带宽算不到 1 ms）。34 ms/层只能来自 `LCAT_DIT_FINE=1` 强制同步后吸进来的队列等待，
+即 §19/§21 那个「发射队列堵住」的老问题——**这个桶的归因不可信，不能拿来当靶子**。
+
+**假设 2：只有 24/48 层的 I8 权重常驻显存，剩下 24 层每次前向都要反量化。**
+
+`LCAT_DIT_WRESIDENT=<n>` 可以把驻留层数钉死，交替跑两轮（每轮两次，避开时钟爬坡）：
+
+| 轮次 | `WRESIDENT=24` | `WRESIDENT=48` |
+|---|---:|---:|
+| 1 | 20.65 s/次前向 | 19.07 s |
+| 2 | 19.03 s | 20.34 s |
+| **均值** | **19.84 s** | **19.70 s** |
+
+**差 0.7%，在噪声里。** 原因在代码里写着（`lcat_dit_full.c:859-873`）：驻留路径和流式路径
+**都要**每层每前向跑一遍 `lcat_cuda_convrot_dequantize_bf16_into`，驻留只是省掉了
+safetensors 的读和 H2D。所以「反量化税」不是省不掉的那 2.4 s，它本来就在两条路径上都交。
+
+顺带一个校准：这个隔离基准 48 层跑 **19.7 s/次前向**，而生产作业稳态是 **14.2 s**。
+差 39%，因为基准里没有 `LCAT_DIT_*` 那套 WebUI 侧调参，也没有音频块。
+**所以这个基准只适合做「同基准内 A/B」，绝对值不能和生产混用。**
+
+### 32.8 修正后的优先级
+
+把 §32.5 按今天的实测重排（`io` 和冷启动的实测值都上调了）：
+
+| # | 项 | 实测依据 | 省 | 工程量 |
+|---|---|---|---:|---|
+| 1 | VAE 全链设备常驻，主机不再物化整段激活 | 解码 161 s 里 `io` 111 s（段 0 29 + 段 1 82） | **~110 s** | 中 |
+| 2 | `vae_encode_prev` 83 s vs 隔离 18.6 s | 编码器本身只要 18.6 s，其余 64 s 在装载 + 去交织 | **~50 s** | 小 |
+| 3 | 消掉 DiT 每段重来的冷启动尾巴 | 486 s 里 240 s 是 setup + 首次前向 + 收敛尾巴 | **~150 s**（要先把尾巴归因清楚） | 大 |
+| 4 | `whisper_encode` 31 s | 原版同项约 4 s | ~25 s | 中 |
+| 5 | 手写 int8 W8A8 GEMM | 456 vs 160.5 TFLOPS | ~48 s | 大 |
+| 6 | sol 注意力 int8 MMA | 13.5 vs 43.7 ms/层 | ~20 s | 大 |
+
+第 1、2、4 项加起来 **~185 s**，都不需要新算术；第 3 项是最大的一块，但**归因还没做干净**——
+`LCAT_DIT_FINE` 的桶不可信（见 §32.7），要先把 `nsys`/CUDA event 级别的归因补上再动手，
+否则很容易像 §32.7 那两个假设一样白改。
+
+**这就是「原版能做、原生能不能做」的完整答案**：能，而且差距的绝大部分不在算术上；
+但**每一条都要先有可信的归因**，§32.7 已经用两个负面结果证明了「看起来最像的原因」有多容易错。

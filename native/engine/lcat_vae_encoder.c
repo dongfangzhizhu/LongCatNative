@@ -397,18 +397,38 @@ static int enc_norm_run(const float *x, const float *gamma, int channels,
                                  error, error_size);
 }
 
-static void silu_inplace(float *x, size_t n) {
-    double t0 = g_enc_prof ? enc_now_ms() : 0.0;
-    for (size_t i = 0; i < n; ++i) {
+/* M9k: these two ran single-threaded over multi-GB activations and together
+ * measured 11.2 s of vae_encode_prev's 30.5 s.  Both are pure per-element
+ * passes, so splitting them across cores is bit-exact. */
+typedef struct {
+    float *x;
+    const float *y;
+} enc_ew_bin;
+
+static void enc_silu_range(void *ctx, size_t begin, size_t end) {
+    float *x = ((const enc_ew_bin *)ctx)->x;
+    for (size_t i = begin; i < end; ++i) {
         float v = x[i];
         x[i] = v / (1.0f + expf(-v));
     }
+}
+
+static void enc_add_range(void *ctx, size_t begin, size_t end) {
+    const enc_ew_bin *b = (const enc_ew_bin *)ctx;
+    for (size_t i = begin; i < end; ++i) b->x[i] += b->y[i];
+}
+
+static void silu_inplace(float *x, size_t n) {
+    double t0 = g_enc_prof ? enc_now_ms() : 0.0;
+    enc_ew_bin b = { x, NULL };
+    lcat_vae_parallel_ew(n, enc_silu_range, &b);
     if (g_enc_prof) g_enc_ew_ms += enc_now_ms() - t0;
 }
 
 static void add_inplace(float *x, const float *y, size_t n) {
     double t0 = g_enc_prof ? enc_now_ms() : 0.0;
-    for (size_t i = 0; i < n; ++i) x[i] += y[i];
+    enc_ew_bin b = { x, y };
+    lcat_vae_parallel_ew(n, enc_add_range, &b);
     if (g_enc_prof) g_enc_ew_ms += enc_now_ms() - t0;
 }
 

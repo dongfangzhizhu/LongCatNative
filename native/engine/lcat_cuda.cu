@@ -3423,6 +3423,7 @@ int lcat_cuda_conv2d_nchw_host_dev_w(const float *x_host, int B, int I,
 
 /* defined below next to the VAE frame-copy helpers */
 static float *vae_stage_get(size_t elems);
+static int vae_bulk_copy(float *host, float *dev, size_t elems, int download);
 
 /* Host wrapper: upload the activation, run the device kernel, copy back.
  *
@@ -3450,34 +3451,12 @@ static int vae_conv3d_sgemm(const lcat_conv3d_desc *desc,
         goto cleanup;
     }
     {
-        float *st = vae_stage_get(in_elems);
-        if (st) {
-            memcpy(st, x, in_elems * sizeof(float));
-            if (!set_cuda_error("cudaMemcpy(vae conv3d in)",
-                    cudaMemcpy(dx, st, in_elems * sizeof(float),
-                               cudaMemcpyHostToDevice)))
-                goto cleanup;
-        } else if (!set_cuda_error("cudaMemcpy(vae conv3d in)",
-                       cudaMemcpy(dx, x, in_elems * sizeof(float),
-                                  cudaMemcpyHostToDevice))) {
-            goto cleanup;
-        }
+        if (!vae_bulk_copy((float *)x, dx, in_elems, 0)) goto cleanup;
     }
     if (!vae_conv3d_sgemm_dev(desc, in_t, in_h, in_w, dx, d_weight, d_bias,
                               dout, out_t, out_h, out_w)) goto cleanup;
     {
-        float *st = vae_stage_get(out_elems);
-        if (st) {
-            if (!set_cuda_error("cudaMemcpy(vae conv3d out)",
-                    cudaMemcpy(st, dout, out_elems * sizeof(float),
-                               cudaMemcpyDeviceToHost)))
-                goto cleanup;
-            memcpy(out, st, out_elems * sizeof(float));
-        } else if (!set_cuda_error("cudaMemcpy(vae conv3d out)",
-                       cudaMemcpy(out, dout, out_elems * sizeof(float),
-                                  cudaMemcpyDeviceToHost))) {
-            goto cleanup;
-        }
+        if (!vae_bulk_copy(out, dout, out_elems, 1)) goto cleanup;
     }
     ok = 1;
 cleanup:
@@ -3587,21 +3566,24 @@ int lcat_cuda_vae_rms_norm_f32(const float *x, const float *gamma,
     float *dx = NULL, *dg = NULL, *dout = NULL;
     int total = (int)pixels;
     int blocks = (total + 255) / 256;
-    if (!upload_array(x, xn, &dx)) goto fail;
+    /* M9k: the encoder calls this ~20x per 2-frame chunk, so the activation
+     * dominates: 306 MB each way at 480x832/96ch.  Route it through the same
+     * pinned staging as the conv path and take the buffers from the device
+     * pool instead of cudaMalloc/cudaFree per call. */
+    dx = (float *)lcat_cuda_dev_alloc_bytes(xn * sizeof(float));
+    if (!dx) goto fail;
+    if (!vae_bulk_copy((float *)x, dx, xn, 0)) goto fail;
     if (!upload_array(gamma, (size_t)channels, &dg)) goto fail;
-    LCAT_CUDA_CHECK(cudaMalloc((void **)&dout, xn * sizeof(float)));
+    dout = (float *)lcat_cuda_dev_alloc_bytes(xn * sizeof(float));
+    if (!dout) goto fail;
     lcat_vae_rms_norm_kernel<<<blocks, 256>>>(
         dx, dg, channels, pixels, eps, dout);
     if (!finish_kernel()) goto fail;
-    {
-        cudaError_t err = cudaMemcpy(out, dout, xn * sizeof(float),
-                                     cudaMemcpyDeviceToHost);
-        if (!set_cuda_error("cudaMemcpy(DeviceToHost)", err)) goto fail;
-    }
-    cudaFree(dx); cudaFree(dg); cudaFree(dout);
+    if (!vae_bulk_copy(out, dout, xn, 1)) goto fail;
+    lcat_cuda_dev_free(dx); cudaFree(dg); lcat_cuda_dev_free(dout);
     return 1;
 fail:
-    cudaFree(dx); cudaFree(dg); cudaFree(dout);
+    lcat_cuda_dev_free(dx); cudaFree(dg); lcat_cuda_dev_free(dout);
     return 0;
 }
 
@@ -3900,6 +3882,53 @@ static int vae_frames_staged(const float *hbuf, float *dbuf, int channels,
                 t_xfer, t_xfer > 0 ? mb / t_xfer / 1.048576 : 0.0);
     }
     return 1;
+}
+
+/* Bulk copy of a whole activation array between a pageable host buffer and the
+ * device, sliced through the bounded pinned staging buffer.
+ *
+ * The decoder's chunk transfers already stage this way, but the VAE encoder's
+ * conv path called cudaMemcpy straight on a multi-GB pageable array.  For
+ * pageable memory the driver stages 64 KB at a time and blocks per chunk, which
+ * measures ~3 GB/s here; vae_encode_prev moved ~84 GB that way and spent 28 s
+ * on it.  Slicing through pinned memory costs one host memcpy (8.5 GB/s) plus
+ * one DMA (21 GB/s) per slice, i.e. ~5.5 GB/s end to end, and still holds no
+ * more than LCAT_VAE_STAGE_MB of non-pageable memory.
+ *
+ * Bit-exact: this only changes how the bytes travel, not their order or value.
+ * Falls back to the plain cudaMemcpy when pinning is unavailable. */
+static int vae_bulk_copy(float *host, float *dev, size_t elems, int download) {
+    const size_t cap = vae_stage_cap_elems();
+    if (!host || !dev || !elems) return set_error_msg("vae_bulk_copy: bad args");
+    if (cap) {
+        const size_t slice = cap < elems ? cap : elems;
+        float *st = vae_stage_get(slice);
+        if (st) {
+            for (size_t off = 0; off < elems; off += slice) {
+                const size_t n = elems - off < slice ? elems - off : slice;
+                if (download) {
+                    if (!set_cuda_error("cudaMemcpy(vae bulk down)",
+                            cudaMemcpy(st, dev + off, n * sizeof(float),
+                                       cudaMemcpyDeviceToHost)))
+                        return 0;
+                    memcpy(host + off, st, n * sizeof(float));
+                } else {
+                    memcpy(st, host + off, n * sizeof(float));
+                    if (!set_cuda_error("cudaMemcpy(vae bulk up)",
+                            cudaMemcpy(dev + off, st, n * sizeof(float),
+                                       cudaMemcpyHostToDevice)))
+                        return 0;
+                }
+            }
+            return 1;
+        }
+    }
+    return set_cuda_error(download ? "cudaMemcpy(vae bulk down)"
+                                   : "cudaMemcpy(vae bulk up)",
+        cudaMemcpy(download ? (void *)host : (void *)dev,
+                   download ? (const void *)dev : (const void *)host,
+                   elems * sizeof(float),
+                   download ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice));
 }
 
 /* M8m: copy one chunk between a host [C,frames,H,W] tensor and a compact

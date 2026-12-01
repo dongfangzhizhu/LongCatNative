@@ -36,6 +36,15 @@ int lcat_vae_rms_norm_f32(const float *x, const float *gamma, int channels,
                           int frames, int height, int width, float eps,
                           float *out, char *error, size_t error_size);
 
+/* M9k: split a per-element pass over [0,n) across cores.
+ *
+ * `fn(ctx, begin, end)` must treat its range independently, i.e. no element may
+ * depend on a value another range writes; then the result is bit-identical to
+ * the sequential loop.  Thread count is LCAT_EW_THREADS (default 16) and the
+ * call stays single-threaded below 1M elements, where spawn cost dominates. */
+typedef void (*lcat_ew_fn)(void *ctx, size_t begin, size_t end);
+void lcat_vae_parallel_ew(size_t n, lcat_ew_fn fn, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

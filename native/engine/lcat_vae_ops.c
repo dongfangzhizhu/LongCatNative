@@ -3,11 +3,107 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 static int ops_fail(char *error, size_t error_size, const char *msg) {
     if (error && error_size) snprintf(error, error_size, "%s", msg);
     return 0;
+}
+
+/* M9k: the VAE encoder's elementwise passes are the largest single CPU cost in
+ * a job (host-ew 11.2 s + norm 5.4 s of vae_encode_prev's 30.5 s).  They are
+ * plain per-element loops over multi-GB activations, so they split perfectly
+ * across cores.  Ranges are disjoint and every element keeps its original
+ * arithmetic, so the result is bit-identical to the single-threaded loop. */
+#define LCAT_EW_MAX_THREADS 32
+/* The encoder's per-chunk passes are only ~800K elements (2 frames at 480x832),
+ * so a high cut-off would leave them single-threaded; 64K elements is still
+ * ~0.5 ms of work against a ~50 us spawn, i.e. worth splitting. */
+#define LCAT_EW_MIN_ELEMS (1u << 16)
+
+static int ew_threads(size_t n) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = 16;
+        const char *e = getenv("LCAT_EW_THREADS");
+        if (e && *e) { int w = atoi(e); if (w > 0) cached = w; }
+        if (cached > LCAT_EW_MAX_THREADS) cached = LCAT_EW_MAX_THREADS;
+    }
+    int t = cached;
+    if (n < LCAT_EW_MIN_ELEMS) return 1;
+    if ((size_t)t > n) t = (int)n;
+    return t;
+}
+
+typedef struct {
+    lcat_ew_fn fn;
+    void *ctx;
+    size_t begin, end;
+} ew_range;
+
+#ifdef _WIN32
+static DWORD WINAPI ew_worker(LPVOID arg) {
+    const ew_range *r = (const ew_range *)arg;
+    r->fn(r->ctx, r->begin, r->end);
+    return 0;
+}
+#else
+static void *ew_worker(void *arg) {
+    const ew_range *r = (const ew_range *)arg;
+    r->fn(r->ctx, r->begin, r->end);
+    return NULL;
+}
+#endif
+
+void lcat_vae_parallel_ew(size_t n, lcat_ew_fn fn, void *ctx) {
+    const int threads = fn ? ew_threads(n) : 1;
+    if (!fn || n == 0) return;
+    if (threads <= 1) { fn(ctx, 0, n); return; }
+    ew_range ranges[LCAT_EW_MAX_THREADS];
+#ifdef _WIN32
+    HANDLE handles[LCAT_EW_MAX_THREADS];
+#else
+    pthread_t handles[LCAT_EW_MAX_THREADS];
+#endif
+    const size_t step = n / (size_t)threads;
+    const size_t extra = n % (size_t)threads;
+    size_t at = 0;
+    int started = 0, failed = -1;
+    for (int i = 0; i < threads; ++i) {
+        const size_t count = step + ((size_t)i < extra ? 1u : 0u);
+        ranges[i].fn = fn;
+        ranges[i].ctx = ctx;
+        ranges[i].begin = at;
+        ranges[i].end = at + count;
+        at += count;
+#ifdef _WIN32
+        handles[i] = CreateThread(NULL, 0, ew_worker, &ranges[i], 0, NULL);
+        if (!handles[i]) { failed = i; break; }
+#else
+        if (pthread_create(&handles[i], NULL, ew_worker, &ranges[i]) != 0) {
+            failed = i;
+            break;
+        }
+#endif
+        ++started;
+    }
+    /* A failed spawn is not fatal: run whatever is left on this thread. */
+    if (failed >= 0) fn(ctx, ranges[failed].begin, n);
+    if (started > 0) {
+#ifdef _WIN32
+        WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
+        for (int i = 0; i < started; ++i) CloseHandle(handles[i]);
+#else
+        for (int i = 0; i < started; ++i) pthread_join(handles[i], NULL);
+#endif
+    }
 }
 
 void lcat_vae_conv3d_shape(const lcat_conv3d_desc *desc,
@@ -89,6 +185,34 @@ int lcat_vae_conv3d_f32(const lcat_conv3d_desc *desc,
     return 1;
 }
 
+typedef struct {
+    const float *x;
+    const float *gamma;
+    float *out;
+    size_t pixels;
+    int channels;
+    float channel_scale;
+    float eps;
+} rms_norm_ctx;
+
+static void rms_norm_range(void *ctx, size_t begin, size_t end) {
+    const rms_norm_ctx *n = (const rms_norm_ctx *)ctx;
+    for (size_t p = begin; p < end; ++p) {
+        float ss = 0.0f;
+        for (int c = 0; c < n->channels; ++c) {
+            float v = n->x[(size_t)c * n->pixels + p];
+            ss += v * v;
+        }
+        float norm = sqrtf(ss);
+        if (norm < n->eps) norm = n->eps;
+        float scale = n->channel_scale / norm;
+        for (int c = 0; c < n->channels; ++c) {
+            size_t i = (size_t)c * n->pixels + p;
+            n->out[i] = n->x[i] * scale * n->gamma[c];
+        }
+    }
+}
+
 int lcat_vae_rms_norm_f32(const float *x, const float *gamma, int channels,
                           int frames, int height, int width, float eps,
                           float *out, char *error, size_t error_size) {
@@ -98,20 +222,16 @@ int lcat_vae_rms_norm_f32(const float *x, const float *gamma, int channels,
     }
     const size_t plane = (size_t)height * (size_t)width;
     const size_t pixels = (size_t)frames * plane;
-    const float channel_scale = sqrtf((float)channels);
-    for (size_t p = 0; p < pixels; ++p) {
-        float ss = 0.0f;
-        for (int c = 0; c < channels; ++c) {
-            float v = x[(size_t)c * pixels + p];
-            ss += v * v;
-        }
-        float norm = sqrtf(ss);
-        if (norm < eps) norm = eps;
-        float scale = channel_scale / norm;
-        for (int c = 0; c < channels; ++c) {
-            size_t i = (size_t)c * pixels + p;
-            out[i] = x[i] * scale * gamma[c];
-        }
-    }
+    rms_norm_ctx ctx;
+    ctx.x = x;
+    ctx.gamma = gamma;
+    ctx.out = out;
+    ctx.pixels = pixels;
+    ctx.channels = channels;
+    ctx.channel_scale = sqrtf((float)channels);
+    ctx.eps = eps;
+    /* Splitting on `p` keeps each pixel's channel reduction sequential, so the
+     * floating-point result is unchanged. */
+    lcat_vae_parallel_ew(pixels, rms_norm_range, &ctx);
     return 1;
 }

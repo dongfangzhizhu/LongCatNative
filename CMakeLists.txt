@@ -374,6 +374,12 @@ target_link_libraries(lcat_vae_encoder_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_vae_encoder_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M9k VAE encode benchmark (real trim_image shape, timing only) ----------
+add_executable(lcat_enc_bench "${E}/native/tests/lcat_enc_bench.c")
+target_link_libraries(lcat_enc_bench PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_enc_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- M8c VAE decode benchmark (real latent shapes, timing only) -------------
 add_executable(lcat_vae_bench "${E}/native/tests/lcat_vae_bench.c")
 target_link_libraries(lcat_vae_bench PRIVATE lcat_engine lcatrt)

@@ -3002,6 +3002,91 @@ static int select_audio_frames(const lcat_f32_tensor *proj, int speakers,
     return 1;
 }
 
+/* M10c: the head's norm -> adaLN -> projection chain, entirely on the device.
+ *
+ * lcat_cuda_layernorm_f32 and lcat_cuda_affine_f32 each upload the whole
+ * [rows, dim] activation, launch one kernel and download it again, and
+ * linear_fwd uploads it a third time, so the head used to move ~3.1 GB of
+ * pageable PCIe to produce a [rows, 64] result.  Measured 589 ms of a 4700 ms
+ * 8-layer forward, i.e. ~9 s per 16-forward job for almost no arithmetic.
+ *
+ * The device primitives launch the same lcat_layernorm_kernel and
+ * lcat_affine_kernel with the same block shapes, and the projection goes
+ * through the same cublasGemmEx(CUDA_R_16BF, COMPUTE_32F) as
+ * lcat_cuda_matmul_bf16 followed by the same lcat_add_bias_kernel, so the
+ * result is bit-identical; only the transfers change (one upload in, one
+ * 9.6 MB download out).
+ *
+ * Returns 1 on success, 0 to let the caller run the host chain.  Any failure
+ * here is treated as "decline" rather than an error, so LCAT_DIT_HEAD=0 and a
+ * device without room both fall through to the reference path. */
+static int head_project_dev(const lcat_f32_tensor *x, const lcat_f32_tensor *mod,
+                            const lcat_f32_tensor *w, const lcat_f32_tensor *b,
+                            int64_t rows, lcat_f32_tensor *hout,
+                            char *error, size_t size) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("LCAT_DIT_HEAD");
+        enabled = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+    }
+    if (!enabled || !x || !x->data || !mod || !mod->data || !w || !w->data ||
+        !hout || rows <= 0) return 0;
+    if (!lcat_cuda_build_enabled() || !dit_dev_enabled()) return 0;
+    if (w->ndim != 2 || w->shape[0] != LCAT_DIT_DIM || w->shape[1] != 64) return 0;
+
+    const int64_t dim = LCAT_DIT_DIM, out_c = 64;
+    const size_t n = (size_t)rows * (size_t)dim;
+    float *d_x = lcat_cuda_dev_alloc(n);
+    float *d_n = lcat_cuda_dev_alloc(n);
+    float *d_a = lcat_cuda_dev_alloc(n);
+    float *d_s = lcat_cuda_dev_alloc((size_t)dim);
+    float *d_t = lcat_cuda_dev_alloc((size_t)dim);
+    float *d_b = (b && b->data) ? lcat_cuda_dev_alloc((size_t)out_c) : NULL;
+    float *d_o = lcat_cuda_dev_alloc((size_t)rows * (size_t)out_c);
+    void *d_wb = NULL;      /* bf16 [dim, out_c], same layout matmul_bf16 casts */
+    void *d_cast = NULL;    /* bf16 [rows, dim] scratch for the activation */
+    int ok = d_x && d_n && d_a && d_s && d_t && d_o && (!b || !b->data || d_b);
+    if (ok)
+        ok = lcat_cuda_dev_upload_bytes(d_x, x->data, n * sizeof(float)) &&
+             /* affine scale lives in the second half of modulation(e) */
+             lcat_cuda_dev_upload_bytes(d_s, mod->data + dim,
+                                        (size_t)dim * sizeof(float)) &&
+             lcat_cuda_dev_upload_bytes(d_t, mod->data,
+                                        (size_t)dim * sizeof(float)) &&
+             lcat_cuda_dev_layernorm_eps(d_x, NULL, NULL, rows, dim,
+                                         LCAT_DIT_EPS, d_n) &&
+             lcat_cuda_dev_affine(d_n, d_s, d_t, (int64_t)n, dim, d_a);
+    if (ok) {
+        d_wb = lcat_cuda_dev_weight_bf16(w->data, dim, out_c);
+        d_cast = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)dim *
+                                           sizeof(uint16_t));
+        ok = d_wb && d_cast;
+    }
+    if (ok && d_b)
+        ok = lcat_cuda_dev_upload_bytes(d_b, b->data,
+                                        (size_t)out_c * sizeof(float));
+    if (ok)
+        ok = lcat_cuda_dev_linear_wbf16(d_a, rows, dim, d_wb, out_c, d_b, d_o,
+                                        d_cast);
+    if (ok) {
+        memset(hout, 0, sizeof(*hout));
+        hout->ndim = 2;
+        hout->shape[0] = rows;
+        hout->shape[1] = out_c;
+        hout->data = (float *)malloc((size_t)rows * (size_t)out_c * sizeof(float));
+        ok = hout->data &&
+             lcat_cuda_dev_download(hout->data, d_o, (size_t)rows * (size_t)out_c);
+        if (!ok) lcat_f32_free(hout);
+    }
+    lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_n); lcat_cuda_dev_free(d_a);
+    lcat_cuda_dev_free(d_s); lcat_cuda_dev_free(d_t); lcat_cuda_dev_free(d_b);
+    lcat_cuda_dev_free(d_o);
+    lcat_cuda_dev_free((float *)d_wb);
+    lcat_cuda_dev_free((float *)d_cast);
+    (void)error; (void)size;
+    return ok;
+}
+
 int lcat_dit_forward(const char *model_path,
                      const lcat_f32_tensor *x,
                      float timestep,
@@ -3555,12 +3640,17 @@ int lcat_dit_forward(const char *model_path,
     }
     if (!linear_fwd(&hes, &hmw, &hmb, &hmod, error, error_size, "head.modulation")) goto cleanup;
     if (hmod.shape[1] != 2 * LCAT_DIT_DIM) { failf(error, error_size, "head modulation shape"); goto cleanup; }
-    if (!lcat_cuda_layernorm_f32(&x_noise, NULL, NULL, LCAT_DIT_EPS, &hnorm) ||
-        !lcat_cuda_affine_f32(&hnorm, hmod.data + LCAT_DIT_DIM, hmod.data, &hada)) {
-        failf(error, error_size, "head norm/adaLN: %s", lcat_cuda_last_error()); goto cleanup;
-    }
     if (!load_linear(hp, "head.head.weight", &hmw, &hmb, error, error_size)) goto cleanup;
-    if (!linear_fwd(&hada, &hmw, &hmb, &hout, error, error_size, "head.head")) goto cleanup;
+    if (!head_project_dev(&x_noise, &hmod, &hmw, &hmb, noise_len, &hout,
+                          error, error_size)) {
+        /* host fallback: also the LCAT_DIT_HEAD=0 A/B path */
+        if (!lcat_cuda_layernorm_f32(&x_noise, NULL, NULL, LCAT_DIT_EPS, &hnorm) ||
+            !lcat_cuda_affine_f32(&hnorm, hmod.data + LCAT_DIT_DIM, hmod.data, &hada)) {
+            failf(error, error_size, "head norm/adaLN: %s", lcat_cuda_last_error()); goto cleanup;
+        }
+        if (!linear_fwd(&hada, &hmw, &hmb, &hout, error, error_size, "head.head"))
+            goto cleanup;
+    }
     dump_dit("head_out", &hout);
     if (hout.shape[1] != 64) { failf(error, error_size, "head output shape"); goto cleanup; }
 

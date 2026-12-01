@@ -63,6 +63,12 @@ static double g_dit_cond_ms = 0.0;
 static double g_dit_norm_ms = 0.0;
 static double g_dit_kv_ms = 0.0;
 static double g_dit_audio_ms = 0.0;
+/* M11b: the projection half of the self-attention chain (norm, cast, QKV, O).
+ * g_dit_attn_ms was only ever incremented by the host path, so the device
+ * chain's attention cost had never been measured at all. */
+static double g_dit_proj_ms = 0.0;
+static double g_dit_qkv_ms = 0.0;    /* norm + cast + the three QKV GEMMs */
+static double g_dit_rms_ms = 0.0;    /* q/k rmsnorm + RoPE */
 
 static int dit_dev_enabled(void);    /* defined below the weight-pool helpers */
 
@@ -1914,6 +1920,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     int ok = 0;
     int own_x = 1;   /* M8s: borrow the incoming activation when handed one */
     int free_x = 1;  /* cleared when the result is handed to the next chain */
+    double t_proj0 = g_dit_fine ? dit_now_ms() : 0.0;
 
     /* take ownership of the handed-off activation: the caller's slot is
      * cleared so a later keep=0 free cannot double-release it */
@@ -1988,6 +1995,16 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
          lcat_cuda_dev_gemm_bf16(scratch, rows, D, wq, D, d_qb, d_q) &&
          lcat_cuda_dev_gemm_bf16(scratch, rows, D, wk, D, d_kb, d_k) &&
          lcat_cuda_dev_gemm_bf16(scratch, rows, D, wv, D, d_vb, d_v);
+    /* M11b: the profiler's `attn` counter only ever fired in the host path,
+     * so every "attention is cheap" conclusion drawn from it was unfounded.
+     * Split the device chain into projection / attention / o-projection here. */
+    if (g_dit_fine) {
+        /* every device GEMM here is async; without a sync the timestamp only
+         * measures launches and the *next* bucket inherits the real work */
+        lcat_cuda_dev_sync();
+        g_dit_qkv_ms += dit_now_ms() - t_proj0;
+        t_proj0 = dit_now_ms();
+    }
     /* M8f: add the bypass LoRA deltas to q/k/v on the device before rmsnorm
      * and RoPE, matching the host path's linear_lora_fwd ordering. */
     if (ok && lora && lora->active >= 0) {
@@ -2002,6 +2019,11 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         ok = lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
              lcat_cuda_dev_rmsnorm(d_k, d_knw, rows * H, HD, d_k) &&
              lcat_cuda_dev_apply_rope(d_q, d_k, d_cos, d_sin, rows, D, 1);
+    if (g_dit_fine) {
+        lcat_cuda_dev_sync();
+        g_dit_rms_ms += dit_now_ms() - t_proj0;
+        t_proj0 = dit_now_ms();
+    }
     if (!ok) { failf(error, size, "self dev qkv: %s", lcat_cuda_last_error()); goto done; }
     /* K/V for the attention are [cond | noise]; the cond half is the cached
      * post-RoPE K/V, uploaded as-is, the noise half is copied on device. */
@@ -2085,7 +2107,16 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         ok = lcat_cuda_attention_tc_dev(d_q, d_kall, d_vall, rows, total_kv, H, HD,
                                         0, d_att);
     }
+    if (g_dit_fine) {
+        lcat_cuda_dev_sync();
+        g_dit_attn_ms += dit_now_ms() - t_proj0;
+        t_proj0 = dit_now_ms();
+    }
     ok = ok && lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_ob, d_o, scratch);
+    if (g_dit_fine) {
+        lcat_cuda_dev_sync();
+        g_dit_proj_ms += dit_now_ms() - t_proj0;
+    }
     /* M8f: the o-projection delta is applied to the attention output. */
     if (ok && lora && lora->active >= 0)
         ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_O,
@@ -3578,6 +3609,7 @@ int lcat_dit_forward(const char *model_path,
         double l0 = g_dit_load_ms;
         double w0 = g_dit_wdeq_ms;
         double a0 = g_dit_attn_ms;
+        double pj0 = g_dit_proj_ms, qv0 = g_dit_qkv_ms, rm0 = g_dit_rms_ms;
         double s0 = g_dit_self_ms, c0 = g_dit_cross_ms, f0 = g_dit_ffn_ms;
         double mo0 = g_dit_mod_ms, co0 = g_dit_cond_ms, no0 = g_dit_norm_ms;
         double kv0 = g_dit_kv_ms, au0 = g_dit_audio_ms;
@@ -3604,12 +3636,18 @@ int lcat_dit_forward(const char *model_path,
             double total = dit_now_ms() - lt0;
             double load = (g_dit_load_ms - l0) + (g_dit_wdeq_ms - w0);
             double attn = g_dit_attn_ms - a0;
+            double projm = g_dit_proj_ms - pj0;
+            double qkvm = g_dit_qkv_ms - qv0, rmsm = g_dit_rms_ms - rm0;
             double selfm = g_dit_self_ms - s0, crossm = g_dit_cross_ms - c0;
             double ffnm = g_dit_ffn_ms - f0;
             double modm = g_dit_mod_ms - mo0, condm = g_dit_cond_ms - co0;
             double normm = g_dit_norm_ms - no0, kvm = g_dit_kv_ms - kv0;
             double audiom = g_dit_audio_ms - au0;
-            double other = total - load - attn - selfm - crossm - ffnm -
+            /* `attn` is a sub-bucket of `self` (the device self-attention
+             * chain), so subtracting it here double-counted it and drove
+             * `other` negative on every layer.  It is reported alongside
+             * `self`, not instead of it. */
+            double other = total - load - selfm - crossm - ffnm -
                            modm - condm - normm - kvm - audiom;
             fprintf(stderr,
                     "dit-prof layer %2d  total %9.1f ms  weights %9.1f ms  "
@@ -3621,11 +3659,14 @@ int lcat_dit_forward(const char *model_path,
                         "          self %8.1f  cross %8.1f  ffn %8.1f  "
                         "audio %8.1f  cond %8.1f\n"
                         "          mod  %8.1f  norm %8.1f  kv %8.1f  other %8.1f"
-                        "  rows %d+%d  pool %llu/%llu MB\n",
+                        "  rows %d+%d  pool %llu/%llu MB\n"
+                        "          self split: qkv %8.1f  rms+rope %8.1f  "
+                        "oproj %8.1f  attn %8.1f\n",
                         selfm, crossm, ffnm, audiom, condm,
                         modm, normm, kvm, other, noise_len, cond_len,
                         (unsigned long long)(lcat_cuda_pool_live_bytes() >> 20),
-                        (unsigned long long)(lcat_cuda_pool_sampling_peak() >> 20));
+                        (unsigned long long)(lcat_cuda_pool_sampling_peak() >> 20),
+                        qkvm, rmsm, projm, attn);
                 lcat_cuda_xfer_stat_dump("layer");
             }
             fflush(stderr);

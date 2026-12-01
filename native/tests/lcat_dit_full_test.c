@@ -83,6 +83,33 @@ int main(int argc, char **argv) {
     opts.num_layers = layers;
     opts.ffn_chunk = 8192;
 
+    /* M11b: the production path (lcatrt.c, mode "sol") enables block-sparse
+     * Sol-Attn, but this harness never did -- every "attention is cheap"
+     * reading taken here was dense attention.  Mirror the production defaults
+     * so DIT_SOL=1 measures what a real job pays. */
+    lcat_sol_attn_options sol_opts;
+    memset(&sol_opts, 0, sizeof(sol_opts));
+    {
+        const char *e = getenv("DIT_SOL");
+        if (e && *e && *e != '0') {
+            lcat_sol_attn_defaults(&sol_opts);
+            sol_opts.enabled = 1;
+            sol_opts.tau = 1.3f;
+            sol_opts.token_aug = 256;
+            sol_opts.min_tokens = 12288;
+            sol_opts.dense_blocks = (1ull << 0) | (1ull << 1) |
+                                    (1ull << 46) | (1ull << 47);
+            /* production maps start_percent 0.15 .. end_percent 1.0 through
+             * the sampler's sigma schedule; this harness runs a single fixed
+             * sigma, so leave the window open (negative = unbounded) */
+            sol_opts.sigma_start = -1.0f;
+            sol_opts.sigma_end = -1.0f;
+            opts.sol_attn = &sol_opts;
+            printf("  sol_attn: tau %.2f token_aug %d min_tokens %d\n",
+                   sol_opts.tau, sol_opts.token_aug, sol_opts.min_tokens);
+        }
+    }
+
     /* M8f: optional bypass LoRA so the device-resident chains can be timed
      * with an active adapter (the real sampling default).  DIT_LORA=dmd|opsd. */
     lcat_lora_ctx lora_ctx;

@@ -2405,3 +2405,70 @@ safetensors 的读和 H2D。所以「反量化税」不是省不掉的那 2.4 s�
 
 **这就是「原版能做、原生能不能做」的完整答案**：能，而且差距的绝大部分不在算术上；
 但**每一条都要先有可信的归因**，§32.7 已经用两个负面结果证明了「看起来最像的原因」有多容易错。
+
+---
+
+## 33. M9n/M9o：两处「胶水」改动，端到端 446 → 410 s（v3.8，2026-12-01）
+
+按 §32.8「先修胶水」的顺序做了两项，都走 `perf/*` 分支 + 数值门禁 + A/B 后合并 master。
+
+### 33.1 M9n：Whisper log-mel 按帧并行
+
+`compute_mel` 的 400 点 DFT（3000 帧 × 201 bin × 400 点 ≈ 2.41e8 乘加）和 mel 滤波器组
+（7.7e7 乘加）都是单线程、按帧独立。抽出按 `[t0,t1)` 执行的 worker，用
+`CreateThread`/`pthread` 切帧；每帧内部累加顺序不变，因此**逐位一致**。
+
+- mel.bin 的 md5：master / 单线程 / 8 线程三者都是 `a3e33e36afc536cee08d367ae78d58cd`。
+- 单次 mel：127–131 ms → 22–25 ms（DFT，5.6×），38–39 ms → 8–9 ms（滤波器组，4.3×）。
+- **但整作业只省 <1 s**：§32.8 把 `whisper_encode` 的 31 s 记在 mel 上是误判，
+  大头在 32 层 transformer。要啃这 25 s 得做权重常驻 + device_b，单独一轮。
+- 开关：`LCAT_WHISPER_MEL_THREADS=1` 回退串行；`LCAT_WHISPER_PROF=1` 打印分项。
+
+### 33.2 M9o：up2 → up3 → head 设备直连
+
+up2 输出的 `[96,93,480,832]`（14.3 GB f32）此前落到可分页主机内存再上传，正是 §32.4
+的 `io` 大头。用现成的 `vae_stage_sink` 把每个 chunk 直接喂给已打开的 up3 设备阶段；
+`up_dev_resblocks` 本来就有 D2D chain copy，算术未动。
+
+**同 step 下逐位一致**：step=6 两路径 fnv 都是 `1d0ca7298d8ad0ed`，
+step=8 都是 `e5a56b0bd8e54765`。
+
+**踩到一个新的悬崖**：两个阶段的 scratch 同时驻留时 step=8 的单段解码从 27 s 涨到
+**135 s**（负结果，已记录）。因此链式默认把 step 从 8 降到 6；显式设
+`LCAT_VAE_STREAM_STEP` 仍优先。默认 step 8→6 不是逐位一致：裸解码输出 PSNR
+**67.6 dB**、max abs 0.0203，远优于门禁。
+
+| 配置 | 单段解码 |
+|---|---:|
+| 旧路径默认 step=8 | 27.1 / 28.6 / 30.5 s |
+| 串联默认 step=6 | 20.1 / 21.1 / 21.4 s |
+| 同 step=6 旧 / 新 | 30.8 / 20.1 s（1.53×） |
+
+`LCAT_VAE_CHAIN_UP23=0` 回退旧路径。
+
+### 33.3 端到端与画质门禁
+
+同一二进制、同一台机器，只用环境变量关掉两项优化：
+
+| 阶段 | 开 | 关 |
+|---|---:|---:|
+| `vae_decode_done` 段 0 | 21 s | 45 s |
+| `vae_decode_done` 段 1 | 21 s | 44 s |
+| **整作业** | **410.2 s** | **446.5 s** |
+
+省 36.3 s（1.089×）。两项优化加起来相对原版 104.6 s 仍是 3.9×——**离对齐还差得远**。
+画质：输出规格一致；对 ComfyUI 参考的 PSNR 开 16.6689 / 关 16.6770 dB，
+**差 0.008 dB**，通过 ≤1 dB 门禁。五项数值门禁（ops/cuda/l1/dit_align/whisper）全绿。
+
+### 33.4 下一步（按 §32.8 重排）
+
+已验证「胶水」里容易做的两项；剩下的都不再是小改动：
+
+1. DiT 冷启动尾巴 ~150 s——`LCAT_DIT_FINE` 桶不可信，必须先做 CUDA event/nsys 归因；
+2. `sample_segment` 两段 309 s——稳态前向 14 s/次是真实算力，靠 int8 才有 2.6–3.2×；
+3. whisper transformer ~25 s——权重常驻 + device_b；
+4. VAE up1 的 t_up 主机聚合——chunk 契约不对齐，需要单独一轮。
+
+实验记录：`bench/experiments/whisper-mel-threads/`、`bench/experiments/vae-chain-up23/`、
+`bench/experiments/m9o-combined/`、`bench/experiments/m9o-ab-off/`。
+

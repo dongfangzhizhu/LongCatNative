@@ -538,14 +538,30 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
              * collapse was the pre-M9o activation working set, which the device
              * handoff and the fused head have since removed.
              *
-             * So the ceiling goes to 90%, which on this card keeps all 48
-             * layers.  The free-VRAM test below still gates it, and
-             * LCAT_DIT_WRES_PCT keeps the old value reachable, so a smaller
-             * card or a busier one degrades to fewer layers instead of paging.
-             * The win is the avoided I8 H2D: 24 layers x 270 MB per forward. */
+             * M11e: that A/B was taken at 35880+1560 tokens, a shape whose
+             * whole live set fits in either configuration -- so it measured
+             * the win without ever exercising the cliff.  On the production
+             * 480x832 x 125-frame job (49920 tokens) the same raise is a
+             * disaster, measured end to end on an idle card:
+             *
+             *   LCAT_DIT_WRES_PCT   layers   peak VRAM   total
+             *   50                  17       23718 MB    362.0 s
+             *   60                  20       23718 MB    364.1 s
+             *   75                  31       24112 MB    401.1 s
+             *   90                  45       24058 MB    >1500 s (paged)
+             *
+             * The non-weight working set is ~17.4 GB on this shape, so the
+             * I8 residency budget is what is left over: 50-60% is the whole
+             * usable range and 75% already costs 37 s.  At 90% the job pins
+             * VRAM at 98% and the driver starts paging to system memory --
+             * 100% SM utilisation at 100 W, which is the signature.
+             *
+             * So the ceiling goes back to 60%, which is where M1/A3 put it
+             * after the same observation.  The M10d reasoning was sound for
+             * the shape it was measured on and wrong for the shipped one. */
             uint64_t ceiling = 0;
             {
-                double frac = 0.90;
+                double frac = 0.60;
                 const char *fe = getenv("LCAT_DIT_WRES_PCT");
                 if (fe && *fe) {
                     long v = strtol(fe, NULL, 10);

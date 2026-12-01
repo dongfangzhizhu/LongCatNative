@@ -120,6 +120,70 @@ static int run_shape(int m, int k, int n, int verify, int reps) {
            1000.0 * tflop / t_cublas);
     printf("  mma.sync int8: %8.2f ms  %7.1f TOPS   (%.2fx cuBLAS)\n", t_mma,
            1000.0 * tflop / t_mma, t_cublas / t_mma);
+
+    /* M11h: the GEMM is only part of a linear layer.  The DiT profile showed
+     * qkv at 42 ms/layer against 13 ms of GEMM, so the rotate+quantise and the
+     * int32->f32 rescale have to be measured on their own before anything is
+     * blamed on the kernel. */
+    {
+        /* host staging: d_x / d_ws are device pointers, so they can only be
+         * filled through an upload (writing them from here segfaults). */
+        float *h_x = (float *)malloc((size_t)m * k * 4);
+        float *h_ws = (float *)malloc((size_t)n * 4);
+        float *d_x = lcat_cuda_dev_alloc((size_t)m * k);
+        int8_t *d_q = (int8_t *)lcat_cuda_dev_alloc_bytes((size_t)m * k);
+        float *d_xs = lcat_cuda_dev_alloc((size_t)m);
+        float *d_ws = lcat_cuda_dev_alloc((size_t)n);
+        float *d_out = lcat_cuda_dev_alloc((size_t)m * n);
+        if (h_x && h_ws && d_x && d_q && d_xs && d_ws && d_out) {
+            for (size_t i = 0; i < (size_t)m * k; ++i) h_x[i] = 0.01f;
+            for (size_t i = 0; i < (size_t)n; ++i) h_ws[i] = 0.001f;
+            if (!lcat_cuda_dev_upload(d_x, h_x, (size_t)m * k) ||
+                !lcat_cuda_dev_upload(d_ws, h_ws, (size_t)n)) {
+                printf("upload failed: %s\n", lcat_cuda_last_error());
+            } else {
+                double t_rq, t_sc, t_all;
+                t0 = now_ms();
+                for (int r = 0; r < reps; ++r)
+                    if (!lcat_cuda_dev_rotquant(d_x, m, k, d_q, d_xs)) goto skip;
+                lcat_cuda_dev_sync();
+                t_rq = (now_ms() - t0) / reps;
+
+                t0 = now_ms();
+                for (int r = 0; r < reps; ++r)
+                    if (!lcat_cuda_dev_scale_i32(d_c2, d_xs, d_ws, NULL, m, n,
+                                                 d_out)) goto skip;
+                lcat_cuda_dev_sync();
+                t_sc = (now_ms() - t0) / reps;
+
+                /* end-to-end, which is what the forward actually calls */
+                t0 = now_ms();
+                for (int r = 0; r < reps; ++r)
+                    if (!lcat_cuda_dev_linear_i8_mma(d_x, m, k, d_b, d_ws, n,
+                                                     NULL, d_q, d_xs, d_c2, d_out))
+                        goto skip;
+                lcat_cuda_dev_sync();
+                t_all = (now_ms() - t0) / reps;
+
+                /* rotquant touches m*k floats (read 4B) + m*k int8 (write 1B) */
+                printf("  rotquant     : %8.2f ms  (%.1f GB/s effective)\n", t_rq,
+                       t_rq > 0 ? (double)((size_t)m * k * 5) / (t_rq * 1e6) : 0.0);
+                /* scale reads m*n int32 + writes m*n f32 */
+                printf("  scale_i32    : %8.2f ms  (%.1f GB/s effective)\n", t_sc,
+                       t_sc > 0 ? (double)((size_t)m * n * 8) / (t_sc * 1e6) : 0.0);
+                printf("  rq+gemm+scale: %8.2f ms   (sum of parts %.2f)\n", t_all,
+                       t_rq + t_mma + t_sc);
+                printf("  overhead     : %8.2f ms   (%.0f%% of the layer)\n",
+                       t_all - (t_rq + t_mma + t_sc),
+                       100.0 * (t_all - (t_rq + t_mma + t_sc)) / t_all);
+            }
+        }
+    skip:
+        free(h_x); free(h_ws);
+        lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_q);
+        lcat_cuda_dev_free(d_xs); lcat_cuda_dev_free(d_ws);
+        lcat_cuda_dev_free(d_out);
+    }
     ok = 1;
 
 done:

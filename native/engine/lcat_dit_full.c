@@ -71,6 +71,14 @@ static double g_dit_qkv_ms = 0.0;    /* norm + cast + the three QKV GEMMs */
 static double g_dit_rms_ms = 0.0;    /* q/k rmsnorm + RoPE */
 
 static int dit_dev_enabled(void);    /* defined below the weight-pool helpers */
+static int dit_i8_enabled(void);     /* M11h: W8A8 path, defined with the chains */
+static int dev_act_prep(const float *x, int64_t rows, int64_t k, void *scratch,
+                        float *xs);
+static int dev_linear_prepped(void *scratch, int64_t rows, int64_t k,
+                              void *w_bf16, const void *w_i8,
+                              const float *w_scale, int64_t n,
+                              const float *bias, float *xs, void *acc,
+                              float *out);
 
 static double dit_now_ms(void) {
 #ifdef _WIN32
@@ -206,6 +214,12 @@ done:
     return ok;
 }
 
+enum {
+    LCAT_DIT_DEVW_BASE  = 11,
+    LCAT_DIT_DEVW_AUDIO = 4,
+    LCAT_DIT_DEVW_COUNT = LCAT_DIT_DEVW_BASE + LCAT_DIT_DEVW_AUDIO
+};
+
 /* M8j: the 11 big ConvRot matrices consumed by the three device-resident
  * chains (self q/k/v/o, cross q/k/v/o, ffn w1/w2/w3).  The M8j path built them
  * once per layer and freed them before the next block; M8k keeps the same
@@ -213,19 +227,20 @@ done:
  *
  * M10: four more slots hold the audio block's ConvRot matrices.  They are only
  * filled when the forward actually has audio conditioning, so the video-only
- * path keeps paying for 11. */
+ * path keeps paying for 11.
+ *
+ * M11h: with the int8 GEMM path active the bf16 slots above are left NULL and
+ * these two arrays carry the raw ConvRot payload plus its per-output-channel
+ * scales, in the same lcat_devw_names order.  The chains pick whichever pair
+ * is filled, so one binary can A/B the two paths. */
 typedef struct {
     void *sq, *sk, *sv, *so;
     void *cq, *ck, *cv, *co;
     void *w1, *w2, *w3;
     void *aq, *akv, *ap, *am;
+    void *i8[LCAT_DIT_DEVW_COUNT];
+    float *sc[LCAT_DIT_DEVW_COUNT];
 } lcat_dev_weights;
-
-enum {
-    LCAT_DIT_DEVW_BASE  = 11,
-    LCAT_DIT_DEVW_AUDIO = 4,
-    LCAT_DIT_DEVW_COUNT = LCAT_DIT_DEVW_BASE + LCAT_DIT_DEVW_AUDIO
-};
 static const char *const lcat_devw_names[LCAT_DIT_DEVW_COUNT] = {
     "self_attn.q.weight", "self_attn.k.weight",
     "self_attn.v.weight", "self_attn.o.weight",
@@ -385,6 +400,76 @@ done:
     return ok;
 }
 
+/* M11h: the streaming counterpart of the resident int8 borrow.  Only the H2D
+ * remains -- no butterfly, and half the bytes of the bf16 path (the payload
+ * stays int8 because that is what the mma kernel consumes). */
+static int load_dev_weight_i8_into(const lcat_st_header *h, const char *name,
+                                   void *d_q, float *d_sc,
+                                   char *error, size_t size) {
+    char local[512];
+    double t0 = g_dit_prof ? dit_now_ms() : 0.0;
+    const lcat_st_tensor *t = lcat_st_find(h, name);
+    if (!t || t->dtype != LCAT_T_DTYPE_I8 || t->ndim != 2) {
+        failf(error, size, "%s: int8 weight expected", name);
+        return 0;
+    }
+    char sname[512];
+    size_t nl = strlen(name);
+    if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+    snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+
+    const void *qp = NULL, *scp = NULL;
+    uint8_t *q_alloc = NULL, *sc_alloc = NULL;
+    size_t qn = 0, sn = 0;
+    int ok = lcat_st_tensor_ptr(h, name, &qp, &qn) &&
+             lcat_st_tensor_ptr(h, sname, &scp, &sn);
+    if (!ok) {
+        ok = lcat_st_read_bytes(h, name, &q_alloc, &qn, local, sizeof(local)) &&
+             lcat_st_read_bytes(h, sname, &sc_alloc, &sn, local, sizeof(local));
+        qp = q_alloc; scp = sc_alloc;
+    }
+    if (ok)
+        ok = lcat_cuda_dev_upload_bytes(d_q, qp, qn) &&
+             lcat_cuda_dev_upload_bytes(d_sc, scp, sn);
+    if (!ok)
+        failf(error, size, "%s: int8 staging: %s", name, lcat_cuda_last_error());
+    free(q_alloc); free(sc_alloc);
+    if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
+    return ok;
+}
+
+/* Per-row activation scales for the W8A8 path: one float per token, so at the
+ * production shape this is 200 KB.  Shared by every chain and grown on demand;
+ * freed with the weight pool. */
+static float *g_dev_xs = NULL;
+static int64_t g_dev_xs_cap = 0;
+
+static float *dev_xs(int64_t rows) {
+    if (rows > g_dev_xs_cap) {
+        if (g_dev_xs) lcat_cuda_dev_free(g_dev_xs);
+        g_dev_xs = lcat_cuda_dev_alloc((size_t)rows);
+        g_dev_xs_cap = g_dev_xs ? rows : 0;
+        if (!g_dev_xs) return NULL;
+    }
+    return g_dev_xs;
+}
+
+/* x (f32) times one ConvRot matrix, whichever path is live.  `acc` is the
+ * caller's output buffer: lcat_cuda_dev_scale_i32 is elementwise, so the int32
+ * accumulator can alias the f32 result and no extra m*n buffer is needed. */
+static int dev_linear(const float *x, int64_t rows, int64_t k,
+                      void *w_bf16, const void *w_i8, const float *w_scale,
+                      int64_t n, const float *bias, float *out, void *scratch) {
+    if (w_i8 && w_scale && dit_i8_enabled()) {
+        float *xs = dev_xs(rows);
+        if (!xs) return 0;
+        return dev_act_prep(x, rows, k, scratch, xs) &&
+               dev_linear_prepped(scratch, rows, k, NULL, w_i8, w_scale, n,
+                                  bias, xs, out, out);
+    }
+    return lcat_cuda_dev_linear_wbf16(x, rows, k, w_bf16, n, bias, out, scratch);
+}
+
 /* M8j: build all 11 big matrices into freshly allocated device buffers.  M10
  * adds the audio block's four when the forward has audio conditioning. */
 static int dev_weights_load(const lcat_st_header *h, int layer, int want_audio,
@@ -430,6 +515,11 @@ typedef struct {
     float *d_sc;
     size_t q_cap, sc_cap;
     lcat_dev_weights weights;
+    /* M11h: per-matrix int8 residency for the W8A8 path.  Filled instead of
+     * the bf16 slots above, so it costs half the VRAM and skips the butterfly
+     * dequant entirely. */
+    void *qi[LCAT_DIT_DEVW_COUNT];
+    float *qsc[LCAT_DIT_DEVW_COUNT];
     lcat_dev_resident resident;
     /* M8t: host-side bf16 cache of blocks.N.modulation.1.weight, already in the
      * GEMM's [512, 6*dim] layout.  The matrix is 50 MB of F32 per block and the
@@ -683,6 +773,7 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
 
     const int count = want_audio ? LCAT_DIT_DEVW_COUNT : LCAT_DIT_DEVW_BASE;
     uint64_t max_elems[LCAT_DIT_DEVW_COUNT] = {0};
+    uint64_t max_rows[LCAT_DIT_DEVW_COUNT] = {0};
     size_t max_q = 0, max_sc = 0;
     for (int layer = 0; layer < num_layers; ++layer) {
         char prefix[64], name[256], sname[512];
@@ -708,6 +799,7 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
             size_t qb = (size_t)elems * lcat_st_dtype_size(t->dtype);
             size_t sb = (size_t)lcat_st_elements(st) * lcat_st_dtype_size(st->dtype);
             if (elems > max_elems[i]) max_elems[i] = elems;
+            if (t->shape[0] > max_rows[i]) max_rows[i] = t->shape[0];
             if (qb > max_q) max_q = qb;
             if (sb > max_sc) max_sc = sb;
         }
@@ -726,6 +818,15 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
     void **slots[LCAT_DIT_DEVW_COUNT];
     dev_weights_slots(&p->weights, slots);
     for (int i = 0; i < count; ++i) {
+        if (dit_i8_enabled() && i < LCAT_DIT_DEVW_BASE) {
+            /* Half the bytes of the bf16 slot and no dequant pass later.  The
+             * four audio matrices keep their bf16 slots: that chain is not on
+             * the W8A8 path yet, and 4/15 of a layer is cheap to leave. */
+            p->qi[i] = lcat_cuda_dev_alloc_bytes((size_t)max_elems[i]);
+            p->qsc[i] = lcat_cuda_dev_alloc((int64_t)max_rows[i]);
+            if (!p->qi[i] || !p->qsc[i]) goto fail;
+            continue;
+        }
         size_t bytes = (size_t)max_elems[i] * 2;  /* bf16 output */
         if (!bytes) goto fail;
         *slots[i] = lcat_cuda_dev_alloc_bytes(bytes);
@@ -888,11 +989,23 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
             *slots[i] = NULL;
     }
     if (pool->resident.ready && layer >= 0 && layer < pool->resident.count) {
+        /* M11h: the resident payload is already int8, so the W8A8 path just
+         * borrows it -- no dequant pass at all. */
+        if (dit_i8_enabled()) {
+            const lcat_dev_res_layer *r = &pool->resident.layers[layer];
+            const int nb = count < LCAT_DIT_DEVW_BASE ? count : LCAT_DIT_DEVW_BASE;
+            for (int i = 0; i < nb; ++i) {
+                dw->i8[i] = r->q[i];
+                dw->sc[i] = r->sc[i];
+            }
+            if (count <= LCAT_DIT_DEVW_BASE) return 1;
+        }
         /* M8p: no safetensors read, no H2D, no cudaMalloc in the step loop;
          * only the device butterfly writes the shared bf16 pool. */
         const lcat_dev_res_layer *r = &pool->resident.layers[layer];
         double t0 = g_dit_prof ? dit_now_ms() : 0.0;
-        for (int i = 0; i < count; ++i) {
+        const int first = dit_i8_enabled() ? LCAT_DIT_DEVW_BASE : 0;
+        for (int i = first; i < count; ++i) {
             if (!lcat_cuda_convrot_dequantize_bf16_into(
                     (const int8_t *)r->q[i], r->sc[i], r->rows[i], r->cols[i],
                     1, *slots[i])) {
@@ -919,6 +1032,16 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
     }
     for (int i = 0; i < count; ++i) {
         snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
+        if (dit_i8_enabled() && i < LCAT_DIT_DEVW_BASE) {
+            if (!load_dev_weight_i8_into(h, name, pool->qi[i], pool->qsc[i],
+                                         error, size)) {
+                memset(dw, 0, sizeof(*dw));
+                return 0;
+            }
+            dw->i8[i] = pool->qi[i];
+            dw->sc[i] = pool->qsc[i];
+            continue;
+        }
         if (!load_dev_weight_bf16_into(h, name, pool->d_q, pool->d_sc,
                                        pool->q_cap, pool->sc_cap,
                                        *slots[i], error, size)) {
@@ -1431,7 +1554,7 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
                               const float *ln_gain, const float *ln_bias,
                               const float *ada_scale, const float *ada_shift,
                               const float *gate, int chunk,
-                              void *w1b, void *w2b, void *w3b, int64_t ffn,
+                              const lcat_dev_weights *dw, int64_t ffn,
                               const lcat_lora_ctx *lora, int layer,
                               char *error, size_t size) {
     const int64_t rows = x->shape[0];
@@ -1442,7 +1565,10 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
      * It can then be rounded in the silu kernel itself and d_g -- 1.58 GB at
      * the production width -- is never allocated.  A live W2 delta still needs
      * the f32 copy, so that case keeps the old chain. */
-    const int need_g32 = !g_dit_nolora && lora && lora->active >= 0;
+    /* M11h: rotquant needs the swiglu result as f32, so the W8A8 path always
+     * materialises d_g even when no W2 delta is live. */
+    const int need_g32 = dit_i8_enabled() ||
+                         (!g_dit_nolora && lora && lora->active >= 0);
     float *d_x = NULL, *d_nm = NULL, *d_gate = NULL, *d_scale = NULL;
     float *d_shift = NULL, *d_gain = NULL, *d_bias = NULL;
     float *d_h1 = NULL, *d_h3 = NULL, *d_g = NULL, *d_f = NULL;
@@ -1496,13 +1622,17 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
         float *ys = d_x + start * LCAT_DIT_DIM;
         /* M9f: w1 and w3 share the same activation, so cast it once.  The
          * scalar cast cost as much as a whole GEMM (4.6 ms per 8192-row
-         * chunk), and it was being paid twice. */
-        if (!lcat_cuda_dev_cast_bf16(d_scratch, xs,
-                                     (size_t)count * LCAT_DIT_DIM) ||
-            !lcat_cuda_dev_gemm_bf16(d_scratch, count, LCAT_DIT_DIM, w1b, ffn,
-                                     NULL, d_h1) ||
-            !lcat_cuda_dev_gemm_bf16(d_scratch, count, LCAT_DIT_DIM, w3b, ffn,
-                                     NULL, d_h3) ||
+         * chunk), and it was being paid twice.
+         * M11h: the same "prepare once" split serves the W8A8 path -- the
+         * activation is rotated and quantised once and feeds both products. */
+        float *axs = dev_xs(count);
+        if (!axs || !dev_act_prep(xs, count, LCAT_DIT_DIM, d_scratch, axs) ||
+            !dev_linear_prepped(d_scratch, count, LCAT_DIT_DIM, dw->w1,
+                                dw->i8[8], dw->sc[8], ffn, NULL, axs, d_h1,
+                                d_h1) ||
+            !dev_linear_prepped(d_scratch, count, LCAT_DIT_DIM, dw->w3,
+                                dw->i8[10], dw->sc[10], ffn, NULL, axs, d_h3,
+                                d_h3) ||
             (!g_dit_nolora &&
              !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W1,
                                   xs, count, d_h1, error, size)) ||
@@ -1514,9 +1644,9 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
                  : !lcat_cuda_dev_silu_mul_bf16(d_h1, d_h3, count * ffn,
                                                 d_scratch)) ||
             (need_g32
-                 ? !lcat_cuda_dev_linear_wbf16(d_g, count, ffn, w2b,
-                                               LCAT_DIT_DIM, NULL, d_f, d_scratch)
-                 : !lcat_cuda_dev_gemm_bf16(d_scratch, count, ffn, w2b,
+                 ? !dev_linear(d_g, count, ffn, dw->w2, dw->i8[9], dw->sc[9],
+                               LCAT_DIT_DIM, NULL, d_f, d_scratch)
+                 : !lcat_cuda_dev_gemm_bf16(d_scratch, count, ffn, dw->w2,
                                             LCAT_DIT_DIM, NULL, d_f)) ||
             (!g_dit_nolora &&
              !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W2,
@@ -1562,6 +1692,60 @@ static int dit_dev_enabled(void) {
     return v;
 }
 
+/* M11h: run the three device chains' linears as W8A8 int8 against the raw
+ * ConvRot payload instead of dequantising it to bf16 first.
+ *
+ * Off by default until it has been measured end to end: it changes the
+ * arithmetic (the activation gets a per-row scale) so it cannot be validated
+ * by the mp4 md5 the other rounds used. */
+static int dit_i8_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_DIT_I8");
+        v = e && *e && strcmp(e, "0") && strcmp(e, "off");
+    }
+    return v;
+}
+
+/* One "x times a ConvRot matrix" for the device chains.
+ *
+ * Both operand layouts are accepted so the chains never have to know which
+ * path is live: pass `w_bf16` (dequantised, [k,n]) or `w_i8` + `w_scale`
+ * (raw checkpoint layout, [n,k]).  `scratch` is the caller's per-chunk staging
+ * buffer -- bf16 needs rows*k*2 bytes, int8 needs rows*k, so one allocation
+ * serves either.  `acc` may alias `out`.
+ *
+ * Split into prep + product so a caller that feeds two matrices from the same
+ * activation (FFN w1/w3) only pays the cast / rotquant once. */
+static int dev_act_prep(const float *x, int64_t rows, int64_t k, void *scratch,
+                        float *xs) {
+    if (dit_i8_enabled() && xs)
+        return lcat_cuda_dev_rotquant(x, rows, k, scratch, xs);
+    return lcat_cuda_dev_cast_bf16(scratch, x, (size_t)rows * (size_t)k);
+}
+
+static int dev_linear_prepped(void *scratch, int64_t rows, int64_t k,
+                              void *w_bf16, const void *w_i8,
+                              const float *w_scale, int64_t n,
+                              const float *bias, float *xs, void *acc,
+                              float *out) {
+    if (w_i8 && w_scale && dit_i8_enabled()) {
+        if (!lcat_cuda_dev_gemm_i8_mma(scratch, rows, k, w_i8, n, acc)) {
+            fprintf(stderr, "dit-i8 gemm %lldx%lldx%lld: %s\n",
+                    (long long)rows, (long long)k, (long long)n,
+                    lcat_cuda_last_error());
+            return 0;
+        }
+        if (!lcat_cuda_dev_scale_i32(acc, xs, w_scale, bias, rows, n, out)) {
+            fprintf(stderr, "dit-i8 scale %lldx%lld: %s\n",
+                    (long long)rows, (long long)n, lcat_cuda_last_error());
+            return 0;
+        }
+        return 1;
+    }
+    return lcat_cuda_dev_gemm_bf16(scratch, rows, k, w_bf16, n, bias, out);
+}
+
 /* M8e: text cross-attention chain on the device.
  *
  * norm3 -> q/k/v -> rmsnorm q/k -> attention -> o -> residual is five
@@ -1590,6 +1774,8 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
     float *d_kn = NULL, *d_cv = NULL;
     float *d_n3g = NULL, *d_n3b = NULL, *d_qnw = NULL, *d_knw = NULL;
     void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
+    const void *wq8 = NULL, *wk8 = NULL, *wv8 = NULL, *wo8 = NULL;
+    const float *sq8 = NULL, *sk8 = NULL, *sv8 = NULL, *so8 = NULL;
     void *scratch = NULL;
     int ok = 0;
     int own_x = 1;   /* M8s: borrow the incoming activation when handed one */
@@ -1627,13 +1813,17 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
     }
     if (devw) {
         wq = devw->cq; wk = devw->ck; wv = devw->cv; wo = devw->co;
+        wq8 = devw->i8[4]; wk8 = devw->i8[5];
+        wv8 = devw->i8[6]; wo8 = devw->i8[7];
+        sq8 = devw->sc[4]; sk8 = devw->sc[5];
+        sv8 = devw->sc[6]; so8 = devw->sc[7];
     } else {
         wq = lcat_cuda_dev_weight_bf16(cqw->data, cqw->shape[0], cqw->shape[1]);
         wk = lcat_cuda_dev_weight_bf16(ckw->data, ckw->shape[0], ckw->shape[1]);
         wv = lcat_cuda_dev_weight_bf16(cvw->data, cvw->shape[0], cvw->shape[1]);
         wo = lcat_cuda_dev_weight_bf16(cow->data, cow->shape[0], cow->shape[1]);
     }
-    if (!wq || !wk || !wv || !wo) {
+    if (!(wq || wq8) || !(wk || wk8) || !(wv || wv8) || !(wo || wo8)) {
         failf(error, size, "cross dev: weight upload failed");
         goto done;
     }
@@ -1665,9 +1855,9 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
             goto done;
         }
         ok = lcat_cuda_dev_layernorm(d_x, d_n3g, d_n3b, rows, D, d_fn) &&
-             lcat_cuda_dev_linear_wbf16(d_fn, rows, D, wq, D, d_cqb, d_cq, scratch) &&
-             lcat_cuda_dev_linear_wbf16(d_ctx, ctx, D, wk, D, d_ckb, d_ck, scratch) &&
-             lcat_cuda_dev_linear_wbf16(d_ctx, ctx, D, wv, D, d_cvb, d_cv, scratch);
+             dev_linear(d_fn, rows, D, wq, wq8, sq8, D, d_cqb, d_cq, scratch) &&
+             dev_linear(d_ctx, ctx, D, wk, wk8, sk8, D, d_ckb, d_ck, scratch) &&
+             dev_linear(d_ctx, ctx, D, wv, wv8, sv8, D, d_cvb, d_cv, scratch);
         /* M8f: q/k/v LoRA deltas on device before rmsnorm.  cross_attn.o has
          * no LoRA module in the checkpoint, so it stays on the base weight. */
         if (ok && lora && lora->active >= 0) {
@@ -1688,7 +1878,7 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
                      ? lcat_cuda_attention_tc_dev(d_qn, d_kn, d_cv, rows, ctx, H, HD, 0, d_att)
                      : lcat_cuda_dev_attention(d_qn, d_kn, d_cv, (int)H, (int)HD,
                                                (int)rows, (int)ctx, 0, d_att)) &&
-                 lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_cob, d_o, scratch) &&
+                 dev_linear(d_att, rows, D, wo, wo8, so8, D, d_cob, d_o, scratch) &&
                  lcat_cuda_dev_add(d_x, d_o, rows * D) &&
                  ((act && act->keep && !g_dit_fine) ? 1 : lcat_cuda_dev_sync());
         }
@@ -1756,7 +1946,11 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
     const int64_t rows = cond_len, D = LCAT_DIT_DIM;
     const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
     if (rows <= 0 || x_cond->shape[0] != rows || HD > 128) return 0;
-    if (!d_pe_cond || !devw || !devw->sq || !devw->sk || !devw->sv || !devw->so)
+    /* M11h: either layout satisfies the chain -- int8 leaves the bf16 slots
+     * NULL on purpose, so the guard has to accept that pair instead. */
+    if (!d_pe_cond || !devw || !(devw->sq || devw->i8[0]) ||
+        !(devw->sk || devw->i8[1]) || !(devw->sv || devw->i8[2]) ||
+        !(devw->so || devw->i8[3]))
         return 0;
     if (!cache || !qb || !kb || !vb || !ob || !qn || !kn) return 0;
 
@@ -1807,9 +2001,9 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
         }
         ok = lcat_cuda_dev_layernorm(d_x, NULL, NULL, rows, D, d_nm) &&
              lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
-             lcat_cuda_dev_linear_wbf16(d_nm, rows, D, devw->sq, D, d_qb, d_q, scratch) &&
-             lcat_cuda_dev_linear_wbf16(d_nm, rows, D, devw->sk, D, d_kb, d_k, scratch) &&
-             lcat_cuda_dev_linear_wbf16(d_nm, rows, D, devw->sv, D, d_vb, d_v, scratch);
+             dev_linear(d_nm, rows, D, devw->sq, devw->i8[0], devw->sc[0], D, d_qb, d_q, scratch) &&
+             dev_linear(d_nm, rows, D, devw->sk, devw->i8[1], devw->sc[1], D, d_kb, d_k, scratch) &&
+             dev_linear(d_nm, rows, D, devw->sv, devw->i8[2], devw->sc[2], D, d_vb, d_v, scratch);
         if (ok && lora && lora->active >= 0) {
             ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_Q,
                                      d_nm, rows, d_q, error, size) &&
@@ -1838,7 +2032,7 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
         }
         if (!ok) { failf(error, size, "cond dev attn: %s", lcat_cuda_last_error()); goto done; }
         /* o-projection over all rows at once: row-wise, so segment-fusing is exact */
-        ok = lcat_cuda_dev_linear_wbf16(d_att, rows, D, devw->so, D, d_ob, d_nm, scratch);
+        ok = dev_linear(d_att, rows, D, devw->so, devw->i8[3], devw->sc[3], D, d_ob, d_nm, scratch);
         if (ok && lora && lora->active >= 0)
             ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_O,
                                      d_att, rows, d_nm, error, size);
@@ -1932,6 +2126,8 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     float *d_qb = NULL, *d_kb = NULL, *d_vb = NULL, *d_ob = NULL;
     float *d_qnw = NULL, *d_knw = NULL, *d_m0 = NULL, *d_m1 = NULL;
     void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
+    const void *wq8 = NULL, *wk8 = NULL, *wv8 = NULL, *wo8 = NULL;
+    const float *sq8 = NULL, *sk8 = NULL, *sv8 = NULL, *so8 = NULL;
     void *scratch = NULL;
     int ok = 0;
     int own_x = 1;   /* M8s: borrow the incoming activation when handed one */
@@ -1970,13 +2166,18 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         /* M8j: pre-dequantised on device from raw I8+scales; borrow the
          * caller-owned pointers (freed in block_two_stream). */
         wq = devw->sq; wk = devw->sk; wv = devw->sv; wo = devw->so;
+        /* M11h: the raw ConvRot payload the mma kernel consumes */
+        wq8 = devw->i8[0]; wk8 = devw->i8[1];
+        wv8 = devw->i8[2]; wo8 = devw->i8[3];
+        sq8 = devw->sc[0]; sk8 = devw->sc[1];
+        sv8 = devw->sc[2]; so8 = devw->sc[3];
     } else {
         wq = lcat_cuda_dev_weight_bf16(qw->data, qw->shape[0], qw->shape[1]);
         wk = lcat_cuda_dev_weight_bf16(kw->data, kw->shape[0], kw->shape[1]);
         wv = lcat_cuda_dev_weight_bf16(vw->data, vw->shape[0], vw->shape[1]);
         wo = lcat_cuda_dev_weight_bf16(ow->data, ow->shape[0], ow->shape[1]);
     }
-    if (!wq || !wk || !wv || !wo) {
+    if (!(wq || wq8) || !(wk || wk8) || !(wv || wv8) || !(wo || wo8)) {
         failf(error, size, "self dev: weight upload failed");
         goto done;
     }
@@ -2002,15 +2203,17 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         failf(error, size, "self dev upload: %s", lcat_cuda_last_error());
         goto done;
     }
+    float *axs = dev_xs(rows);
+    if (!axs) { failf(error, size, "self dev: scale buffer"); goto done; }
     ok = lcat_cuda_dev_layernorm(d_x, NULL, NULL, rows, D, d_nm) &&
          lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
          /* M9i: q, k and v all read d_nm, so the f32->bf16 cast runs once
           * instead of three times (0.88 GB of traffic each at the production
           * width).  The GEMMs then take the shared bf16 copy. */
-         lcat_cuda_dev_cast_bf16(scratch, d_nm, (size_t)rows * D) &&
-         lcat_cuda_dev_gemm_bf16(scratch, rows, D, wq, D, d_qb, d_q) &&
-         lcat_cuda_dev_gemm_bf16(scratch, rows, D, wk, D, d_kb, d_k) &&
-         lcat_cuda_dev_gemm_bf16(scratch, rows, D, wv, D, d_vb, d_v);
+         dev_act_prep(d_nm, rows, D, scratch, axs) &&
+         dev_linear_prepped(scratch, rows, D, wq, wq8, sq8, D, d_qb, axs, d_q, d_q) &&
+         dev_linear_prepped(scratch, rows, D, wk, wk8, sk8, D, d_kb, axs, d_k, d_k) &&
+         dev_linear_prepped(scratch, rows, D, wv, wv8, sv8, D, d_vb, axs, d_v, d_v);
     /* M11b: the profiler's `attn` counter only ever fired in the host path,
      * so every "attention is cheap" conclusion drawn from it was unfounded.
      * Split the device chain into projection / attention / o-projection here. */
@@ -2128,7 +2331,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         g_dit_attn_ms += dit_now_ms() - t_proj0;
         t_proj0 = dit_now_ms();
     }
-    ok = ok && lcat_cuda_dev_linear_wbf16(d_att, rows, D, wo, D, d_ob, d_o, scratch);
+    ok = ok && dev_linear(d_att, rows, D, wo, wo8, so8, D, d_ob, d_o, scratch);
     if (g_dit_fine) {
         lcat_cuda_dev_sync();
         g_dit_proj_ms += dit_now_ms() - t_proj0;
@@ -2297,6 +2500,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             *fslots[i]);
                     }
                     if (fits) {
+                        int folded = 0;
                         for (int i = 0; i < fn; ++i) {
                             if (fold_map[i] < 0 || !*fslots[i]) continue;
                             if (!lcat_lora_fold_into_dev(
@@ -2306,8 +2510,15 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                                 failf(error, size, "L%d lora fold: %s",
                                       layer, werr);
                             /* keep folding: the layer is already half done */
+                            folded++;
                         }
-                        dev_lora = NULL;
+                        /* M11h: the int8 path leaves every bf16 slot NULL, so
+                         * the loop above folds nothing.  Clearing dev_lora in
+                         * that case would drop the adapter entirely and the
+                         * layer would run with the base weights -- silently,
+                         * and with a plausible-looking output.  Only stop
+                         * applying deltas when something was really folded. */
+                        if (folded) dev_lora = NULL;
                         if (g_dit_prof) {
                             fprintf(stderr, "dit-lorafold layer %d\n", layer);
                             fflush(stderr);
@@ -2897,7 +3108,14 @@ cross_done:
                                 : lcat_cuda_dev_weight_bf16(w2.data, w2.shape[0], w2.shape[1]);
             void *w3b = devw_ok ? devw.w3
                                 : lcat_cuda_dev_weight_bf16(w3.data, w3.shape[0], w3.shape[1]);
-            int dev_ok = w1b && w2b && w3b;
+            /* M11h: the int8 path leaves the bf16 FFN slots NULL on purpose. */
+            int dev_ok = (w1b && w2b && w3b) ||
+                         (devw_ok && devw.i8[8] && devw.i8[9] && devw.i8[10]);
+            /* The host-weight fallback still hands the chain a dev_weights
+             * view, so the chain has exactly one place to read a matrix from. */
+            lcat_dev_weights hostw;
+            memset(&hostw, 0, sizeof(hostw));
+            hostw.w1 = w1b; hostw.w2 = w2b; hostw.w3 = w3b;
             if (dev_ok) {
                 int chunk = ffn_chunk > 0 ? ffn_chunk : LCAT_DEFAULT_FFN_CHUNK;
                 /* Keep x_noise resident on GPU across blocks 0..num_layers-2;
@@ -2905,13 +3123,13 @@ cross_done:
                 act->keep = (allow_handoff && keep_after_block) ? 1 : 0;
                 dev_ok = ffn_dev_run_normed(x_noise, act, NULL, NULL,
                                             m_noise[4], m_noise[3], m_noise[5],
-                                            chunk, w1b, w2b, w3b, ffn_dim,
-                                            dev_lora, layer, error, size);
+                                            chunk, devw_ok ? &devw : &hostw,
+                                            ffn_dim, dev_lora, layer, error, size);
                 if (dev_ok && cond_len > 0)
                     dev_ok = ffn_dev_run_normed(x_cond, cond_act, NULL, NULL,
                                                 m_cond[4], m_cond[3], m_cond[5],
-                                                chunk, w1b, w2b, w3b, ffn_dim,
-                                                dev_lora, layer, error, size);
+                                                chunk, devw_ok ? &devw : &hostw,
+                                                ffn_dim, dev_lora, layer, error, size);
             }
             if (!devw_ok) {  /* M8j: borrowed weights are owned by dev_weights_free */
                 lcat_cuda_dev_free((float *)w1b);

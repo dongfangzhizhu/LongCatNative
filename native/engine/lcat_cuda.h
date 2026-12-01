@@ -119,6 +119,11 @@ int lcat_cuda_dev_linear_w8a8(const float *x, int64_t m, int64_t k,
                               const void *w_i8, const float *w_scale,
                               int64_t n, const float *bias, void *q_i8,
                               float *xs, void *acc_i32, float *out);
+/* M11h: same, on the mma.sync kernel and the untransposed [n,k] weight. */
+int lcat_cuda_dev_linear_i8_mma(const float *x, int64_t m, int64_t k,
+                                const void *w_i8, const float *w_scale,
+                                int64_t n, const float *bias, void *q_i8,
+                                float *xs, void *acc_i32, float *out);
 int lcat_cuda_i8_transpose_into(const void *src_i8, int64_t rows, int64_t cols,
                                 void *dst_i8);
 /* Byte-typed D2H, the counterpart of lcat_cuda_dev_upload_bytes. */

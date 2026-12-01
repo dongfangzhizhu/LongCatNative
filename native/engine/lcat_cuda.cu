@@ -6407,6 +6407,20 @@ int lcat_cuda_dev_gemm_i8_mma(const void *a_i8, int64_t m, int64_t k,
     return set_cuda_error("dev_gemm_i8_mma", cudaGetLastError());
 }
 
+/* M11h: the whole W8A8 linear in one call, against the checkpoint layout.
+ * Same contract as lcat_cuda_dev_linear_w8a8 but the weight stays [n,k] (no
+ * transpose pass) and the GEMM runs on the mma.sync kernel. */
+int lcat_cuda_dev_linear_i8_mma(const float *x, int64_t m, int64_t k,
+                                const void *w_i8, const float *w_scale,
+                                int64_t n, const float *bias, void *q_i8,
+                                float *xs, void *acc_i32, float *out) {
+    if (!lcat_cuda_dev_rotquant(x, m, k, q_i8, xs)) return 0;
+    if (!lcat_cuda_dev_gemm_i8_mma(q_i8, m, k, w_i8, n, acc_i32)) return 0;
+    if (!lcat_cuda_dev_scale_i32(acc_i32, xs, w_scale, bias, m, n, out))
+        return 0;
+    return 1;
+}
+
 int lcat_cuda_dev_scale_i32(const void *acc_i32, const float *xs,
                             const float *w_scale, const float *bias,
                             int64_t m, int64_t n, float *out) {

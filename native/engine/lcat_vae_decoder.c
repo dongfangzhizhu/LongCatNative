@@ -77,6 +77,10 @@ static int g_vae_stream_head = 1;
 static int g_vae_stream_up_stage = -1;  /* -1 = all non-t_up stages */
 static int g_vae_stream_step = 8;       /* cache makes the chunk size free */
 static int g_vae_stream_dev = 1;        /* M8m: whole streaming resblock on device */
+/* M9o: hand up2's device output straight into up3 instead of materialising a
+ * 14.3 GB [96,93,480,832] activation in pageable host RAM.  Set to 0 to keep
+ * the old download/re-upload path for A/B and as an OOM fallback. */
+static int g_vae_chain_up23 = 1;
 
 static double vae_now_ms(void) {
 #ifdef _WIN32
@@ -354,12 +358,25 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
         g_vae_stream_up = !stream_off && !(stream && !strcmp(stream, "head"));
         g_vae_stream_head = !stream_off && !(stream && !strcmp(stream, "up"));
         {
+            const char *chain = getenv("LCAT_VAE_CHAIN_UP23");
+            if (chain && *chain)
+                g_vae_chain_up23 = !(!strcmp(chain, "0") ||
+                                     !strcmp(chain, "off"));
+        }
+        {
             const char *upstage = getenv("LCAT_VAE_STREAM_UP_STAGE");
             const char *step = getenv("LCAT_VAE_STREAM_STEP");
             if (upstage && *upstage) g_vae_stream_up_stage = atoi(upstage);
             if (step && *step) {
                 g_vae_stream_step = atoi(step);
                 if (g_vae_stream_step < 1) g_vae_stream_step = 1;
+            } else if (g_vae_chain_up23 && g_vae_stream_step > 6) {
+                /* M9o: with up2 and up3 scratch live at once, step=8 pushes
+                 * the device working set past a cliff (decode 20 s -> 142 s).
+                 * step=6 keeps both stages resident and is still faster than
+                 * the old step=8 download/re-upload path.  An explicit
+                 * LCAT_VAE_STREAM_STEP always wins. */
+                g_vae_stream_step = 6;
             }
         }
         {
@@ -1772,6 +1789,30 @@ typedef struct {
     size_t error_size;
 } head_chain_ctx;
 
+/* M9o: feed each chunk of up2's device output directly into the already-open
+ * up3 device stage, which in turn feeds the fused head.  `up_dev_resblocks`
+ * copies the foreign device pointer into its own ping-pong buffer, so this is
+ * the same arithmetic as download + re-upload, with no pageable host staging. */
+typedef struct {
+    vae_up_dev *next;
+    vae_stage_sink next_sink;
+    void *next_ctx;
+    char *error;
+    size_t error_size;
+    int ok;
+} up23_chain_ctx;
+
+static int up23_chain_sink(void *ctx, const float *d_in, int n, int a,
+                           int t, int h, int w) {
+    up23_chain_ctx *c = (up23_chain_ctx *)ctx;
+    if (!up_dev_chunk(c->next, d_in, n, a, t, c->next_sink, c->next_ctx,
+                      c->error, c->error_size)) {
+        c->ok = 0;
+        return 0;
+    }
+    return 1;
+}
+
 static int head_chain_sink(void *ctx, const float *d_in, int n, int a,
                            int t, int h, int w) {
     head_chain_ctx *c = (head_chain_ctx *)ctx;
@@ -2006,6 +2047,47 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
          * used -- not on upblock_run_stream, which would silently switch it
          * to a whole-clip run and change the numerics. */
         int host_stream_stage = stream_stage && !d->ups[i].t_up;
+        /* M9o: chain up2 -> up3 -> head entirely on device.  up2 emits a
+         * 14.3 GB [96,93,480,832] activation; materialising that in pageable
+         * host RAM only to upload it again was 111 s of the two decodes. */
+        if (ok && stream_stage && g_vae_stream_dev && g_vae_gpu &&
+            g_vae_chain_up23 && i == VAE_UP_BLOCKS - 2 &&
+            !d->ups[i + 1].up_flag && !d->ups[i + 1].t_up) {
+            int h2 = d->ups[i].up_flag ? 2 * h : h;
+            int w2 = d->ups[i].up_flag ? 2 * w : w;
+            float *ho = (float *)malloc((size_t)3 * t * h2 * w2 * sizeof(float));
+            vae_head_dev hs;
+            vae_up_dev s3;
+            memset(&hs, 0, sizeof(hs));
+            memset(&s3, 0, sizeof(s3));
+            int head_open = 0, up3_open = 0, chained = 0;
+            if (ho && head_dev_open(&hs, d, t, h2, w2, ho, error, error_size)) {
+                head_open = 1;
+                if (up_dev_open(&s3, &d->ups[i + 1], t, h2, w2,
+                                g_vae_stream_step, 0, error, error_size)) {
+                    up3_open = 1;
+                    head_chain_ctx hc;
+                    hc.head = &hs; hc.error = error; hc.error_size = error_size;
+                    up23_chain_ctx cc;
+                    cc.next = &s3; cc.next_sink = head_chain_sink;
+                    cc.next_ctx = &hc; cc.error = error;
+                    cc.error_size = error_size; cc.ok = 1;
+                    if (upblock_run_stream_dev(&d->ups[i], act, t, h, w,
+                                               g_vae_stream_step,
+                                               up23_chain_sink, &cc, NULL,
+                                               error, error_size) && cc.ok) {
+                        fused_head = 1;
+                        head_out = ho; ho = NULL;
+                        h = h2; w = w2;   /* up2 upsamples; up3 does not */
+                        chained = 1;
+                    }
+                }
+            }
+            if (up3_open) up_dev_close(&s3);
+            if (head_open) head_dev_close(&hs);
+            free(ho);
+            if (!chained && error && error_size) error[0] = 0;
+        }
         /* The last up-stage feeds the head directly: at 480x832/96ch the
          * activation is 14.3 GB, and downloading then re-uploading it cost
          * more than the whole resblock chain. */

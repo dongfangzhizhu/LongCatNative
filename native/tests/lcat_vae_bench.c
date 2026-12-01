@@ -69,9 +69,23 @@ int main(void) {
         if (fabs(v) > mx) mx = fabs(v);
         ss += v * v;
     }
-    printf("decode ok  cpu=%.1f s  wall=%.0f s  rms=%.4f  max=%.4f  %s\n",
+    /* M9o: byte-level output hash so transport-only changes can be proven
+     * bit-exact instead of relying on rms/max. */
+    unsigned long long fnv = 1469598103934665603ull;
+    const unsigned char *bytes = (const unsigned char *)rgb;
+    for (size_t i = 0; i < on * sizeof(float); ++i) {
+        fnv ^= bytes[i];
+        fnv *= 1099511628211ull;
+    }
+    printf("decode ok  cpu=%.1f s  wall=%.0f s  rms=%.4f  max=%.4f  %s  fnv=%016llx\n",
            cpu_s, wall_s, sqrt(ss / (double)on), mx,
-           finite ? "finite" : "NON-FINITE");
+           finite ? "finite" : "NON-FINITE", fnv);
+    const char *out_path = getenv("VAE_BENCH_OUT");
+    if (out_path && *out_path) {
+        FILE *f = fopen(out_path, "wb");
+        if (f) { fwrite(rgb, sizeof(float), on, f); fclose(f); }
+        else printf("could not write %s\n", out_path);
+    }
     free(z); free(rgb);
     return finite ? 0 : 1;
 }

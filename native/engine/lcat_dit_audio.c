@@ -656,8 +656,9 @@ typedef struct {
     float *xn, *q, *kv, *k, *v, *att, *proj, *y, *yn;
     float *mod, *es, *par;
     void *xcast;   /* bf16 staging for the GEMM left operand */
+    float *xs;     /* M11h: per-row activation scales for the W8A8 path */
     size_t xn_cap, q_cap, kv_cap, k_cap, v_cap, att_cap, proj_cap, y_cap;
-    size_t yn_cap, mod_cap, es_cap, par_cap, xcast_cap;
+    size_t yn_cap, mod_cap, es_cap, par_cap, xcast_cap, xs_cap;
 } audio_dev_scratch;
 static audio_dev_scratch g_ads = {0};
 
@@ -690,8 +691,32 @@ void lcat_dit_audio_release_cache(void) {
     lcat_cuda_dev_free(s->proj); lcat_cuda_dev_free(s->y);
     lcat_cuda_dev_free(s->yn); lcat_cuda_dev_free(s->mod);
     lcat_cuda_dev_free(s->es); lcat_cuda_dev_free(s->par);
+    lcat_cuda_dev_free(s->xs);
     lcat_cuda_dev_free((float *)s->xcast);
     memset(s, 0, sizeof(*s));
+}
+
+/* M11h: one "x times a ConvRot matrix" for the audio block.
+ *
+ * The four audio matrices are the same ConvRot payload as the big chains, so
+ * they take the same fork: bf16 [in,out] through cuBLAS, or the raw int8
+ * [out,in] through the mma kernel.  `xcast` doubles as the int8 staging buffer
+ * because int8 needs half the bytes of bf16, and the int32 accumulator aliases
+ * the f32 destination (`scale_i32` is elementwise). */
+static int ads_linear(const float *x, int64_t rows, int64_t k,
+                      const void *w_bf16, const void *w_i8, const float *w_s,
+                      int64_t n, const float *bias, float *out,
+                      char *error, size_t error_size) {
+    audio_dev_scratch *s = &g_ads;
+    if (!w_i8 || !w_s) {
+        return lcat_cuda_dev_linear_wbf16(x, rows, k, w_bf16, n, bias, out,
+                                          s->xcast);
+    }
+    if (!ads_reserve((void **)&s->xs, &s->xs_cap, (size_t)rows * sizeof(float),
+                     "int8 scales", error, error_size))
+        return 0;
+    return lcat_cuda_dev_linear_i8_mma(x, rows, k, w_i8, w_s, n, bias,
+                                       s->xcast, s->xs, out, out);
 }
 
 /* Batched chunk of frames for audio cross-attention: k/v from the fused kv
@@ -707,8 +732,8 @@ static int audio_chunk_dev(const float *d_q, const float *d_af, int nframes,
     const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
     const int64_t q_rows = (int64_t)nframes * (int64_t)hw;
     const int64_t k_rows = (int64_t)nframes * (int64_t)tokens;
-    if (!lcat_cuda_dev_linear_wbf16(d_af, k_rows, AUDIO_DIM, w->kv_w, 2 * D,
-                                    pkvb, s->kv, s->xcast)) {
+    if (!ads_linear(d_af, k_rows, AUDIO_DIM, w->kv_w, w->kv_w8, w->kv_s,
+                    2 * D, pkvb, s->kv, error, error_size)) {
         failf(error, error_size, "audio_block_dev: kv: %s", lcat_cuda_last_error());
         return 0;
     }
@@ -734,8 +759,8 @@ static int audio_chunk_dev(const float *d_q, const float *d_af, int nframes,
               lcat_cuda_last_error());
         return 0;
     }
-    if (!lcat_cuda_dev_linear_wbf16(s->att, q_rows, D, w->proj_w, D, ppb,
-                                    s->proj, s->xcast)) {
+    if (!ads_linear(s->att, q_rows, D, w->proj_w, w->proj_w8, w->proj_s, D,
+                    ppb, s->proj, error, error_size)) {
         failf(error, error_size, "audio_block_dev: proj: %s",
               lcat_cuda_last_error());
         return 0;
@@ -760,7 +785,11 @@ int lcat_dit_audio_block_dev(const lcat_st_header *h, int layer,
                              const float *d_qpos, const float *d_kpos,
                              char *error, size_t error_size) {
     if (error && error_size) error[0] = 0;
-    if (!h || !d_x || !w || !w->q_w || !w->kv_w || !w->proj_w || !w->mod_w ||
+    /* M11h: either layout satisfies the block -- the W8A8 path leaves the bf16
+     * pointers NULL on purpose, so the guard has to accept that pair. */
+    if (!h || !d_x || !w ||
+        !(w->q_w || w->q_w8) || !(w->kv_w || w->kv_w8) ||
+        !(w->proj_w || w->proj_w8) || !(w->mod_w || w->mod_w8) ||
         !d_audio || !d_e512 || frames <= 0 || hw <= 0 || tokens <= 0 ||
         noise_len != frames * hw) {
         failf(error, error_size, "audio_block_dev: bad arguments");
@@ -863,8 +892,8 @@ int lcat_dit_audio_block_dev(const lcat_st_header *h, int layer,
 
         /* audio_modulation(e_noise): SiLU -> Linear(512 -> 3*dim). */
         if (!lcat_cuda_dev_silu(d_e512, LCAT_DIT_ADALN, s->es) ||
-            !lcat_cuda_dev_linear_wbf16(s->es, 1, LCAT_DIT_ADALN, w->mod_w,
-                                        3 * D, d_pmb, s->mod, s->xcast)) {
+            !ads_linear(s->es, 1, LCAT_DIT_ADALN, w->mod_w, w->mod_w8,
+                        w->mod_s, 3 * D, d_pmb, s->mod, error, error_size)) {
             failf(error, error_size, "audio_block_dev: modulation: %s",
                   lcat_cuda_last_error());
             goto done;
@@ -879,8 +908,8 @@ int lcat_dit_audio_block_dev(const lcat_st_header *h, int layer,
             float *xf = d_x + (size_t)f0 * hw * D;
             const float *af = d_audio + (size_t)f0 * tokens * AUDIO_DIM;
             if (!lcat_cuda_dev_layernorm(xf, d_pnxg, d_pnxb, q_rows, D, s->xn) ||
-                !lcat_cuda_dev_linear_wbf16(s->xn, q_rows, D, w->q_w, D, d_pqb,
-                                            s->q, s->xcast) ||
+                !ads_linear(s->xn, q_rows, D, w->q_w, w->q_w8, w->q_s, D,
+                            d_pqb, s->q, error, error_size) ||
                 !lcat_cuda_dev_rmsnorm(s->q, d_pqn, q_rows * H, HD, s->q)) {
                 failf(error, error_size, "audio_block_dev: frames %d..%d q: %s",
                       f0, f0 + nf, lcat_cuda_last_error());

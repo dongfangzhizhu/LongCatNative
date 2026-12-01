@@ -818,10 +818,8 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
     void **slots[LCAT_DIT_DEVW_COUNT];
     dev_weights_slots(&p->weights, slots);
     for (int i = 0; i < count; ++i) {
-        if (dit_i8_enabled() && i < LCAT_DIT_DEVW_BASE) {
-            /* Half the bytes of the bf16 slot and no dequant pass later.  The
-             * four audio matrices keep their bf16 slots: that chain is not on
-             * the W8A8 path yet, and 4/15 of a layer is cheap to leave. */
+        if (dit_i8_enabled()) {
+            /* Half the bytes of the bf16 slot and no dequant pass later. */
             p->qi[i] = lcat_cuda_dev_alloc_bytes((size_t)max_elems[i]);
             p->qsc[i] = lcat_cuda_dev_alloc((int64_t)max_rows[i]);
             if (!p->qi[i] || !p->qsc[i]) goto fail;
@@ -993,19 +991,18 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
          * borrows it -- no dequant pass at all. */
         if (dit_i8_enabled()) {
             const lcat_dev_res_layer *r = &pool->resident.layers[layer];
-            const int nb = count < LCAT_DIT_DEVW_BASE ? count : LCAT_DIT_DEVW_BASE;
-            for (int i = 0; i < nb; ++i) {
+            for (int i = 0; i < count; ++i) {
                 dw->i8[i] = r->q[i];
                 dw->sc[i] = r->sc[i];
             }
-            if (count <= LCAT_DIT_DEVW_BASE) return 1;
+            return 1;
         }
         /* M8p: no safetensors read, no H2D, no cudaMalloc in the step loop;
          * only the device butterfly writes the shared bf16 pool. */
         const lcat_dev_res_layer *r = &pool->resident.layers[layer];
         double t0 = g_dit_prof ? dit_now_ms() : 0.0;
-        const int first = dit_i8_enabled() ? LCAT_DIT_DEVW_BASE : 0;
-        for (int i = first; i < count; ++i) {
+        /* the W8A8 path returned above, so every slot here is a bf16 one */
+        for (int i = 0; i < count; ++i) {
             if (!lcat_cuda_convrot_dequantize_bf16_into(
                     (const int8_t *)r->q[i], r->sc[i], r->rows[i], r->cols[i],
                     1, *slots[i])) {
@@ -1032,7 +1029,7 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
     }
     for (int i = 0; i < count; ++i) {
         snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
-        if (dit_i8_enabled() && i < LCAT_DIT_DEVW_BASE) {
+        if (dit_i8_enabled()) {
             if (!load_dev_weight_i8_into(h, name, pool->qi[i], pool->qsc[i],
                                          error, size)) {
                 memset(dw, 0, sizeof(*dw));
@@ -2948,8 +2945,9 @@ self_done:
          * device audio chain will actually run -- otherwise the host block
          * would read a stale x_noise. */
         const int audio_dev_ready = has_audio && allow_handoff && d_audio &&
-            dit_dev_enabled() && devw_ok && devw.aq && devw.akv &&
-            devw.ap && devw.am;
+            dit_dev_enabled() && devw_ok &&
+            (devw.aq || devw.i8[11]) && (devw.akv || devw.i8[12]) &&
+            (devw.ap || devw.i8[13]) && (devw.am || devw.i8[14]);
         act->keep = allow_handoff && (!has_audio || audio_dev_ready);
         int cross_ok = dit_dev_enabled() &&
             cross_attn_dev(x_noise, context, d_context, &n3g, &n3b, &cqw, &cqb,
@@ -3015,8 +3013,11 @@ cross_done:
             if (has_audio) {
                 int audio_done = 0;
                 if (audio_dev_ready && act->ptr) {
-                    lcat_dit_audio_dev_w aw = { devw.aq, devw.akv, devw.ap,
-                                                devw.am };
+                    lcat_dit_audio_dev_w aw = {
+                        devw.aq, devw.akv, devw.ap, devw.am,
+                        devw.i8[11], devw.i8[12], devw.i8[13], devw.i8[14],
+                        devw.sc[11], devw.sc[12], devw.sc[13], devw.sc[14]
+                    };
                     const int ntok = (int)audio->shape[1];
                     float *d_qpos = NULL, *d_kpos = NULL;
                     float *d_e_own = NULL;

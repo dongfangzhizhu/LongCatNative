@@ -201,6 +201,10 @@ int main(int argc, char **argv) {
                 "blocks.0.audio_modulation.1.weight"
             };
             void *dw[4] = {NULL, NULL, NULL, NULL};
+            /* M11h: keep the raw payload too so the same fixture can drive the
+             * W8A8 path.  LCAT_AUDIO_I8=1 selects it. */
+            void *dw8[4] = {NULL, NULL, NULL, NULL};
+            float *dws[4] = {NULL, NULL, NULL, NULL};
             int wok = 1;
             for (int i = 0; i < 4 && wok; ++i) {
                 const lcat_st_tensor *t = lcat_st_find(&sh, wnames[i]);
@@ -222,6 +226,14 @@ int main(int argc, char **argv) {
                                (const int8_t *)q8, (const float *)sc,
                                t->shape[0], t->shape[1], 1, &dw[i])) {
                     printf("FAIL %s: dequant: %s\n", wnames[i],
+                           lcat_cuda_last_error());
+                    wok = 0;
+                } else if (!(dw8[i] = lcat_cuda_dev_alloc_bytes(qn)) ||
+                           !(dws[i] = lcat_cuda_dev_alloc(sn / sizeof(float))) ||
+                           !lcat_cuda_dev_upload_bytes(dw8[i], q8, qn) ||
+                           !lcat_cuda_dev_upload(dws[i], (const float *)sc,
+                                                 sn / sizeof(float))) {
+                    printf("FAIL %s: int8 upload: %s\n", wnames[i],
                            lcat_cuda_last_error());
                     wok = 0;
                 }
@@ -273,9 +285,25 @@ int main(int argc, char **argv) {
                             printf("FAIL host audio block: %s\n", error);
                             pass = 0;
                         } else {
+                            /* zero-init: the struct gained int8 members and an
+                             * uninitialised pair reads as a live pointer */
                             lcat_dit_audio_dev_w aw;
-                            aw.q_w = dw[0]; aw.kv_w = dw[1];
-                            aw.proj_w = dw[2]; aw.mod_w = dw[3];
+                            memset(&aw, 0, sizeof(aw));
+                            {
+                                const char *e = getenv("LCAT_AUDIO_I8");
+                                const int use_i8 = e && *e && strcmp(e, "0");
+                                if (use_i8) {
+                                    aw.q_w8 = dw8[0]; aw.kv_w8 = dw8[1];
+                                    aw.proj_w8 = dw8[2]; aw.mod_w8 = dw8[3];
+                                    aw.q_s = dws[0]; aw.kv_s = dws[1];
+                                    aw.proj_s = dws[2]; aw.mod_s = dws[3];
+                                    printf("  audio weights: W8A8 int8\n");
+                                } else {
+                                    aw.q_w = dw[0]; aw.kv_w = dw[1];
+                                    aw.proj_w = dw[2]; aw.mod_w = dw[3];
+                                    printf("  audio weights: bf16\n");
+                                }
+                            }
                             float *d_x = lcat_cuda_dev_alloc(xn);
                             float *d_a = lcat_cuda_dev_alloc(an);
                             float *d_e = lcat_cuda_dev_alloc(512);
@@ -309,10 +337,24 @@ int main(int argc, char **argv) {
                                        "host_rms=%.5f\n",
                                        dot / sqrt(na * nb), sqrt(na / xn),
                                        sqrt(nb / xn));
-                                if (dot / sqrt(na * nb) < 0.99999) pass = 0;
-                                if (!compare("audio block dev", x_dev,
-                                             xt.data, xn, 1e-3)) {
-                                    pass = 0;
+                                /* int8 quantises the activation per row, so the
+                                 * f32 host reference is only a close match, not
+                                 * a bit-equal one.  bf16 keeps the hard gate. */
+                                {
+                                    const char *e = getenv("LCAT_AUDIO_I8");
+                                    const int use_i8 = e && *e && strcmp(e, "0");
+                                    const double cos = dot / sqrt(na * nb);
+                                    if (use_i8) {
+                                        if (cos < 0.9999) pass = 0;
+                                        if (fabs(sqrt(na / xn) /
+                                                 sqrt(nb / xn) - 1.0) > 2e-3)
+                                            pass = 0;
+                                    } else {
+                                        if (cos < 0.99999) pass = 0;
+                                        if (!compare("audio block dev", x_dev,
+                                                     xt.data, xn, 1e-3))
+                                            pass = 0;
+                                    }
                                 }
                             }
                             free(x_dev);
@@ -327,6 +369,10 @@ int main(int argc, char **argv) {
                 free(x_seed); free(a_host); free(e512); free(amap);
             }
             for (int i = 0; i < 4; ++i) lcat_cuda_free_device((float *)dw[i]);
+            for (int i = 0; i < 4; ++i) {
+                lcat_cuda_dev_free((float *)dw8[i]);
+                lcat_cuda_dev_free(dws[i]);
+            }
             lcat_st_close(&sh);
         }
     }

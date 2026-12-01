@@ -106,6 +106,11 @@ typedef struct {
     const void *kv_w;    /* bf16 [768,8192]    kv_linear.weight  */
     const void *proj_w;  /* bf16 [4096,4096]   proj.weight       */
     const void *mod_w;   /* bf16 [512,12288]   audio_modulation  */
+    /* M11h: the same four as raw int8 in the checkpoint's [out,in] layout plus
+     * their per-output-channel scales.  Either set may be NULL; each linear
+     * picks whichever pair is filled, exactly like the three big chains. */
+    const void *q_w8, *kv_w8, *proj_w8, *mod_w8;
+    const float *q_s, *kv_s, *proj_s, *mod_s;
 } lcat_dit_audio_dev_w;
 
 int lcat_dit_audio_block_dev(const lcat_st_header *h, int layer,

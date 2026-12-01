@@ -5732,6 +5732,15 @@ int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes) {
     return rc;
 }
 
+int lcat_cuda_dev_download_bytes(void *host, const void *dev, size_t bytes) {
+    if (!dev || !host || !bytes) return set_error_msg("dev_download_bytes: bad arguments");
+    double t0 = xfer_now_ms();
+    int rc = set_cuda_error("cudaMemcpy(dev_download_bytes)",
+                            cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost));
+    xfer_account(bytes, xfer_now_ms() - t0, "dev_download_bytes");
+    return rc;
+}
+
 int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim,
                                 const void *down_bf16, int64_t rank,
                                 const void *up_bf16, int64_t out_dim,
@@ -5930,6 +5939,236 @@ int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
             lcat_add_bias_kernel<<<(int)((total + 255) / 256), 256>>>(
                 out, bias, out, (int)total, (int)n);
     }
+    return 1;
+}
+
+/* ==========================================================================
+ * M11a: int8 ConvRot W8A8 GEMM.
+ *
+ * ComfyUI never dequantises a ConvRot int8 weight for the DiT.  The Linear's
+ * weight stays a QuantizedTensor, so F.linear dispatches to
+ * comfy_kitchen.int8_linear (comfy_kitchen/backends/eager/quantization.py),
+ * whose maths is
+ *
+ *   x_rot = rotate(x, H_norm, 256)        grouped Hadamard, applied on the fly
+ *   xs    = rowmax|x_rot| / 127
+ *   xq    = round(x_rot / xs)             int8, one scale per token
+ *   acc   = xq @ wq^T                     int32 tensor-core GEMM
+ *   y     = acc * (xs[:,None] * ws[None,:]) + bias
+ *
+ * with wq the stored *rotated* int8 weight [n,k] and ws its per-output-channel
+ * scale [n].  The native path dequantised wq back to bf16 (un-rotating it) and
+ * ran a bf16 GEMM, which is where the 2.7x gap to Python came from: int8
+ * tensor cores are ~330 TOPS on this card against 174 TFLOPS of bf16, and the
+ * rotation + quantisation the bf16 path avoids cost far less than the GEMM
+ * saves.
+ *
+ * The rotation is the same regular Hadamard that lcat_convrot_hadamard_256
+ * applies on the host (H4 kron H4 kron H4 kron H4, scaled by 1/16), so the
+ * activation lands in the same basis the weight was rotated into.
+ * ======================================================================== */
+#define LCAT_ROT_GROUP 256
+
+/* Rotate one 256-long group held in shared memory with the radix-4 butterfly.
+ * `stride` doubles each pass; 256/(4*stride) groups x stride lanes = 64 work
+ * items per pass, all disjoint, so a warp covers them with __syncwarp. */
+__device__ __forceinline__ void lcat_hadamard_group(float *blk, int lane) {
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int stride = 1 << (2 * pass);
+        for (int idx = lane; idx < 64; idx += 32) {
+            const int grp = idx / stride;
+            const int off = idx - grp * stride;
+            float *b = blk + (size_t)grp * 4 * stride + off;
+            const float x0 = b[0], x1 = b[stride];
+            const float x2 = b[2 * stride], x3 = b[3 * stride];
+            const float sum = (x0 + x1) + (x2 + x3);
+            b[0] = sum - 2.0f * x3;
+            b[stride] = sum - 2.0f * x2;
+            b[2 * stride] = sum - 2.0f * x1;
+            b[3 * stride] = sum - 2.0f * x0;
+        }
+        __syncwarp();
+    }
+}
+
+/* One block per row: read x once into shared, rotate in place, take the row
+ * abs-max, then emit int8 + the per-row scale.  Doing rotation and
+ * quantisation in one kernel keeps the activation read to a single pass
+ * (0.59 GB per layer at production shape instead of 2.4 GB). */
+__global__ void lcat_rotquant_row_kernel(const float *__restrict__ x,
+                                         signed char *__restrict__ q,
+                                         float *__restrict__ xs,
+                                         int k, int groups) {
+    extern __shared__ float s[];
+    const int tid = threadIdx.x;
+    const int nthr = blockDim.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = nthr >> 5;
+    const int row = blockIdx.x;
+
+    const float *src = x + (size_t)row * (size_t)k;
+    for (int i = tid; i < k; i += nthr) s[i] = src[i];
+    __syncthreads();
+
+    for (int g = warp; g < groups; g += nwarp)
+        lcat_hadamard_group(s + (size_t)g * LCAT_ROT_GROUP, lane);
+    __syncthreads();
+
+    float mx = 0.0f;
+    for (int i = tid; i < k; i += nthr) {
+        const float a = fabsf(s[i]);
+        if (a > mx) mx = a;
+    }
+    #pragma unroll
+    for (int off = 16; off; off >>= 1)
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    __shared__ float red[32];
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        mx = (lane < nwarp) ? red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off; off >>= 1)
+            mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (lane == 0) red[0] = mx;
+    }
+    __syncthreads();
+
+    /* The butterfly produces the un-normalised H, i.e. 16x the normalised
+     * rotation the weight was built with.  Folding the 1/16 into the scale
+     * instead of into the values leaves the int8 codes identical (they only
+     * depend on the ratio) and saves a pass over the row. */
+    const float qscale = fmaxf(red[0] / 127.0f, 1e-30f);
+    const float inv = 1.0f / qscale;
+    signed char *dst = q + (size_t)row * (size_t)k;
+    for (int i = tid; i < k; i += nthr) {
+        /* rintf is round-half-to-even, matching torch.round in the reference */
+        float v = rintf(s[i] * inv);
+        v = fminf(fmaxf(v, -128.0f), 127.0f);
+        dst[i] = (signed char)(int)v;
+    }
+    if (tid == 0) xs[row] = qscale * 0.0625f;
+}
+
+/* out[m,n] = acc[m,n] * (xs[m] * ws[n]) + bias[n] */
+__global__ void lcat_i32_scale_kernel(const int32_t *__restrict__ acc,
+                                      const float *__restrict__ xs,
+                                      const float *__restrict__ ws,
+                                      const float *__restrict__ bias,
+                                      float *__restrict__ out, int n) {
+    const int row = blockIdx.y;
+    const float s = xs[row];
+    const int32_t *a = acc + (size_t)row * (size_t)n;
+    float *o = out + (size_t)row * (size_t)n;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += blockDim.x * gridDim.x) {
+        const float sc = ws ? (s * ws[i]) : s;
+        float v = (float)a[i] * sc;
+        if (bias) v += bias[i];
+        o[i] = v;
+    }
+}
+
+/* Transpose an int8 matrix: src [rows,cols] -> dst [cols,rows].  The ConvRot
+ * payload is stored [out,in] (PyTorch Linear layout) but the GEMM wants the
+ * [in,out] matrix, so residency keeps the transposed copy and the per-forward
+ * path never touches it again. */
+__global__ void lcat_i8_transpose_kernel(const signed char *__restrict__ src,
+                                         signed char *__restrict__ dst,
+                                         int rows, int cols) {
+    __shared__ signed char tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8)
+        if (x < cols && y + j < rows)
+            tile[threadIdx.y + j][threadIdx.x] = src[(size_t)(y + j) * cols + x];
+    __syncthreads();
+    x = blockIdx.y * 32 + threadIdx.x;
+    y = blockIdx.x * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8)
+        if (x < rows && y + j < cols)
+            dst[(size_t)(y + j) * rows + x] = tile[threadIdx.x][threadIdx.y + j];
+}
+
+static int rotquant_ready(void) {
+    static int done = 0;
+    if (done) return 1;
+    /* k can reach LCAT_DIT_FFN (11008) -> 44 KB of dynamic shared memory. */
+    cudaError_t e = cudaFuncSetAttribute(
+        lcat_rotquant_row_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        96 * 1024);
+    if (e != cudaSuccess) return set_cuda_error("rotquant attr", e);
+    done = 1;
+    return 1;
+}
+
+int lcat_cuda_dev_rotquant(const float *x, int64_t m, int64_t k,
+                           void *q_i8, float *xs) {
+    if (!x || !q_i8 || !xs || m <= 0 || k <= 0 || (k % LCAT_ROT_GROUP) ||
+        m > INT_MAX)
+        return set_error_msg("dev_rotquant: bad arguments");
+    if (!rotquant_ready()) return 0;
+    lcat_rotquant_row_kernel<<<(int)m, 256, (size_t)k * sizeof(float)>>>(
+        x, (signed char *)q_i8, xs, (int)k, (int)(k / LCAT_ROT_GROUP));
+    return set_cuda_error("dev_rotquant", cudaGetLastError());
+}
+
+int lcat_cuda_i8_transpose_into(const void *src_i8, int64_t rows, int64_t cols,
+                                void *dst_i8) {
+    if (!src_i8 || !dst_i8 || rows <= 0 || cols <= 0 ||
+        rows > INT_MAX || cols > INT_MAX)
+        return set_error_msg("i8_transpose: bad arguments");
+    dim3 blk(32, 8);
+    dim3 grid((unsigned)((cols + 31) / 32), (unsigned)((rows + 31) / 32));
+    lcat_i8_transpose_kernel<<<grid, blk>>>((const signed char *)src_i8,
+                                            (signed char *)dst_i8,
+                                            (int)rows, (int)cols);
+    return set_cuda_error("i8_transpose", cudaGetLastError());
+}
+
+int lcat_cuda_dev_gemm_i8(const void *a_i8, int64_t m, int64_t k,
+                          const void *w_i8, int64_t n, void *acc_i32) {
+    if (!a_i8 || !w_i8 || !acc_i32 || m <= 0 || k <= 0 || n <= 0 ||
+        m > INT_MAX || k > INT_MAX || n > INT_MAX)
+        return set_error_msg("dev_gemm_i8: bad arguments");
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+    const int32_t alpha = 1, beta = 0;
+    if (!set_cublas_error("cublasGemmEx(dev_gemm_i8)",
+            cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                         (int)n, (int)m, (int)k, &alpha,
+                         w_i8, CUDA_R_8I, (int)n,
+                         a_i8, CUDA_R_8I, (int)k,
+                         &beta, acc_i32, CUDA_R_32I, (int)n,
+                         CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT)))
+        return 0;
+    return 1;
+}
+
+int lcat_cuda_dev_scale_i32(const void *acc_i32, const float *xs,
+                            const float *w_scale, const float *bias,
+                            int64_t m, int64_t n, float *out) {
+    if (!acc_i32 || !xs || !out || m <= 0 || n <= 0 || m > 65535 || n > INT_MAX)
+        return set_error_msg("dev_scale_i32: bad arguments");
+    dim3 grid((unsigned)((n + 255) / 256), (unsigned)m);
+    if (grid.x > 1024) grid.x = 1024;
+    lcat_i32_scale_kernel<<<grid, 256>>>((const int32_t *)acc_i32, xs, w_scale,
+                                         bias, out, (int)n);
+    return set_cuda_error("dev_scale_i32", cudaGetLastError());
+}
+
+int lcat_cuda_dev_linear_w8a8(const float *x, int64_t m, int64_t k,
+                              const void *w_i8, const float *w_scale,
+                              int64_t n, const float *bias, void *q_i8,
+                              float *xs, void *acc_i32, float *out) {
+    if (!lcat_cuda_dev_rotquant(x, m, k, q_i8, xs)) return 0;
+    if (!lcat_cuda_dev_gemm_i8(q_i8, m, k, w_i8, n, acc_i32)) return 0;
+    if (!lcat_cuda_dev_scale_i32(acc_i32, xs, w_scale, bias, m, n, out))
+        return 0;
     return 1;
 }
 

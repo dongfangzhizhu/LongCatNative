@@ -410,6 +410,12 @@ target_link_libraries(lcat_gemm_bench PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_gemm_bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M11a ConvRot int8 W8A8 (comfy_kitchen.int8_linear parity) -------------
+add_executable(lcat_w8a8_test "${E}/native/tests/lcat_w8a8_test.c")
+target_link_libraries(lcat_w8a8_test PRIVATE lcat_engine lcatrt)
+set_target_properties(lcat_w8a8_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- M8i ConvRot -> bf16 device weight correctness -------------------------
 add_executable(lcat_convrot_bf16_test "${E}/native/tests/lcat_convrot_bf16_test.c")
 target_link_libraries(lcat_convrot_bf16_test PRIVATE lcat_engine lcatrt)

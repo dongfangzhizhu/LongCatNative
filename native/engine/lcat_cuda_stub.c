@@ -68,6 +68,31 @@ int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
 void *lcat_cuda_dev_weight_bf16(const float *h, int64_t k, int64_t n) {
     (void)h; (void)k; (void)n; return NULL;
 }
+int lcat_cuda_dev_rotquant(const float *x, int64_t m, int64_t k,
+                           void *q, float *xs) {
+    (void)x; (void)m; (void)k; (void)q; (void)xs; return 0;
+}
+int lcat_cuda_dev_gemm_i8(const void *a, int64_t m, int64_t k, const void *w,
+                          int64_t n, void *acc) {
+    (void)a; (void)m; (void)k; (void)w; (void)n; (void)acc; return 0;
+}
+int lcat_cuda_dev_scale_i32(const void *acc, const float *xs, const float *ws,
+                            const float *b, int64_t m, int64_t n, float *o) {
+    (void)acc; (void)xs; (void)ws; (void)b; (void)m; (void)n; (void)o; return 0;
+}
+int lcat_cuda_dev_linear_w8a8(const float *x, int64_t m, int64_t k,
+                              const void *w, const float *ws, int64_t n,
+                              const float *b, void *q, float *xs, void *acc,
+                              float *o) {
+    (void)x; (void)m; (void)k; (void)w; (void)ws; (void)n; (void)b; (void)q;
+    (void)xs; (void)acc; (void)o; return 0;
+}
+int lcat_cuda_i8_transpose_into(const void *s, int64_t r, int64_t c, void *d) {
+    (void)s; (void)r; (void)c; (void)d; return 0;
+}
+int lcat_cuda_dev_download_bytes(void *h, const void *d, size_t n) {
+    (void)h; (void)d; (void)n; return 0;
+}
 int lcat_cuda_dev_rmsnorm(const float *x, const float *g, int64_t r, int64_t d,
                           float *o) {
     (void)x; (void)g; (void)r; (void)d; (void)o; return 0;

@@ -98,6 +98,26 @@ int lcat_cuda_dev_linear_wbf16(const float *x, int64_t m, int64_t k,
                                float *out, void *scratch);
 /* Upload a [k,n] row-major F32 weight once, kept as bf16 on the device. */
 void *lcat_cuda_dev_weight_bf16(const float *host_w, int64_t k, int64_t n);
+/* M11a: ConvRot int8 W8A8 path, matching comfy_kitchen.int8_linear.
+ * Rotate each row's 256-groups with the normalised Hadamard butterfly and
+ * quantise per row (q_i8: m*k bytes, xs: m floats), then int8 tensor-core
+ * GEMM against a [k,n] int8 weight and its per-output-channel scale.
+ * acc_i32 holds m*n int32 and may alias `out` (same 4-byte element size). */
+int lcat_cuda_dev_rotquant(const float *x, int64_t m, int64_t k,
+                           void *q_i8, float *xs);
+int lcat_cuda_dev_gemm_i8(const void *a_i8, int64_t m, int64_t k,
+                          const void *w_i8, int64_t n, void *acc_i32);
+int lcat_cuda_dev_scale_i32(const void *acc_i32, const float *xs,
+                            const float *w_scale, const float *bias,
+                            int64_t m, int64_t n, float *out);
+int lcat_cuda_dev_linear_w8a8(const float *x, int64_t m, int64_t k,
+                              const void *w_i8, const float *w_scale,
+                              int64_t n, const float *bias, void *q_i8,
+                              float *xs, void *acc_i32, float *out);
+int lcat_cuda_i8_transpose_into(const void *src_i8, int64_t rows, int64_t cols,
+                                void *dst_i8);
+/* Byte-typed D2H, the counterpart of lcat_cuda_dev_upload_bytes. */
+int lcat_cuda_dev_download_bytes(void *host, const void *dev, size_t bytes);
 int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,
                           int64_t dim, float *out);
 int lcat_cuda_dev_layernorm(const float *x, const float *gain,

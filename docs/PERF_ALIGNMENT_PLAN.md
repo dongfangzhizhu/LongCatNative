@@ -2489,8 +2489,8 @@ step=8 都是 `e5a56b0bd8e54765`。
 |---|---:|---:|---|
 | 写 MP4 | 1.69 s | 2 s | **原生更快，无差距**（归因口径问题） |
 | Whisper | 0.65 s | 7 s | 原生实现：逐算子主机往返 |
-| VAE 解码 | 10.34 s | 44 s | 原生实现：F32 im2col SGEMM |
-| DiT 采样 | 90.73 s | 317 s | 原生实现：丢掉 int8，bf16 GEMM 只到 34% |
+| VAE 解码 | 10.34 s | 44 s | 原生实现：im2col 物化 + N=96 的 GEMM（见 §36） |
+| DiT 采样 | 90.73 s | 317 s | 原生实现：丢掉 int8，bf16 已到 82% 峰值（见 §36.3） |
 
 ### 34.2 写 MP4：原生已经更快
 
@@ -2526,13 +2526,16 @@ x264 medium（≈ComfyUI 默认）511 ms。**原生 468 ms，比 Python 侧 1.69
 反证：DiT 与 VAE 的 `upload_array`/`download_output` 调用数是 **0**，
 全程设备指针。whisper 是唯一的「主机张量 + 逐算子往返」遗留写法。
 
-### 34.4 VAE：F32 im2col SGEMM vs fp16 cuDNN
+### 34.4 VAE：im2col 物化 + N=96 的 GEMM（**已修正**）
 
-`lcat_cuda_vae_conv3d_dev` 在 MAC ≥ 1e7 时一律走 `vae_conv3d_sgemm_dev`
-（im2col + cuBLAS **SGEMM**）；全文件 bf16/fp16 命中 0 处。ComfyUI 的
-`vae_dtype` 在 GPU 上取 float16（`model_management.py:1286`），走张量核。
-按帧归一化：Python 0.065 s/帧 vs .NET 0.352 s/帧 = 5.4×，与 F32/fp16 的算力比吻合。
-M9o 的设备直连已经把「搬数据」吃掉了，剩下的是精度。
+> 修正（见 §36）：本节最初写「全文件 bf16/fp16 命中 0 处、走 SGEMM」是错的。
+> `vae_conv3d_sgemm_dev` 自 M9j 起默认就走 bf16（`LCAT_VAE_CONV_BF16`，
+> 用 `cublasGemmEx(CUDA_R_16BF, COMPUTE_32F)`），F32/TF32 只是回退。
+> 真正的瓶颈不是精度，是 im2col 的写放大与 N=96 的 GEMM 形状，实测见 §36。
+
+ComfyUI 的 `vae_dtype` 在 GPU 上取 float16（`model_management.py:1286`），走张量核。
+按帧归一化：Python 0.065 s/帧 vs .NET 0.352 s/帧 = 5.4×。
+M9o 的设备直连已经把「搬数据」吃掉了，剩下的是 im2col 物化与 GEMM 效率。
 
 ### 34.5 DiT：int8 被反量化成 bf16
 
@@ -2555,6 +2558,11 @@ bf16 段本身也只跑到 34%。1.9 × 2.3 ≈ 4.4×，与实测 3.5–4.8× �
 
 （§B0 的「cuBLAS int8 无收益 171 TOPS」指 cuBLAS 原生 int8 接口，
 不等于 convrot 自研 kernel 的天花板，两者不能混为一谈。）
+
+> 修正（见 §36.3）：本节把「32.5 TFLOP / 542 ms = 60 TFLOPS = 峰值的 34%」当成
+> bf16 还有 3 倍余量，是**聚合口径**造成的误判。把单层拆到子段后，
+> self-attention 段与 FFN 段各自都在 **142–143 TFLOPS（82% 峰值）**，
+> bf16 路线已经到顶。剩下的 1.9× 只能来自 int8 张量核，不能靠调 bf16。
 
 ### 34.6 实施顺序（按回收量）
 
@@ -2636,3 +2644,100 @@ ffmpeg PSNR = inf。
 注意：本作业的整体墙钟（428 s）不能与基线（383 s）直接比 —— 当天机器偏慢
 （`sample_segment` 327 s vs 317 s，`vae_encode_prev` 34 s vs 22 s）。
 按阶段看，只有 `whisper_encode` 一项发生了变化（7→5 s）。
+
+---
+
+## 36. M10b：VAE im2col 调度重写 + DiT 归因修正（已合入）
+
+### 36.1 先修正 §34.4 的错误结论
+
+§34.4 断言「`lcat_cuda_vae_conv3d_dev` 全文件 bf16 命中 0 处、一律 SGEMM」。
+读代码后发现相反：`vae_conv3d_sgemm_dev`（`lcat_cuda.cu:2959`）自 M9j 起
+**默认 bf16**，`LCAT_VAE_CONV_BF16=0` 才回退 TF32。所以「换成 bf16 卷积」
+这条建议在 M9j 就已经做完了，§34.6 的第 2 项优先级建立在错误前提上。
+
+真正的时间分布要靠 `LCAT_VAE_CONV_PROF=1`（把 conv 拆成 im2col / GEMM / scatter）
+才看得见。第一次跑出来的结果就已经说明问题：
+
+| 形状 | 调用数 | im2col | GEMM | scatter |
+|---|---:|---:|---:|---:|
+| 96→96 K=2592（up3 resblock） | 96 | 4137 ms | 2679 ms | 167 ms |
+| 192→192 K=5184（up2 resblock） | 96 | 2074 ms | 1292 ms | 88 ms |
+| 96→3 K=2592（head） | 16 | 821 ms | 443 ms | 11 ms |
+| 384→384 K=10368 | 68 | 543 ms | 674 ms | 23 ms |
+
+**im2col 比它喂的那次 GEMM 还贵。** 每个 conv 调用的列矩阵写入量 =
+`K × n_total × 2 B`，96×27×480×832 一次就是 16.6 GB，实测只有 382 GB/s。
+
+### 36.2 原因：每个元素七次整数除法
+
+`lcat_vae_im2col_bf16_kernel` 从一个扁平下标反解 `(ic, dt, dy, dx)` 和
+`(ot, oy, ox)`，其中 `k = idx / n_count`、`n = idx % n_count` 是 **64 位**除法，
+后面还有三次 `/kw`、`/kh`、`/kt` 和两次 `/out_w`、`/out_h`。
+按 8.28 G 元素/调用算，等于 215 个 lane-cycle/元素 —— 纯整数运算，跟带宽无关。
+
+新调度（`lcat_vae_im2col_bf16_tiled_kernel`）：
+
+- `blockIdx.y` = 卷积核下标 `k` → 反解只做一次，且对整块是均匀值；
+- `blockIdx.z` = 帧号 `ot`，`blockIdx.x` = `ox` 的分块；
+- `oy` 退化成普通循环变量，热循环里**一次除法都没有**。
+
+关键细节：一个 n-chunk 在 `(ot, oy)` 上是一段连续行，所以必须在块内先把行区间
+夹紧，并且把 grid 的 z 维收缩到该 chunk 真正覆盖的帧。第一版漏了这两点，
+每个 chunk 仍然铺满整个 grid、480 行里只有 62 行有用（约 62× 空转），
+结果比旧调度还慢（35 s vs 21.4 s）—— 修正后才拿到收益。
+
+### 36.3 结果
+
+| 形状 | im2col 改前 | 改后 | |
+|---|---:|---:|---:|
+| 96→96 K=2592 | 4137 ms | 2800 ms | −32% |
+| 192→192 K=5184 | 2074 ms | 1408 ms | −32% |
+| 96→3 K=2592 | 821 ms | 573 ms | −30% |
+| 192→96 K=1728 | 414 ms | 312 ms | −25% |
+| **合计** | **8.3 s** | **5.7 s** | ≈850 GB/s，接近 HBM 上限 |
+
+解码（`VAE_BENCH_T=24`，60×104 → 93 帧 480×832）：**21.4 s → 19.9 s**。
+
+一致性：**逐位相同**。tap 顺序、边界处理和 bf16 舍入都没动，
+`lcat_vae_bench` 输出哈希 `fnv=1d0ca7298d8ad0ed`、rms 0.3209、max 1.1973 与改前一致；
+`lcat_l5_vae_test` cosine 1.000000000、max 4.77e-6 不变。
+`LCAT_VAE_IM2COL=flat` 可切回旧调度做 A/B。
+
+### 36.4 顺带修掉的两个误读
+
+1. `LCAT_VAE_IO_PROF` 现在打印每次搬移的 `(channels, frames, offset, n)` 几何。
+   之前 `up2` 的 io 里那 16 条 `27.4 MB @ 0.35 GB/s` 被当成 up2 的输出下载，
+   实际是 **head 的 3 通道 RGB 写出**（`C=3 T=93`）—— up2 的输出根本没落主机，
+   M9o 直连给了 up3。没有几何信息就分不清是谁的账。
+2. `up_dev_chunk` 里 `up_flag` 分支的逐帧空间上采样原本落在 io 桶里，
+   看起来像传输时间。加一条 `DEV_MARK(s, t_conv)` 后可见它其实是 96 次
+   单帧 3×3 GEMM，约 615 ms。
+
+### 36.5 DiT 归因修正：bf16 已经到 82%，余量在 int8
+
+`LCAT_DIT_FINE=1` 在真实尺寸（`DIT_T=24 DIT_H=60 DIT_W=104`，35880+1560 token，
+d=4096 / ffn=11008 / 32 头）下把单层拆开：
+
+| 子段 | ms/层 | 算力 | 占 bf16 峰值 |
+|---|---:|---|---:|
+| self（QKV+attn+O 整段） | 197 | 28.0 TFLOP / 0.197 s = 142 TFLOPS | **82%** |
+| ffn（SwiGLU 三矩阵） | 71 | 10.1 TFLOP / 0.071 s = 143 TFLOPS | **82%** |
+| cross | 25 | ~0.96 TFLOP → 38 TFLOPS | 22% |
+| cond（仅首次前向，缓存命中后跳过） | 95 | — | — |
+| mod | 8 | — | — |
+| other | 35 | 未插桩区间 | — |
+
+结论：§34.5 的「60 TFLOPS = 34%，bf16 还有 2.3 倍」是**聚合口径**的误判——
+它把 cross/cond/mod/other 这些访存受限的子段摊到了总量上。分开看，
+两个主段都已经贴着 bf16 稠密峰值跑，**再调 bf16 没有空间**。
+
+因此 DiT 的 ~170 s 只能来自 int8 张量核（330 TOPS，1.9× 精度红利）：
+QKV/O 投影、FFN 三矩阵、attention 的 QK^T/AV 都是可以走 W8A8 的 GEMM。
+按 250 TOPS 估算，self 197→120、ffn 71→42，单层 430→300 ms，
+DiT 317→225 s 量级。这需要写 convrot 融合的 int8 GEMM（权重保持 I8 常驻、
+kernel 内按 tile 反量化），属于独立的大改动，尚未开始。
+
+次一级、成本低得多的是 `other` 的 35 ms/层（≈27 s）：它是 `total` 减掉所有
+已插桩区间后的残值，说明 `block_two_stream` 里还有一段没被计时覆盖。
+LoRA 增量已经用 `LCAT_DIT_NOLORA=1` A/B 排除（self/ffn 基本不变）。

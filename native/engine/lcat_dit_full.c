@@ -520,17 +520,26 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
             uint64_t fb = 0, tb = 0;
             if (!lcat_cuda_mem_info(&fb, &tb)) { free(per_layer); return 1; }
             uint64_t budget = fb > margin ? fb - margin : 0;
-            /* M1/A3: "whatever is free" is the wrong budget.  Measured on a
-             * 24 GB card: 16 or 24 resident layers run at 295-307 ms/layer,
-             * 32 layers collapse to 6.6 s/layer and 48 to 8.6 s/layer, because
-             * the driver starts paging once the process' committed VRAM gets
-             * close to the device limit.  The cliff is at ~15 GB live, not at
-             * "free VRAM = 0".  So cap the whole live set (residency + the
-             * activation margin) at 60% of the card and let the streaming path
-             * handle the rest -- it only costs ~50 ms/layer. */
+            /* M1/A3 measured a cliff at ~15 GB live on a 24 GB card: 16 or 24
+             * resident layers ran at 295-307 ms/layer, 32 collapsed to
+             * 6.6 s/layer and 48 to 8.6 s/layer, so the live set was capped at
+             * 60% of the card and the rest left to the streaming path.
+             *
+             * M10d re-measured that on the current code and the cliff is gone:
+             * with 48/48 resident the whole live set is ~21 GB (12.96 GB I8 +
+             * pool + the activation peak) and a 48-layer forward runs at
+             * 15.35-15.81 s versus 16.37-16.80 s at 24/48.  The earlier
+             * collapse was the pre-M9o activation working set, which the device
+             * handoff and the fused head have since removed.
+             *
+             * So the ceiling goes to 90%, which on this card keeps all 48
+             * layers.  The free-VRAM test below still gates it, and
+             * LCAT_DIT_WRES_PCT keeps the old value reachable, so a smaller
+             * card or a busier one degrades to fewer layers instead of paging.
+             * The win is the avoided I8 H2D: 24 layers x 270 MB per forward. */
             uint64_t ceiling = 0;
             {
-                double frac = 0.60;
+                double frac = 0.90;
                 const char *fe = getenv("LCAT_DIT_WRES_PCT");
                 if (fe && *fe) {
                     long v = strtol(fe, NULL, 10);

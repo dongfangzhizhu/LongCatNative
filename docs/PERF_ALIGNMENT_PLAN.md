@@ -3322,7 +3322,7 @@ M10d 的 A/B 是在 `DIT_T=24 H=60 W=104`（35880+1560 token）上做的，
 
 ---
 
-## 45. M11f：路由点积走 shared 中转 —— 逐位一致，端到端 419.0 → 381.2 s
+## 45. M11f：路由点积走 shared 中转 —— 逐位一致，端到端 419.0 → 386 s
 
 ### 45.1 目标
 
@@ -3352,11 +3352,14 @@ M11f 的错误前提是"每指令事务数就是放大倍数"，但正确的前�
     tag                     数值路径              md5                               端到端
     m11e-route-revert       串行（§44 撤销后）   cca4947ddfade8aa630ac1ca344290dc  419.0 s
     m11f-route-shared       shared 中转          cca4947ddfade8aa630ac1ca344290dc  381.2 s
+    m11f-route-shared-r2    shared 中转（复现）  cca4947ddfade8aa630ac1ca344290dc  390.8 s
 
-产物 md5 与 M10a 基线**逐字节相同**，说明这一轮只动了访存。
+两次复现差 9.6 s（2.5%），常驻层数一样（20/48 → 22/48），所以是磁盘/页缓存
+的run-to-run 噪声，不是配置差异。取两次均值 386 s，相对串行版省 **33 s（8%）**，
+md5 三次全等。
 
 作为对照，被撤销的 M11c（warp 归约）是 364.1 s，md5 `84e4518d…` ——
-它更快但数值不同，不能收。M11f 在保持逐位一致的前提下拿回了其中 38 s。
+它更快但数值不同，不能收。M11f 在保持逐位一致的前提下拿回了其中约 2/3。
 
 ### 45.4 教训
 
@@ -3410,3 +3413,58 @@ cuBLAS 只拿到一半。生产形状上 bf16 已经跑到 127 TFLOPS（77% 峰�
 TN 形式，自研 kernel 不需要 cuBLAS 那条 `i8_transpose_into`。
 
 （§46.3 的实测见后续小节。）
+
+### 46.4 实测：自研 int8 MMA 到 280-327 TOPS，且与 cuBLAS 逐位相同
+
+`lcat_cuda_dev_gemm_i8_mma`（`build-cuda/bin/lcat_i8mm_test.exe`，空载）：
+
+    m=35880  k=4096   n=4096    cuBLAS 133.5 TOPS   mma 280.2 TOPS   2.10x
+    m=35880  k=4096   n=11008   cuBLAS 170.2 TOPS   mma 282.1 TOPS   1.66x
+    m=35880  k=11008  n=4096    cuBLAS 181.4 TOPS   mma 326.5 TOPS   1.80x
+
+327/330 = 99% dense 峰值。整数累加是精确的，所以和 cuBLAS 的比对是**相等**
+而不是容差：三形状 0/2097152、0/5636096、0/2097152 个 int32 不同。
+
+实现要点：
+- ConvRot 权重是 `[n,k]`、k 连续，正好是 `mma` 需要的 TN 形式，
+  cuBLAS 那条 `i8_transpose_into` 也不再需要；
+- 128×128 block，BK=64，8 warp 4×2（warp tile 32×64），两级 cp.async；
+- shared 行距 64 → **80** 字节：cp.async 的目标必须 16 字节对齐（68 会
+  直接 `misaligned address`），而 80 同时把 A fragment 的 8 个行组 × 4 个
+  列组映到 32 个 bank 上各一次，fragment 读完全无冲突；
+- `mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32` —— 注意类型
+  串是四个限定符 `s32.s8.s8.s32`，写成 `s8.s8.s32` ptxas 会报
+  "Unexpected instruction types"，而且**所有架构都报**，不是 arch 问题。
+
+### 46.5 接入 DiT 的账（下一步）
+
+按上面的实测换算到单层：
+
+    桶          bf16 现状    int8 预期    依据
+    qkv           28.3        ~12.9       3 x 1.20 TFLOP @ 280 TOPS
+    oproj          9.2         ~4.3
+    ffn           70.6        ~32.9       3.24+3.24+3.24 TFLOP
+    cross q/o      ~17         ~8.6
+    rotquant         0         ~5          激活读 0.59-1.58 GB/次
+    --------------------------------------------
+    合计          133         ~64
+
+单层 266 → ~197 ms，前向 12.8 → ~9.5 s，作业 362 → ~270 s（-25%）。
+
+而且这还顺带解决两件事：
+1. 权重不必再反量化成 bf16，`devdeq` 那 12 ms/层消失；
+2. 常驻预算从"每层 270 MB int8 + 每次反量化"变成"每层 270 MB int8
+   直接用"，同显存能常驻的层数翻倍，流送的 24.6 ms/层也一起掉。
+
+**为什么这一轮没直接接进去**：现在 `lcat_dev_weights` 的 15 个槽全是 bf16，
+residency / 流送 / 三个设备链都按 bf16 布局写死。只接 FFN 会让每层多出
+一份 int8 副本（270 MB），常驻层数反而从 20 掉到 12 —— 必须 11 个矩阵一起
+换成 int8 才划算，那是一次跨 `devw`、`dev_resident`、`dev_wpool`、
+`self_attn_dev`、`cross_attn_dev`、`ffn_dev_run_normed` 的改动，得单独一轮
+做，并且用产物比对（而不是 md5，因为数值会变）来验收。
+
+验收口径也要换：int8 激活量化会改变输出，**不能再用 mp4 md5 当门禁**。
+替代门禁是两层：
+1. 单元级：int8 linear 对 f32 参考 cos ≥ 0.9999（M11a 实测 0.99996）；
+2. 端到端：对 Python 参考输出的逐帧 PSNR/SSIM，而不是对自己的 bf16 产物。
+   注意 Python 的 DiT 本来就是 W8A8，所以这一步是**更接近**参考而不是偏离。

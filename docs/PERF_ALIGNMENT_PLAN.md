@@ -2572,3 +2572,67 @@ token 数（原生 125 帧 vs Python 173 帧）与 kernel 成熟度。
 完整度量与复现脚本：`bench/stage_gap_analysis.log`、
 `bench/whisper_model_ab.log`、`bench/ref/mp4_write_bench.py`、
 `bench/ref/whisper_ab.py`、`bench/ref/run_ref_staged.py`（`WHISPER_MODEL` 环境变量切换）。
+
+---
+
+## 35. M10a：Whisper 前向整体设备化（已合入）
+
+### 35.1 改动
+
+`native/engine/lcat_whisper.c` 新增 `whisper_layers_dev()`：整栈 32 层全程用设备
+指针，只把权重搬进去、把残差流搬出来。`LCAT_WHISPER_DEV=0` 保留旧的
+「主机张量 + 逐算子往返」循环做 A/B 与数值基线。
+
+配套新增两个设备端原语（`lcat_cuda.cu`）：
+- `lcat_cuda_dev_gelu(x, n, out)`（可原地）
+- `lcat_cuda_dev_layernorm_eps(x, gain, bias, rows, dim, eps, out)`
+
+### 35.2 关键坑：LayerNorm 的 eps 不能借用
+
+`lcat_cuda_dev_layernorm` 硬编码 `eps=1e-6`（DiT 用的），而 Whisper 的
+`nn.LayerNorm` 默认是 `1e-5`。只改这一个参数，max abs 误差就从 2.79e-01 涨到
+1.90（门禁 tol 1.36），看起来像「bf16 精度不够」，实际是 eps 错了。
+新增 `_eps` 变体后 DiT 保持 1e-6，Whisper 传 `WH_EPS`。
+
+### 35.3 bf16 权重：试过，否决
+
+| 权重精度 | 上传量/层 | 门禁 | 32 层墙钟 |
+|---|---:|---|---:|
+| F32 设备 GEMM | 78.6 MB | ALL PASS（max 2.79e-01） | 2653 ms |
+| bf16 + 设备 GEMM | 39.3 MB | FAIL（max 4.03, rms 1.05e-2） | 2925 ms |
+
+bf16 **又慢又差**：`lcat_cuda_dev_weight_bf16` 要额外分配一份 F32 暂存再跑转换
+kernel，比直接 F32 上传更贵。所以保留 F32 设备 GEMM。
+
+### 35.4 结果
+
+`lcat_whisper_test` + `whisper_large_v3_encoder_int8_convrot`，32 层：
+
+| | 1 层 | 32 层 | 每层斜率 |
+|---|---:|---:|---:|
+| `LCAT_WHISPER_DEV=0`（旧） | 561 ms | 5143 ms | 147.8 ms |
+| `LCAT_WHISPER_DEV=1`（新） | 517 ms | 2613 ms | 67.6 ms |
+
+编码本体 **4.58 s → 2.10 s（2.18×）**。端到端 `whisper_encode` 阶段
+**7 s → 5 s**（作业日志秒级分辨率）。
+
+**数值逐位一致**：两条路径打印的 34 层统计（x0 + l0..l31 + final）逐行 diff 为空；
+端到端产物 md5 与改动前完全相同（`cca4947ddfade8aa630ac1ca344290dc`），
+ffmpeg PSNR = inf。
+
+门禁：whisper（两路）、ops、cuda、l1(sol_attn)、dit_align 全绿。
+
+### 35.5 剩余瓶颈
+
+2.10 s 里绝大部分仍是**每次调用重新读权重**：1.26 GB 从 safetensors mmap 读出、
+在主机上 int8→F32 反量化、再做 [out,in]→[in,out] 转置（19.66 M 元素/层），
+然后 78.6 MB/层 H2D。下一步（未做）：
+- 读原始 I8 + scale（19.66 MB/层），用已有的
+  `lcat_cuda_convrot_dequantize_bf16_dev` 在设备上反量化并直接产出 [in,out]，
+  省掉主机反量化与转置；
+- 或让 cuBLAS 用 `CUBLAS_OP_T` 直接吃 [out,in] 布局，省掉转置。
+两项合计预计再省 1~1.5 s。
+
+注意：本作业的整体墙钟（428 s）不能与基线（383 s）直接比 —— 当天机器偏慢
+（`sample_segment` 327 s vs 317 s，`vae_encode_prev` 34 s vs 22 s）。
+按阶段看，只有 `whisper_encode` 一项发生了变化（7→5 s）。

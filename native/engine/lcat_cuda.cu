@@ -2911,6 +2911,80 @@ __global__ void lcat_vae_im2col_bf16_kernel(
     }
 }
 
+/* M10b: im2col with the tap decomposition hoisted out of the inner loop.
+ *
+ * The generic kernel above derives (ic, dt, dy, dx) and (ot, oy, ox) from one
+ * flat index, i.e. five integer divisions per output element.  On the decoder's
+ * real shapes that is what limits the copy: 96x27x480x832 writes 16.6 GB per
+ * call but ran at 382 GB/s, and the whole conv split measured 4137 ms im2col
+ * against 2679 ms GEMM for the up3 resblocks.
+ *
+ * Here blockIdx.y is k (so the tap decomposition happens once per block, on a
+ * value uniform across it), blockIdx.z is ot, blockIdx.x tiles ox, and oy is a
+ * plain loop counter.  Nothing inside the hot loop divides.  Writes stay
+ * coalesced because consecutive threadIdx.x means consecutive ox, hence
+ * consecutive n.
+ *
+ * The bounds handling is split the same way: a tap whose t or x coordinate is
+ * out of range zeroes its whole column, and only the y coordinate varies per
+ * iteration, so the common case is a single compare on iy.
+ *
+ * Numerically identical to the generic kernel: same taps, same bf16 rounding. */
+__global__ void lcat_vae_im2col_bf16_tiled_kernel(
+    const float *__restrict__ x, __nv_bfloat16 *__restrict__ col,
+    int in_t, int in_h, int in_w,
+    int kt, int kh, int kw, int st, int sh, int sw, int pad_t, int pad_s,
+    int out_t, int out_h, int out_w,
+    int n_begin, int n_count, int ot_first) {
+    /* The caller chunks n; every chunk is a contiguous run of (ot, oy) rows,
+     * so clamp the row range up front.  Without this the grid still covers
+     * every ot for every chunk and ~62x of the launched rows do nothing. */
+    const long frame = (long)out_h * out_w;
+    const long lo = n_begin, hi = (long)n_begin + n_count;
+    const int ot = ot_first + blockIdx.z;
+    if (ot < 0 || ot >= out_t) return;
+    const long base = (long)ot * frame;
+    if (hi <= base || lo >= base + frame) return;
+    const long rlo = (lo > base ? lo - base : 0) / out_w;
+    long rhi_num = (hi < base + frame ? hi - base : frame);
+    const int oy0 = (int)rlo;
+    int oy1 = (int)((rhi_num + out_w - 1) / out_w);
+    if (oy1 > out_h) oy1 = out_h;
+
+    const int k = blockIdx.y;
+    int rem = k;
+    const int dx = rem % kw; rem /= kw;
+    const int dy = rem % kh; rem /= kh;
+    const int dt = rem % kt; rem /= kt;
+    const int ic = rem;
+    const int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ox >= out_w) return;
+
+    const int n_t_base = (ot * out_h) * out_w;
+    const int n_end = n_begin + n_count;
+    __nv_bfloat16 *dst = col + (long)k * n_count - n_begin;
+    const int it = ot * st + dt - pad_t;
+    const int ix = ox * sw + dx - pad_s;
+    const int iy0 = dy - pad_s;
+    const __nv_bfloat16 zero = __float2bfloat16(0.0f);
+
+    if (it < 0 || it >= in_t || ix < 0 || ix >= in_w) {
+        for (int oy = oy0; oy < oy1; ++oy) {
+            const int ng = n_t_base + oy * out_w + ox;
+            if (ng >= n_begin && ng < n_end) dst[ng] = zero;
+        }
+        return;
+    }
+    const float *xp = x + ((long)ic * in_t + it) * in_h * in_w + ix;
+    for (int oy = oy0; oy < oy1; ++oy) {
+        const int ng = n_t_base + oy * out_w + ox;
+        if (ng < n_begin || ng >= n_end) continue;
+        const int iy = oy * sh + iy0;
+        dst[ng] = __float2bfloat16(
+            (iy >= 0 && iy < in_h) ? xp[(long)iy * in_w] : 0.0f);
+    }
+}
+
 /* Fold the bias and scatter the [O, n_count] GEMM result back into the
  * [O, n_total] output, which is not contiguous along n once chunked. */
 __global__ void lcat_vae_conv_scatter_kernel(
@@ -3023,14 +3097,37 @@ static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
         long col_elems = k_total * count;
         int blocks = (int)((col_elems + 255) / 256);
         if (blocks > 65535) blocks = 65535;
-        if (use_bf16)
-            lcat_vae_im2col_bf16_kernel<<<blocks, 256>>>(
-                d_x, (__nv_bfloat16 *)sc->dcol, desc->in_channels, in_t, in_h, in_w,
-                desc->kernel_t, desc->kernel_h, desc->kernel_w,
-                desc->stride_t, desc->stride_h, desc->stride_w,
-                desc->pad_front, desc->pad_spatial,
-                out_t, out_h, out_w, k_total, (int)begin, n_count);
-        else
+        if (use_bf16) {
+            /* M10b: one block per (k, ox-tile, ot) so the tap and coordinate
+             * decomposition costs nothing per element.  Falls back to the
+             * flat kernel if a grid dimension would overflow, or when
+             * LCAT_VAE_IM2COL=flat asks for the old schedule (A/B tests). */
+            const char *ime = getenv("LCAT_VAE_IM2COL");
+            const int flat_im = ime && !strcmp(ime, "flat");
+            if (!flat_im && k_total <= 65535 && out_t <= 65535) {
+                const long frame = (long)out_h * out_w;
+                const int ot_first = (int)(begin / frame);
+                long last = begin + count - 1;
+                int ot_last = (int)(last / frame);
+                if (ot_last >= out_t) ot_last = out_t - 1;
+                dim3 g((unsigned)((out_w + 255) / 256), (unsigned)k_total,
+                       (unsigned)(ot_last - ot_first + 1));
+                lcat_vae_im2col_bf16_tiled_kernel<<<g, 256>>>(
+                    d_x, (__nv_bfloat16 *)sc->dcol, in_t, in_h, in_w,
+                    desc->kernel_t, desc->kernel_h, desc->kernel_w,
+                    desc->stride_t, desc->stride_h, desc->stride_w,
+                    desc->pad_front, desc->pad_spatial,
+                    out_t, out_h, out_w, (int)begin, n_count, ot_first);
+            } else {
+                lcat_vae_im2col_bf16_kernel<<<blocks, 256>>>(
+                    d_x, (__nv_bfloat16 *)sc->dcol, desc->in_channels, in_t,
+                    in_h, in_w,
+                    desc->kernel_t, desc->kernel_h, desc->kernel_w,
+                    desc->stride_t, desc->stride_h, desc->stride_w,
+                    desc->pad_front, desc->pad_spatial,
+                    out_t, out_h, out_w, k_total, (int)begin, n_count);
+            }
+        } else
             lcat_vae_im2col_kernel<<<blocks, 256>>>(
                 d_x, (float *)sc->dcol, desc->in_channels, in_t, in_h, in_w,
                 desc->kernel_t, desc->kernel_h, desc->kernel_w,
@@ -3886,9 +3983,11 @@ static int vae_frames_staged(const float *hbuf, float *dbuf, int channels,
     if (io_prof) {
         double mb = (double)channels * row * sizeof(float) / (1024.0 * 1024.0);
         fprintf(stderr, "vae-io %s %6.1f MB  cpu %7.1f ms (%5.2f GB/s)  "
-                "xfer %7.1f ms (%5.2f GB/s)\n", download ? "down" : "up  ", mb,
+                "xfer %7.1f ms (%5.2f GB/s)  [C=%d T=%d off=%d n=%d]\n",
+                download ? "down" : "up  ", mb,
                 t_cpu, t_cpu > 0 ? mb / t_cpu / 1.048576 : 0.0,
-                t_xfer, t_xfer > 0 ? mb / t_xfer / 1.048576 : 0.0);
+                t_xfer, t_xfer > 0 ? mb / t_xfer / 1.048576 : 0.0,
+                channels, frames, offset, n);
     }
     return 1;
 }

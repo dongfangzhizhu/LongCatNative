@@ -1244,6 +1244,9 @@ static int up_dev_chunk(vae_up_dev *s, const float *d_in, int n, int a, int t,
             }
         }
         if (!ok) return 0;
+        /* The per-frame upsample is conv work, not transfer: keeping it in the
+         * io bucket hid 96 single-frame 3x3 GEMMs behind the download time. */
+        DEV_MARK(s, t_conv);
     }
     {
         const float *chunk = up->up_flag ? s->out_chunk : src;

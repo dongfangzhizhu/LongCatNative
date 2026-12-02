@@ -168,6 +168,13 @@ int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim
                                 const void *down_bf16, int64_t rank,
                                 const void *up_bf16, int64_t out_dim,
                                 float scale, float *out_dev);
+/* Same delta when the caller already holds x as bf16 (one cast can feed the
+ * q/k/v group or the ffn w1/w3 pair). */
+int lcat_cuda_dev_lora_bf16_add_pre(const void *x_bf16, int64_t rows,
+                                    int64_t in_dim, const void *down_bf16,
+                                    int64_t rank, const void *up_bf16,
+                                    int64_t out_dim, float scale,
+                                    float *out_dev);
 /* Fold the same delta into the bf16 weight itself (one GEMM per layer). */
 /* M9f: cast once, then GEMM with the bf16 operand directly. */
 int lcat_cuda_dev_cast_bf16(void *dst_bf16, const float *src, size_t n);

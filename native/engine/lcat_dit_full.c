@@ -33,6 +33,31 @@
 #define LCAT_DIT_EPS 1e-6f
 #define LCAT_DEFAULT_FFN_CHUNK 8192
 
+/* M11j: the bypass-LoRA deltas of self-attn q/k/v and of the FFN's w1/w3 all
+ * read one activation.  Grouping them lets lcat_lora_delta_dev_shared cast that
+ * activation to bf16 once instead of once per module, which used to cost more
+ * than the two GEMMs it fed (3 redundant [rows,4096] casts per block). */
+static int lora_group2(const lcat_lora_ctx *lora, int layer,
+                       lcat_lora_module_id a, lcat_lora_module_id b,
+                       const float *x, int64_t rows, float *oa, float *ob,
+                       char *error, size_t size) {
+    const lcat_lora_module_id mods[2] = {a, b};
+    float *outs[2] = {oa, ob};
+    return lcat_lora_delta_dev_shared(lora, layer, mods, 2, x, rows, outs,
+                                      error, size);
+}
+
+static int lora_group3(const lcat_lora_ctx *lora, int layer,
+                       lcat_lora_module_id a, lcat_lora_module_id b,
+                       lcat_lora_module_id c, const float *x, int64_t rows,
+                       float *oa, float *ob, float *oc,
+                       char *error, size_t size) {
+    const lcat_lora_module_id mods[3] = {a, b, c};
+    float *outs[3] = {oa, ob, oc};
+    return lcat_lora_delta_dev_shared(lora, layer, mods, 3, x, rows, outs,
+                                      error, size);
+}
+
 /* M8b: LCAT_DIT_PROF=1 splits a full forward into weight fetch/dequant and
  * block compute.  The 48-layer default measured 54 min without producing an
  * MP4, and the plan blamed per-step re-dequantisation; measuring is cheaper
@@ -1639,11 +1664,8 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
                                 dw->i8[10], dw->sc[10], ffn, NULL, axs, d_h3,
                                 d_h3) ||
             (!g_dit_nolora &&
-             !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W1,
-                                  xs, count, d_h1, error, size)) ||
-            (!g_dit_nolora &&
-             !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W3,
-                                  xs, count, d_h3, error, size)) ||
+             !lora_group2(lora, layer, LCAT_LORA_FFN_W1, LCAT_LORA_FFN_W3,
+                          xs, count, d_h1, d_h3, error, size)) ||
             (need_g32
                  ? !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g)
                  : !lcat_cuda_dev_silu_mul_bf16(d_h1, d_h3, count * ffn,
@@ -1866,12 +1888,12 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
         /* M8f: q/k/v LoRA deltas on device before rmsnorm.  cross_attn.o has
          * no LoRA module in the checkpoint, so it stays on the base weight. */
         if (ok && lora && lora->active >= 0) {
+            /* q reads the noise activation, k/v share the text context. */
             ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_CROSS_ATTN_Q,
                                      d_fn, rows, d_cq, error, size) &&
-                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_CROSS_ATTN_K,
-                                     d_ctx, ctx, d_ck, error, size) &&
-                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_CROSS_ATTN_V,
-                                     d_ctx, ctx, d_cv, error, size);
+                 lora_group2(lora, layer, LCAT_LORA_CROSS_ATTN_K,
+                             LCAT_LORA_CROSS_ATTN_V, d_ctx, ctx, d_ck, d_cv,
+                             error, size);
         }
         if (ok) {
             int use_tc_cross = (HD == 128);
@@ -2010,12 +2032,9 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
              dev_linear(d_nm, rows, D, devw->sk, devw->i8[1], devw->sc[1], D, d_kb, d_k, scratch) &&
              dev_linear(d_nm, rows, D, devw->sv, devw->i8[2], devw->sc[2], D, d_vb, d_v, scratch);
         if (ok && lora && lora->active >= 0) {
-            ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_Q,
-                                     d_nm, rows, d_q, error, size) &&
-                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_K,
-                                     d_nm, rows, d_k, error, size) &&
-                 lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_V,
-                                     d_nm, rows, d_v, error, size);
+            ok = lora_group3(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                             LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
+                             d_nm, rows, d_q, d_k, d_v, error, size);
         }
         if (ok)
             ok = lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
@@ -2241,12 +2260,9 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     /* M8f: add the bypass LoRA deltas to q/k/v on the device before rmsnorm
      * and RoPE, matching the host path's linear_lora_fwd ordering. */
     if (ok && lora && lora->active >= 0) {
-        ok = lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_Q,
-                                 d_nm, rows, d_q, error, size) &&
-             lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_K,
-                                 d_nm, rows, d_k, error, size) &&
-             lcat_lora_delta_dev(lora, layer, LCAT_LORA_SELF_ATTN_V,
-                                 d_nm, rows, d_v, error, size);
+        ok = lora_group3(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                         LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
+                         d_nm, rows, d_q, d_k, d_v, error, size);
     }
     if (ok)
         ok = lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&

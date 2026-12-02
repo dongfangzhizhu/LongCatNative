@@ -134,6 +134,16 @@ int lcat_cuda_dev_lora_bf16_add(const float *x, int64_t r, int64_t id,
     (void)x; (void)r; (void)id; (void)dn; (void)rk; (void)up; (void)od;
     (void)sc; (void)o; return 0;
 }
+int lcat_cuda_dev_lora_bf16_add_pre(const void *xb, int64_t r, int64_t id,
+                                    const void *dn, int64_t rk,
+                                    const void *up, int64_t od,
+                                    float sc, float *o) {
+    (void)xb; (void)r; (void)id; (void)dn; (void)rk; (void)up; (void)od;
+    (void)sc; (void)o; return 0;
+}
+int lcat_cuda_dev_cast_bf16(void *dst, const float *src, size_t n) {
+    (void)dst; (void)src; (void)n; return 0;
+}
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *c, const float *s,
                              int64_t r, int64_t d, int hk) {
     (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hk; return 0;

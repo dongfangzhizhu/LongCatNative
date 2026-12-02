@@ -3908,3 +3908,36 @@ q 拷进去、算完再把 noise 段拷出来。现在入口多一个 `off`：
 
 仍未做：UMT5 整链设备化、Whisper 精度方案、VAE Decoder cuDNN 路线（P1-3），
 以及空载后的 `rep1/rep2` 端到端计时。
+
+## 52. P0-3 补：LoRA delta 的激活只 cast 一次
+
+§50.3 做完了 LoRA 权重常驻和双折 Bug，但 `lcat_cuda_dev_lora_bf16_add` 仍然
+每次调用都把 `x` 从 F32 cast 成 BF16。一个 DiT block 里：
+
+| 分组 | 读同一份激活的模块 | 旧 cast 次数 |
+| --- | --- | --- |
+| self-attn | q, k, v ← `d_nm` | 3（冗余 2） |
+| cross-attn | k, v ← `d_ctx` | 2（冗余 1） |
+| ffn | w1, w3 ← `xs` | 2（冗余 1） |
+
+也就是每 block 4 次多余的 `[rows,4096]` F32→BF16 转换。M9f 已经量过这个
+转换本身和一次 GEMM 同量级（8192 行 4.6 ms），所以它并不是可以忽略的常数项。
+
+做法：
+
+- `lcat_cuda_dev_lora_bf16_add_pre(x_bf16, ...)`：接受已经 cast 好的 bf16
+  激活，只做两次 `cublasGemmEx`；原来的入口变成「cast 一次 + 调用 pre」。
+- `lcat_lora_delta_dev_shared(ctx, layer, mods[], nmods, x, rows, outs[], ...)`：
+  一个组内共用一个 stack 作用域的 `lora_cast`（`buf/rows/in_dim/valid`），
+  第一次遇到该激活时 cast 一次并复用。作用域是栈上的，所以不存在「同一指针
+  内容已被覆盖」的失效问题——这一点是必须的：P0-2 之后 `d_att` 就是
+  `d_nm`，若用「上次 cast 的指针」做全局缓存，self.o 的 delta 会读到 q/k/v
+  时的旧 cast。
+- 调用点按组改写：self q/k/v、cross k/v、ffn w1/w3 各一次共享调用；
+  cross q、self o、ffn w2 仍是单模块（它们本来就没有同组伙伴）。
+
+**验证**：`lcat_dit_align_test` 在 `H6_LORA=dmd` 下 bf16 cos 0.999832038、
+`LCAT_DIT_I8=1` cos 0.999428320，与改动前**逐位相同**（cast 用的还是同一个
+kernel，只是次数少了，所以本来就应当逐位相同）；`lcat_j5_test` ALL PASS
+（`lora-dmd-dev` / `lora-opsd-dev` 走的就是这条新路径）；`lcat_l1_test`
+ALL PASS。端到端收益待空载后计时。

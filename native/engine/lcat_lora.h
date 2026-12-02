@@ -98,6 +98,14 @@ int  lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
                          lcat_lora_module_id module,
                          const float *x_dev, int64_t rows,
                          float *out_dev, char *error, size_t error_size);
+/* M11j: the same delta for several modules that read one activation (q/k/v,
+ * ffn w1/w3).  The activation is cast to bf16 once for the whole group.
+ * outs[i] receives the delta of mods[i]. */
+int  lcat_lora_delta_dev_shared(const lcat_lora_ctx *ctx, int layer,
+                                const lcat_lora_module_id *mods, int nmods,
+                                const float *x_dev, int64_t rows,
+                                float *const *outs, char *error,
+                                size_t error_size);
 
 /* M9e: bake the delta into the bf16 weight once per layer.  When
  * lcat_lora_fold_ready() returns 1 every module of that layer has bf16

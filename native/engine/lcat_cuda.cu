@@ -5888,35 +5888,33 @@ int lcat_cuda_dev_download_bytes(void *host, const void *dev, size_t bytes) {
     return rc;
 }
 
-int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim,
-                                const void *down_bf16, int64_t rank,
-                                const void *up_bf16, int64_t out_dim,
-                                float scale, float *out_dev) {
-    if (!x_dev || !down_bf16 || !up_bf16 || !out_dev ||
+/* M11j: same delta, but the caller has already cast x to bf16.  The DiT's
+ * q/k/v read one activation and the FFN's w1/w3 read another, so casting once
+ * per group removes three redundant passes over the activation per block. */
+int lcat_cuda_dev_lora_bf16_add_pre(const void *x_bf16, int64_t rows,
+                                    int64_t in_dim, const void *down_bf16,
+                                    int64_t rank, const void *up_bf16,
+                                    int64_t out_dim, float scale,
+                                    float *out_dev) {
+    if (!x_bf16 || !down_bf16 || !up_bf16 || !out_dev ||
         rows <= 0 || in_dim <= 0 || rank <= 0 || out_dim <= 0)
-        return set_error_msg("dev_lora_bf16_add: bad arguments");
+        return set_error_msg("dev_lora_bf16_add_pre: bad arguments");
     if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
         return 0;
-    const size_t x_elems = (size_t)rows * (size_t)in_dim;
     const size_t h_elems = (size_t)rows * (size_t)rank;
     lora_bf16_scratch *sc = &g_lora_sc;
-    if (!attn_sc_reserve((void **)&sc->x_bf16, &sc->x_cap,
-                         x_elems * sizeof(__nv_bfloat16), "lora x_bf16") ||
-        !attn_sc_reserve((void **)&sc->h_f32, &sc->h_f32_cap,
+    if (!attn_sc_reserve((void **)&sc->h_f32, &sc->h_f32_cap,
                          h_elems * sizeof(float), "lora h_f32") ||
         !attn_sc_reserve((void **)&sc->h_bf16, &sc->h_bf16_cap,
                          h_elems * sizeof(__nv_bfloat16), "lora h_bf16"))
         return 0;
-    {
-        launch_f32_to_bf16(x_dev, (__nv_bfloat16 *)sc->x_bf16, (int64_t)x_elems);
-    }
     const float one = 1.0f, zero = 0.0f;
     /* H[rows, rank] = X[rows, in_dim] @ down[rank, in_dim]^T */
     if (!set_cublas_error("cublasGemmEx(lora down)",
             cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                          (int)rank, (int)rows, (int)in_dim, &one,
                          down_bf16, CUDA_R_16BF, (int)in_dim,
-                         sc->x_bf16, CUDA_R_16BF, (int)in_dim,
+                         x_bf16, CUDA_R_16BF, (int)in_dim,
                          &zero, sc->h_f32, CUDA_R_32F, (int)rank,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
         return 0;
@@ -5933,6 +5931,25 @@ int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
         return 0;
     return 1;
+}
+
+/* Single-module entry: cast x, then run the two GEMMs. */
+int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim,
+                                const void *down_bf16, int64_t rank,
+                                const void *up_bf16, int64_t out_dim,
+                                float scale, float *out_dev) {
+    if (!x_dev || !down_bf16 || !up_bf16 || !out_dev ||
+        rows <= 0 || in_dim <= 0 || rank <= 0 || out_dim <= 0)
+        return set_error_msg("dev_lora_bf16_add: bad arguments");
+    const size_t x_elems = (size_t)rows * (size_t)in_dim;
+    lora_bf16_scratch *sc = &g_lora_sc;
+    if (!attn_sc_reserve((void **)&sc->x_bf16, &sc->x_cap,
+                         x_elems * sizeof(__nv_bfloat16), "lora x_bf16"))
+        return 0;
+    if (!lcat_cuda_dev_cast_bf16(sc->x_bf16, x_dev, x_elems)) return 0;
+    return lcat_cuda_dev_lora_bf16_add_pre(sc->x_bf16, rows, in_dim, down_bf16,
+                                           rank, up_bf16, out_dim, scale,
+                                           out_dev);
 }
 
 /* M9e: fold a bypass-LoRA delta into the bf16 weight itself, once per layer.

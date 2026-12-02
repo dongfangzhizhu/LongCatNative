@@ -194,6 +194,17 @@ typedef struct {
 } lora_all_gpu_cache;
 static lora_all_gpu_cache g_lora_gpu_cache;
 
+/* M11j: one bf16 copy of the activation, shared by the deltas of every module
+ * that reads it (q/k/v, ffn w1/w3).  The DiT used to cast the same [rows,4096]
+ * activation three times per block, which cost more than the two GEMMs it fed. */
+typedef struct {
+    void   *buf;
+    int64_t rows, in_dim;
+    int     valid;
+} lora_cast;
+static void  *g_lora_x_bf16 = NULL;
+static size_t g_lora_x_cap = 0;
+
 static void lora_gpu_cache_clear(void) {
     for (int l = 0; l < LCAT_LORA_LAYERS; ++l) {
         for (int i = 0; i < LCAT_LORA_MODULE_COUNT; ++i) {
@@ -217,6 +228,11 @@ static void lora_gpu_cache_clear(void) {
     }
     g_lora_gpu_cache.ctx = NULL;
     g_lora_gpu_cache.active = -1;
+    if (g_lora_x_bf16) {
+        lcat_cuda_dev_free((float *)g_lora_x_bf16);
+        g_lora_x_bf16 = NULL;
+        g_lora_x_cap = 0;
+    }
 }
 
 /* Bind the cache to the current (ctx, adapter).  Switching adapters drops the
@@ -427,10 +443,39 @@ static int lora_nolora_env(void) {
     return v;
 }
 
+/* Fill the shared bf16 copy of x, or reuse it when the same (rows, in_dim)
+ * activation is already there.  Callers hand in a stack-scoped lora_cast, so
+ * validity never outlives the group of deltas it was made for. */
+static int lora_cast_fill(lora_cast *xc, const float *x_dev, int64_t rows,
+                          int64_t in_dim, char *error, size_t error_size) {
+    if (xc->valid && xc->rows == rows && xc->in_dim == in_dim) return 1;
+    size_t need = (size_t)rows * (size_t)in_dim * sizeof(uint16_t);
+    if (need > g_lora_x_cap) {
+        if (g_lora_x_bf16) lcat_cuda_dev_free((float *)g_lora_x_bf16);
+        g_lora_x_bf16 = lcat_cuda_dev_alloc_bytes(need);
+        g_lora_x_cap = g_lora_x_bf16 ? need : 0;
+        if (!g_lora_x_bf16) {
+            failf(error, error_size, "lora_delta_dev: bf16 scratch OOM");
+            return 0;
+        }
+    }
+    if (!lcat_cuda_dev_cast_bf16(g_lora_x_bf16, x_dev, (size_t)rows * (size_t)in_dim)) {
+        failf(error, error_size, "lora_delta_dev: bf16 cast: %s",
+              lcat_cuda_last_error());
+        return 0;
+    }
+    xc->buf = g_lora_x_bf16;
+    xc->rows = rows;
+    xc->in_dim = in_dim;
+    xc->valid = 1;
+    return 1;
+}
+
 static int lora_delta_dev_impl(const lcat_lora_ctx *ctx, int layer,
                                lcat_lora_module_id module,
                                const float *x_dev, int64_t rows,
-                               float *out_dev, char *error, size_t error_size) {
+                               float *out_dev, lora_cast *xc,
+                               char *error, size_t error_size) {
     if (error && error_size) error[0] = 0;
     const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
     /* An absent module is not an error: cross_attn.o and some ffn slots have
@@ -487,11 +532,14 @@ static int lora_delta_dev_impl(const lcat_lora_ctx *ctx, int layer,
                 g_lora_gpu_cache.down_dev[layer][module] = d_dn;
                 g_lora_gpu_cache.up_dev[layer][module] = d_up;
             }
-            if (!lcat_cuda_dev_lora_bf16_add(x_dev, rows, (int64_t)m->in_dim,
-                                             g_lora_gpu_cache.down_dev[layer][module],
-                                             (int64_t)m->rank,
-                                             g_lora_gpu_cache.up_dev[layer][module],
-                                             (int64_t)m->out_dim, scale, out_dev)) {
+            if (!lora_cast_fill(xc, x_dev, rows, (int64_t)m->in_dim,
+                                error, error_size)) return 0;
+            if (!lcat_cuda_dev_lora_bf16_add_pre(
+                    xc->buf, rows, (int64_t)m->in_dim,
+                    g_lora_gpu_cache.down_dev[layer][module],
+                    (int64_t)m->rank,
+                    g_lora_gpu_cache.up_dev[layer][module],
+                    (int64_t)m->out_dim, scale, out_dev)) {
                 failf(error, error_size, "lora_delta_dev: bf16 GEMM: %s",
                       lcat_cuda_last_error());
                 return 0;
@@ -674,8 +722,30 @@ int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
                         int64_t rows, float *out_dev, char *error,
                         size_t error_size) {
     g_lora_delta_calls++;
-    return lora_delta_dev_impl(ctx, layer, module, x_dev, rows, out_dev,
+    lora_cast xc = {0};
+    return lora_delta_dev_impl(ctx, layer, module, x_dev, rows, out_dev, &xc,
                                error, error_size);
+}
+
+/* M11j: several modules reading one activation (q/k/v, ffn w1/w3).  The cast
+ * to bf16 happens once instead of once per module. */
+int lcat_lora_delta_dev_shared(const lcat_lora_ctx *ctx, int layer,
+                               const lcat_lora_module_id *mods, int nmods,
+                               const float *x_dev, int64_t rows,
+                               float *const *outs, char *error,
+                               size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!mods || !outs || nmods <= 0) {
+        failf(error, error_size, "lora_delta_dev_shared: bad arguments");
+        return 0;
+    }
+    g_lora_delta_calls += nmods;
+    lora_cast xc = {0};
+    for (int i = 0; i < nmods; ++i)
+        if (!lora_delta_dev_impl(ctx, layer, mods[i], x_dev, rows, outs[i], &xc,
+                                 error, error_size))
+            return 0;
+    return 1;
 }
 
 int lcat_lora_fold_into_dev(const lcat_lora_ctx *ctx, int layer,

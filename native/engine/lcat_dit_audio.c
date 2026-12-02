@@ -715,6 +715,19 @@ static int ads_linear(const float *x, int64_t rows, int64_t k,
     if (!ads_reserve((void **)&s->xs, &s->xs_cap, (size_t)rows * sizeof(float),
                      "int8 scales", error, error_size))
         return 0;
+    /* P1-2: skip the int32 accumulator and the second HBM pass when the
+     * fused epilogue is requested. */
+    {
+        static int fused = -1;
+        if (fused < 0) {
+            const char *e = getenv("LCAT_I8_FUSED");
+            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+        }
+        if (fused)
+            return lcat_cuda_dev_linear_i8_mma_fused(x, rows, k, w_i8, w_s,
+                                                     n, bias, s->xcast,
+                                                     s->xs, out);
+    }
     return lcat_cuda_dev_linear_i8_mma(x, rows, k, w_i8, w_s, n, bias,
                                        s->xcast, s->xs, out, out);
 }

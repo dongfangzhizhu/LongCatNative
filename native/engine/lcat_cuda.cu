@@ -6796,9 +6796,31 @@ __device__ __forceinline__ void i8mm_mma(int32_t *c, const uint32_t *a,
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+/* P1-2: optional fused epilogue.  The unfused contract stores int32; the
+ * fused one applies the row activation scale, the per-column weight scale
+ * and bias in the MMA kernel's own writeback, so the separate
+ * lcat_i32_scale_kernel pass (and its int32 HBM round trip) disappears. */
+__device__ __forceinline__ void i8mm_store_epilogue(
+    int32_t acc, int row, int col, int M, int N,
+    int32_t *__restrict__ C, const float *__restrict__ xs,
+    const float *__restrict__ ws, const float *__restrict__ bias,
+    float *__restrict__ out, int fused) {
+    if (row >= M || col >= N) return;
+    const size_t idx = (size_t)row * (size_t)N + col;
+    if (!fused) {
+        C[idx] = acc;
+        return;
+    }
+    const float sc = xs[row] * (ws ? ws[col] : 1.0f);
+    out[idx] = (float)acc * sc + (bias ? bias[col] : 0.0f);
+}
+
 __global__ void __launch_bounds__(256, 2)
 lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
-                 int32_t *__restrict__ C, int M, int N, int K) {
+                 int32_t *__restrict__ C, int M, int N, int K,
+                 const float *__restrict__ xs, const float *__restrict__ ws,
+                 const float *__restrict__ bias, float *__restrict__ out,
+                 int fused) {
     __shared__ int8_t As[2][I8MM_BM * I8MM_ROW];
     __shared__ int8_t Bs[2][I8MM_BN * I8MM_ROW];
 
@@ -6893,26 +6915,22 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
         __syncthreads();
     }
 
-    /* --- epilogue: int32 -> C, 4 bytes per lane per tile ----------------
-     * Kept as a plain int32 store: the per-row activation scale, the
-     * per-column weight scale and the bias are applied by lcat_i32_scale_kernel
-     * afterwards, which keeps this kernel's contract identical to the cuBLAS
-     * one it replaces. */
+    /* --- epilogue: int32 -> C, or scaled+bias F32 straight to out ------- */
     #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             const int row0 = m0 + wm * 32 + mt * 16 + g;
             const int col0 = n0 + wn * 64 + nt * 8 + t * 2;
-            if (row0 < M) {
-                C[(size_t)row0 * N + col0] = acc[mt][nt][0];
-                C[(size_t)row0 * N + col0 + 1] = acc[mt][nt][1];
-            }
+            i8mm_store_epilogue(acc[mt][nt][0], row0, col0, M, N,
+                                C, xs, ws, bias, out, fused);
+            i8mm_store_epilogue(acc[mt][nt][1], row0, col0 + 1, M, N,
+                                C, xs, ws, bias, out, fused);
             const int row1 = row0 + 8;
-            if (row1 < M) {
-                C[(size_t)row1 * N + col0] = acc[mt][nt][2];
-                C[(size_t)row1 * N + col0 + 1] = acc[mt][nt][3];
-            }
+            i8mm_store_epilogue(acc[mt][nt][2], row1, col0, M, N,
+                                C, xs, ws, bias, out, fused);
+            i8mm_store_epilogue(acc[mt][nt][3], row1, col0 + 1, M, N,
+                                C, xs, ws, bias, out, fused);
         }
     }
     #undef I8MM_PREFETCH
@@ -6944,8 +6962,30 @@ int lcat_cuda_dev_gemm_i8_mma(const void *a_i8, int64_t m, int64_t k,
     dim3 grid((unsigned)((n + I8MM_BN - 1) / I8MM_BN),
               (unsigned)((m + I8MM_BM - 1) / I8MM_BM));
     lcat_i8mm_kernel<<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
-                                    (int32_t *)acc_i32, (int)m, (int)n, (int)k);
+                                    (int32_t *)acc_i32, (int)m, (int)n, (int)k,
+                                    NULL, NULL, NULL, NULL, 0);
     return set_cuda_error("dev_gemm_i8_mma", cudaGetLastError());
+}
+
+/* P1-2: same MMA kernel, but the writeback already applies xs/ws/bias and
+ * stores F32.  No int32 accumulator or second HBM pass is needed. */
+int lcat_cuda_dev_gemm_i8_mma_fused(const void *a_i8, int64_t m, int64_t k,
+                                    const void *b_i8, int64_t n,
+                                    const float *xs, const float *w_scale,
+                                    const float *bias, float *out) {
+    if (!a_i8 || !b_i8 || !xs || !out || m <= 0 || k <= 0 || n <= 0 ||
+        m > INT_MAX || k > INT_MAX || n > INT_MAX)
+        return set_error_msg("dev_gemm_i8_mma_fused: bad arguments");
+    if (!i8mm_enabled())
+        return set_error_msg("dev_gemm_i8_mma_fused: disabled by LCAT_I8MMA=0");
+    if (k % I8MM_BK)
+        return set_error_msg("dev_gemm_i8_mma_fused: k must be a multiple of 64");
+    dim3 grid((unsigned)((n + I8MM_BN - 1) / I8MM_BN),
+              (unsigned)((m + I8MM_BM - 1) / I8MM_BM));
+    lcat_i8mm_kernel<<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
+                                    NULL, (int)m, (int)n, (int)k,
+                                    xs, w_scale, bias, out, 1);
+    return set_cuda_error("dev_gemm_i8_mma_fused", cudaGetLastError());
 }
 
 /* M11h: the whole W8A8 linear in one call, against the checkpoint layout.
@@ -6959,6 +6999,17 @@ int lcat_cuda_dev_linear_i8_mma(const float *x, int64_t m, int64_t k,
     if (!lcat_cuda_dev_gemm_i8_mma(q_i8, m, k, w_i8, n, acc_i32)) return 0;
     if (!lcat_cuda_dev_scale_i32(acc_i32, xs, w_scale, bias, m, n, out))
         return 0;
+    return 1;
+}
+
+/* P1-2: rotquant + one MMA launch, no int32 scratch and no scale kernel. */
+int lcat_cuda_dev_linear_i8_mma_fused(const float *x, int64_t m, int64_t k,
+                                      const void *w_i8, const float *w_scale,
+                                      int64_t n, const float *bias, void *q_i8,
+                                      float *xs, float *out) {
+    if (!lcat_cuda_dev_rotquant(x, m, k, q_i8, xs)) return 0;
+    if (!lcat_cuda_dev_gemm_i8_mma_fused(q_i8, m, k, w_i8, n, xs, w_scale,
+                                         bias, out)) return 0;
     return 1;
 }
 

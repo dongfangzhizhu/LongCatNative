@@ -194,7 +194,89 @@ done:
     return ok;
 }
 
+/* P1-2: fused epilogue must be bit-identical to gemm_i8_mma + scale_i32.
+ * Run with `lcat_i8mm_test fusedcheck` -- no timing, one small shape, so it
+ * is safe to use while the GPU is shared. */
+static int check_fused(void) {
+    const int m = 256, k = 4096, n = 4096;
+    const size_t nx = (size_t)m * k, nn = (size_t)m * n;
+    float *hx = (float *)malloc(nx * sizeof(float));
+    int8_t *hw = (int8_t *)malloc((size_t)n * k);
+    float *hws = (float *)malloc((size_t)n * sizeof(float));
+    float *hb = (float *)malloc((size_t)n * sizeof(float));
+    float *h1 = (float *)malloc(nn * sizeof(float));
+    float *h2 = (float *)malloc(nn * sizeof(float));
+    int ok = 0;
+    if (!hx || !hw || !hws || !hb || !h1 || !h2) goto done;
+    for (size_t i = 0; i < (size_t)n * k; ++i) hw[i] = rint8();
+    for (size_t i = 0; i < nx; ++i) hx[i] = 0.01f * (float)((int)(i % 17) - 8);
+    for (size_t i = 0; i < (size_t)n; ++i) {
+        hws[i] = 0.001f * (float)((int)(i % 13) + 1);
+        hb[i] = 0.002f * (float)((int)(i % 7) - 3);
+    }
+    float *dx = lcat_cuda_dev_alloc(nx);
+    int8_t *dw = (int8_t *)lcat_cuda_dev_alloc_bytes((size_t)n * k);
+    float *dws = lcat_cuda_dev_alloc(n), *db = lcat_cuda_dev_alloc(n);
+    float *o1 = lcat_cuda_dev_alloc(nn), *o2 = lcat_cuda_dev_alloc(nn);
+    float *xs1 = lcat_cuda_dev_alloc(m), *xs2 = lcat_cuda_dev_alloc(m);
+    int8_t *q1 = lcat_cuda_dev_alloc_bytes(nx), *q2 = lcat_cuda_dev_alloc_bytes(nx);
+    int32_t *acc = lcat_cuda_dev_alloc_bytes(nn * sizeof(int32_t));
+    if (!dx || !dw || !dws || !db || !o1 || !o2 || !xs1 || !xs2 ||
+        !q1 || !q2 || !acc) {
+        printf("fused check: device alloc failed (%s)\n", lcat_cuda_last_error());
+        goto dev_done;
+    }
+    if (!lcat_cuda_dev_upload(dx, hx, nx) ||
+        !lcat_cuda_dev_upload_bytes(dw, hw, (size_t)n * k) ||
+        !lcat_cuda_dev_upload(dws, hws, n) ||
+        !lcat_cuda_dev_upload(db, hb, n)) {
+        printf("fused check: upload failed (%s)\n", lcat_cuda_last_error());
+        goto dev_done;
+    }
+    if (!lcat_cuda_dev_linear_i8_mma(dx, m, k, dw, dws, n, db,
+                                     q1, xs1, acc, o1)) {
+        printf("FAIL unfused linear: %s\n", lcat_cuda_last_error()); goto dev_done;
+    }
+    if (!lcat_cuda_dev_linear_i8_mma_fused(dx, m, k, dw, dws, n, db,
+                                           q2, xs2, o2)) {
+        printf("FAIL fused linear: %s\n", lcat_cuda_last_error()); goto dev_done;
+    }
+    lcat_cuda_dev_sync();
+    if (!lcat_cuda_dev_download(h1, o1, nn) ||
+        !lcat_cuda_dev_download(h2, o2, nn)) {
+        printf("fused check: download failed (%s)\n", lcat_cuda_last_error());
+        goto dev_done;
+    }
+    {
+        size_t ndiff = 0;
+        double maxd = 0.0;
+        for (size_t i = 0; i < nn; ++i) {
+            double d = fabs((double)h1[i] - (double)h2[i]);
+            if (d > 0.0) ndiff++;
+            if (d > maxd) maxd = d;
+        }
+        printf("fused vs unfused: %zu/%zu differ, max |d|=%.9g -> %s\n",
+               ndiff, nn, maxd, ndiff == 0 ? "IDENTICAL" : "MISMATCH");
+        ok = (ndiff == 0);
+    }
+dev_done:
+    lcat_cuda_dev_free(dx); lcat_cuda_dev_free((float *)dw);
+    lcat_cuda_dev_free(dws); lcat_cuda_dev_free(db);
+    lcat_cuda_dev_free(o1); lcat_cuda_dev_free(o2);
+    lcat_cuda_dev_free(xs1); lcat_cuda_dev_free(xs2);
+    lcat_cuda_dev_free((float *)q1); lcat_cuda_dev_free((float *)q2);
+    lcat_cuda_dev_free((float *)acc);
+done:
+    free(hx); free(hw); free(hws); free(hb); free(h1); free(h2);
+    return ok;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "fusedcheck")) {
+        if (!lcat_cuda_build_enabled()) { printf("SKIP: needs a CUDA build.\n"); return 0; }
+        printf("lcatrt P1-2 fused epilogue check\n");
+        return check_fused() ? 0 : 1;
+    }
     int verify = argc > 1 && !strcmp(argv[1], "verify");
     int reps = 5;
     if (!lcat_cuda_build_enabled()) { printf("SKIP: needs a CUDA build.\n"); return 0; }

@@ -1757,6 +1757,23 @@ static int dev_linear_prepped(void *scratch, int64_t rows, int64_t k,
                               const float *bias, float *xs, void *acc,
                               float *out) {
     if (w_i8 && w_scale && dit_i8_enabled()) {
+        /* P1-2: fuse the scale+bias writeback into the MMA kernel.  `scratch`
+         * is already rotquantised by dev_act_prep, so call the product-level
+         * API directly rather than the linear wrapper. */
+        static int fused = -1;
+        if (fused < 0) {
+            const char *e = getenv("LCAT_I8_FUSED");
+            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+        }
+        if (fused &&
+            !lcat_cuda_dev_gemm_i8_mma_fused(scratch, rows, k, w_i8, n,
+                                             xs, w_scale, bias, out)) {
+            fprintf(stderr, "dit-i8 fused gemm %lldx%lldx%lld: %s\n",
+                    (long long)rows, (long long)k, (long long)n,
+                    lcat_cuda_last_error());
+            return 0;
+        }
+        if (fused) return 1;
         if (!lcat_cuda_dev_gemm_i8_mma(scratch, rows, k, w_i8, n, acc)) {
             fprintf(stderr, "dit-i8 gemm %lldx%lldx%lld: %s\n",
                     (long long)rows, (long long)k, (long long)n,

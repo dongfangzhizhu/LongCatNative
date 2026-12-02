@@ -112,6 +112,11 @@ int lcat_cuda_dev_gemm_i8(const void *a_i8, int64_t m, int64_t k,
  * Only supports k % 64 == 0 and LCAT_I8MMA != 0. */
 int lcat_cuda_dev_gemm_i8_mma(const void *a_i8, int64_t m, int64_t k,
                               const void *b_i8, int64_t n, void *acc_i32);
+/* P1-2: fused writeback (xs*ws scale + bias -> F32), no int32 scratch. */
+int lcat_cuda_dev_gemm_i8_mma_fused(const void *a_i8, int64_t m, int64_t k,
+                                    const void *b_i8, int64_t n,
+                                    const float *xs, const float *w_scale,
+                                    const float *bias, float *out);
 int lcat_cuda_dev_scale_i32(const void *acc_i32, const float *xs,
                             const float *w_scale, const float *bias,
                             int64_t m, int64_t n, float *out);
@@ -124,6 +129,10 @@ int lcat_cuda_dev_linear_i8_mma(const float *x, int64_t m, int64_t k,
                                 const void *w_i8, const float *w_scale,
                                 int64_t n, const float *bias, void *q_i8,
                                 float *xs, void *acc_i32, float *out);
+int lcat_cuda_dev_linear_i8_mma_fused(const float *x, int64_t m, int64_t k,
+                                      const void *w_i8, const float *w_scale,
+                                      int64_t n, const float *bias, void *q_i8,
+                                      float *xs, float *out);
 int lcat_cuda_i8_transpose_into(const void *src_i8, int64_t rows, int64_t cols,
                                 void *dst_i8);
 /* M11i: fold a rank-r LoRA delta into a ConvRot int8 weight in place.

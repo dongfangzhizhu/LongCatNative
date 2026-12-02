@@ -261,3 +261,44 @@ im2col 路径），TF32 math 的数值结果本次与默认一致。
   是否把开关转正 / 改默认。
 - 未做端到端 `rep1/rep2`、PSNR/SSIM 与 `peak_gpu_mem_mb`。
 - 若 TF32 仍不够快，再考虑 NDHWC 显式布局或 P2 的 implicit-GEMM 自研 kernel。
+
+---
+
+## 8. P1-2 续作记录（int8 GEMM epilogue 融合，已落地，未做性能验收）
+
+### 8.1 改动
+
+- `native/engine/lcat_cuda.cu`：`lcat_i8mm_kernel` 增加可选 epilogue 参数。
+  `fused=0` 保持原 int32 写回；`fused=1` 在 MMA 写回时直接算
+  `acc * xs[row] * ws[col] + bias[col]` 并写 F32，删掉 `acc_i32` 的整趟 HBM
+  往返与 `lcat_i32_scale_kernel` 的一次发射。新增
+  `lcat_cuda_dev_gemm_i8_mma_fused()` / `lcat_cuda_dev_linear_i8_mma_fused()`。
+- `native/engine/lcat_dit_full.c` 的 `dev_linear_prepped()` 与
+  `native/engine/lcat_dit_audio.c` 的 `ads_linear()`：按 `LCAT_I8_FUSED=1`
+  选择融合路径；默认关闭。
+- `native/tests/lcat_i8mm_test.c`：新增 `fusedcheck` 模式（小形状、无计时），
+  对比融合与未融合的完整线性层输出。
+
+### 8.2 已做的独立模块验证（GPU 共享，未计时）
+
+```
+lcat_i8mm_test fusedcheck
+  fused vs unfused: 0/1048576 differ, max |d|=0 -> IDENTICAL
+lcat_dit_align_test
+  默认 bf16          cos=0.999990437  ALL PASS
+  LCAT_DIT_I8=1      cos=0.999492041  FAILED（融合前后数字完全相同，既有现象）
+  I8 + LCAT_I8_FUSED cos=0.999492041  FAILED（同上，无回归）
+lcat_audio_test / lcat_j5_test
+  默认 ALL PASS；I8 未融合与融合均为 FAILED/相同数值（既有现象，无回归）
+```
+
+> 注意：`LCAT_DIT_I8=1` 在 `lcat_dit_align_test` / `lcat_audio_test` 上的
+> 精度不达标是**融合前就存在**的（见 §48），epilogue 融合只改变访存次数，
+> 不改变算术顺序，因此数值逐位一致。
+
+### 8.3 尚未完成（必须等 GPU 空载）
+
+- 融合路径的耗时 A/B（`scale_i32` 约 1.3~3.4 ms/矩阵，预计单层省
+  15~18 ms，但需实测）；
+- 是否把 `LCAT_I8_FUSED` 转正为默认，必须等 I8 的精度方案解决后决定；
+- 端到端 `rep1/rep2`、PSNR/SSIM、峰值显存。

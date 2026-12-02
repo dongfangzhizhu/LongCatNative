@@ -79,6 +79,7 @@ typedef struct {
     float *scale_k, *scale_v;
     lcat_f32_tensor scratch_k, scratch_v;
     int scratch_layer;         /* layer held by scratch_*, -1 when stale */
+    int pinned;                /* 1 when qk/qv came from cudaHostAlloc */
 } lcat_dit_cond_cache;
 
 int lcat_dit_cache_init(lcat_dit_cond_cache *cache, int num_layers, int cond_len);

@@ -29,6 +29,9 @@
 #  endif
 #  include <windows.h>
 #endif
+#if defined(_M_X64) || defined(__SSE2__)
+#  include <emmintrin.h>
+#endif
 
 #define LCAT_DIT_EPS 1e-6f
 #define LCAT_DEFAULT_FFN_CHUNK 8192
@@ -1673,6 +1676,80 @@ static void cache_bf16_load(const uint16_t *src, float *dst, size_t n) {
  *
  * Returns NULL when the cache is unavailable (disabled, OOM, or the tensor does
  * not have the expected rank); the caller then falls back to load_f32. */
+/* Zero-sync CPU BF16 modulation: computes [2, 512] @ [512, 6*dim] + bias from
+ * host mod_bf16 without uploading 25 MB/layer over PCIe or flushing the GPU.
+ * When `need_cond == 0` (cond_cache hit), skips row 1 entirely! */
+static int mod_bf16_cpu_eval(const float *e_noise, const float *e_cond,
+                             int need_cond, const uint16_t *w_bf16,
+                             const float *bias, lcat_f32_tensor *out) {
+    const int K = LCAT_DIT_ADALN;
+    const int N = 6 * LCAT_DIT_DIM;
+    float s0[LCAT_DIT_ADALN], s1[LCAT_DIT_ADALN];
+    for (int k = 0; k < K; ++k) {
+        float x0 = e_noise[k];
+        s0[k] = x0 / (1.0f + expf(-x0));
+        if (need_cond) {
+            float x1 = e_cond[k];
+            s1[k] = x1 / (1.0f + expf(-x1));
+        }
+    }
+    memset(out, 0, sizeof(*out));
+    out->ndim = 2; out->shape[0] = 2; out->shape[1] = N;
+    out->data = (float *)malloc((size_t)2 * (size_t)N * sizeof(float));
+    if (!out->data) return 0;
+    float *o0 = out->data;
+    float *o1 = out->data + N;
+    if (bias) {
+        memcpy(o0, bias, (size_t)N * sizeof(float));
+        if (need_cond) memcpy(o1, bias, (size_t)N * sizeof(float));
+        else memset(o1, 0, (size_t)N * sizeof(float));
+    } else {
+        memset(o0, 0, (size_t)2 * (size_t)N * sizeof(float));
+    }
+#if defined(_M_X64) || defined(__SSE2__)
+    const __m128i z = _mm_setzero_si128();
+    if (need_cond) {
+        for (int k = 0; k < K; ++k) {
+            const __m128 a0 = _mm_set1_ps(s0[k]);
+            const __m128 a1 = _mm_set1_ps(s1[k]);
+            const uint16_t *wr = w_bf16 + (size_t)k * (size_t)N;
+            for (int n = 0; n < N; n += 8) {
+                __m128i w8 = _mm_loadu_si128((const __m128i *)(wr + n));
+                __m128 wf0 = _mm_castsi128_ps(_mm_unpacklo_epi16(z, w8));
+                __m128 wf1 = _mm_castsi128_ps(_mm_unpackhi_epi16(z, w8));
+                _mm_storeu_ps(o0 + n,     _mm_add_ps(_mm_loadu_ps(o0 + n),     _mm_mul_ps(a0, wf0)));
+                _mm_storeu_ps(o0 + n + 4, _mm_add_ps(_mm_loadu_ps(o0 + n + 4), _mm_mul_ps(a0, wf1)));
+                _mm_storeu_ps(o1 + n,     _mm_add_ps(_mm_loadu_ps(o1 + n),     _mm_mul_ps(a1, wf0)));
+                _mm_storeu_ps(o1 + n + 4, _mm_add_ps(_mm_loadu_ps(o1 + n + 4), _mm_mul_ps(a1, wf1)));
+            }
+        }
+    } else {
+        for (int k = 0; k < K; ++k) {
+            const __m128 a0 = _mm_set1_ps(s0[k]);
+            const uint16_t *wr = w_bf16 + (size_t)k * (size_t)N;
+            for (int n = 0; n < N; n += 8) {
+                __m128i w8 = _mm_loadu_si128((const __m128i *)(wr + n));
+                __m128 wf0 = _mm_castsi128_ps(_mm_unpacklo_epi16(z, w8));
+                __m128 wf1 = _mm_castsi128_ps(_mm_unpackhi_epi16(z, w8));
+                _mm_storeu_ps(o0 + n,     _mm_add_ps(_mm_loadu_ps(o0 + n),     _mm_mul_ps(a0, wf0)));
+                _mm_storeu_ps(o0 + n + 4, _mm_add_ps(_mm_loadu_ps(o0 + n + 4), _mm_mul_ps(a0, wf1)));
+            }
+        }
+    }
+#else
+    for (int k = 0; k < K; ++k) {
+        const float a0 = s0[k], a1 = need_cond ? s1[k] : 0.0f;
+        const uint16_t *wr = w_bf16 + (size_t)k * (size_t)N;
+        for (int n = 0; n < N; ++n) {
+            float wf = bf16_bits_to_f32(wr[n]);
+            o0[n] += a0 * wf;
+            if (need_cond) o1[n] += a1 * wf;
+        }
+    }
+#endif
+    return 1;
+}
+
 static const uint16_t *mod_weight_bf16(const lcat_st_header *h,
                                        lcat_dev_wpool *pool, int layer,
                                        char *error, size_t size) {
@@ -1793,8 +1870,26 @@ int lcat_dit_cache_init_dtype(lcat_dit_cond_cache *cache, int num_layers,
                               : dtype == LCAT_DIT_CACHE_BF16
                                   ? rows * (size_t)LCAT_DIT_DIM * 2
                                   : rows * (size_t)LCAT_DIT_DIM;
-        cache->qk = (int8_t *)malloc(qbytes);
-        cache->qv = (int8_t *)malloc(qbytes);
+        if (dtype == LCAT_DIT_CACHE_BF16) {
+            /* Pin BF16 LongCatCache host memory so self_attn_bf16_dev can overlap
+             * 24 GB/s async H2D DMA on g_copy_stream with QKV+LoRA+RoPE compute. */
+            const char *pe = getenv("LCAT_COND_PINNED");
+            if (!(pe && (!strcmp(pe, "0") || !strcmp(pe, "off")))) {
+                cache->qk = (int8_t *)lcat_cuda_host_alloc_pinned(qbytes);
+                cache->qv = cache->qk ? (int8_t *)lcat_cuda_host_alloc_pinned(qbytes) : NULL;
+                if (cache->qk && cache->qv) {
+                    cache->pinned = 1;
+                } else {
+                    lcat_cuda_host_free_pinned(cache->qk);
+                    lcat_cuda_host_free_pinned(cache->qv);
+                    cache->qk = cache->qv = NULL;
+                }
+            }
+        }
+        if (!cache->qk || !cache->qv) {
+            cache->qk = (int8_t *)malloc(qbytes);
+            cache->qv = (int8_t *)malloc(qbytes);
+        }
         if (!cache->qk || !cache->qv) {
             lcat_dit_cache_free(cache);
             return 0;
@@ -1940,7 +2035,13 @@ void lcat_dit_cache_free(lcat_dit_cond_cache *cache) {
         }
     }
     free(cache->k); free(cache->v);
-    free(cache->qk); free(cache->qv);
+    if (cache->pinned) {
+        lcat_cuda_copy_stream_sync();
+        lcat_cuda_host_free_pinned(cache->qk);
+        lcat_cuda_host_free_pinned(cache->qv);
+    } else {
+        free(cache->qk); free(cache->qv);
+    }
     free(cache->scale_k); free(cache->scale_v);
     lcat_f32_free(&cache->scratch_k);
     lcat_f32_free(&cache->scratch_v);
@@ -3324,6 +3425,19 @@ static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
     }
     const float *d_cos = d_pe_noise;
     const float *d_sin = d_pe_noise + rows * LCAT_DIT_HEAD_DIM;
+    /* Overlap cond_cache BF16 H2D on g_copy_stream (slot 2) with the ~18 ms of
+     * layernorm_affine_rotquant + Q/K/V I8MMA + LoRA + rms_rope compute! */
+    int cond_async = 0;
+    if (cond_kv > 0 && kc_bf && vc_bf && lcat_cuda_copy_stream_init()) {
+        const size_t bytes = (size_t)cond_kv * D * sizeof(uint16_t);
+        if (lcat_cuda_compute_record(2) &&
+            lcat_cuda_copy_wait_compute(2) &&
+            lcat_cuda_copy_stream_upload_bytes(d_kall, kc_bf, bytes) &&
+            lcat_cuda_copy_stream_upload_bytes(d_vall, vc_bf, bytes) &&
+            lcat_cuda_copy_stream_record(2)) {
+            cond_async = 1;
+        }
+    }
     if ((own_x && !dev_upload_bf16_from_f32(d_x, x_noise->data, (size_t)rows * D)) ||
         !lcat_cuda_dev_upload(d_gate, m_noise[2], (size_t)D) ||
         !lcat_cuda_dev_upload(d_m0, m_noise[0], (size_t)D) ||
@@ -3334,11 +3448,15 @@ static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
         !lcat_cuda_dev_upload(d_ob, ob->data, (size_t)D) ||
         !lcat_cuda_dev_upload(d_qnw, qn->data, (size_t)HD) ||
         !lcat_cuda_dev_upload(d_knw, kn->data, (size_t)HD)) {
+        if (cond_async) lcat_cuda_copy_stream_wait_slot_done(2);
         failf(error, size, "self bf16 upload: %s", lcat_cuda_last_error()); goto done;
     }
     const int has_lora = (!g_dit_nolora && lora && lora->active >= 0);
     float *axs = use_i8 ? dev_xs(rows) : NULL;
-    if (use_i8 && !axs) { failf(error, size, "self bf16: scale buffer"); goto done; }
+    if (use_i8 && !axs) {
+        if (cond_async) lcat_cuda_copy_stream_wait_slot_done(2);
+        failf(error, size, "self bf16: scale buffer"); goto done;
+    }
     const void *aqkv = use_i8 ? scratch : (const void *)d_nm;
     if (use_i8) {
         ok = lcat_cuda_dev_layernorm_affine_rotquant_bf16(
@@ -3369,10 +3487,14 @@ static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
         g_dit_rms_ms += dit_now_ms() - t_proj0;
         t_proj0 = dit_now_ms();
     }
-    if (!ok) { failf(error, size, "self bf16 qkv: %s", lcat_cuda_last_error()); goto done; }
+    if (!ok) {
+        if (cond_async) lcat_cuda_copy_stream_wait_slot_done(2);
+        failf(error, size, "self bf16 qkv: %s", lcat_cuda_last_error()); goto done;
+    }
     if (cond_kv > 0) {
-        if (kc_bf && vc_bf) {
-            /* C-1: zero-copy direct H2D straight into BF16 d_kall/d_vall! */
+        if (cond_async) {
+            ok = lcat_cuda_compute_wait_copy(2);
+        } else if (kc_bf && vc_bf) {
             const size_t bytes = (size_t)cond_kv * D * sizeof(uint16_t);
             ok = lcat_cuda_dev_upload_bytes(d_kall, kc_bf, bytes) &&
                  lcat_cuda_dev_upload_bytes(d_vall, vc_bf, bytes);
@@ -3964,31 +4086,40 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     } while (0)
 
     /* modulation(e): SiLU(e) -> Linear(512 -> 6*dim), e stacked [noise, cond] */
+    int cache_hit = cache && cache->filled && lcat_dit_cache_ready(cache, layer);
     double t_mod0 = g_dit_fine ? dit_now_ms() : 0.0;
     /* M8t: the weight is step-invariant, so take the cached bf16 [512,6*dim]
-     * copy when the pool has one and only fall back to the F32 read+transpose
-     * when it does not. */
+     * copy when the pool has one and evaluate directly on CPU with SSE2
+     * (skips 25 MB/layer PCIe upload + GPU sync; ~0.5 ms overlapped with GPU). */
     const uint16_t *modw_bf = mod_weight_bf16(h, wpool, layer, error, size);
     if (!modw_bf) LOAD("modulation.1.weight", modw, 1);
     LOAD("modulation.1.bias", modb, 0);
-    ev.ndim = 2; ev.shape[0] = 2; ev.shape[1] = LCAT_DIT_ADALN;
-    ev.data = (float *)malloc(sizeof(float) * 2 * LCAT_DIT_ADALN);
-    if (!ev.data) { failf(error, size, "L%d OOM", layer); goto cleanup; }
-    memcpy(ev.data, e_noise, sizeof(float) * LCAT_DIT_ADALN);
-    memcpy(ev.data + LCAT_DIT_ADALN, e_cond, sizeof(float) * LCAT_DIT_ADALN);
-    lcat_f32_tensor silu_e = {0};
-    if (!lcat_cuda_silu_f32(&ev, &silu_e)) {
-        failf(error, size, "L%d modulation silu: %s", layer, lcat_cuda_last_error());
-        goto cleanup;
-    }
-    if (modw_bf) {
-        if (!linear_fwd_bt(&silu_e, modw_bf, LCAT_DIT_ADALN, 6 * LCAT_DIT_DIM,
-                           &modb, &mod, error, size, "modulation")) goto cleanup;
-    } else if (!linear_fwd(&silu_e, &modw, &modb, &mod, error, size, "modulation")) {
-        goto cleanup;
+    if (modw_bf && !getenv("LCAT_DIT_DUMP")) {
+        int need_cond_mod = (!cache_hit && cond_len > 0) ? 1 : 0;
+        if (!mod_bf16_cpu_eval(e_noise, e_cond, need_cond_mod, modw_bf,
+                               modb.data, &mod)) {
+            failf(error, size, "L%d OOM mod cpu", layer); goto cleanup;
+        }
+    } else {
+        ev.ndim = 2; ev.shape[0] = 2; ev.shape[1] = LCAT_DIT_ADALN;
+        ev.data = (float *)malloc(sizeof(float) * 2 * LCAT_DIT_ADALN);
+        if (!ev.data) { failf(error, size, "L%d OOM", layer); goto cleanup; }
+        memcpy(ev.data, e_noise, sizeof(float) * LCAT_DIT_ADALN);
+        memcpy(ev.data + LCAT_DIT_ADALN, e_cond, sizeof(float) * LCAT_DIT_ADALN);
+        lcat_f32_tensor silu_e = {0};
+        if (!lcat_cuda_silu_f32(&ev, &silu_e)) {
+            failf(error, size, "L%d modulation silu: %s", layer, lcat_cuda_last_error());
+            goto cleanup;
+        }
+        if (modw_bf) {
+            if (!linear_fwd_bt(&silu_e, modw_bf, LCAT_DIT_ADALN, 6 * LCAT_DIT_DIM,
+                               &modb, &mod, error, size, "modulation")) goto cleanup;
+        } else if (!linear_fwd(&silu_e, &modw, &modb, &mod, error, size, "modulation")) {
+            goto cleanup;
+        }
+        lcat_f32_free(&ev); lcat_f32_free(&silu_e);
     }
     dump_dit("mod", &mod);
-    lcat_f32_free(&ev); lcat_f32_free(&silu_e);
     if (mod.shape[0] != 2 || mod.shape[1] != 6 * LCAT_DIT_DIM) {
         failf(error, size, "L%d modulation shape", layer); goto cleanup;
     }
@@ -4006,7 +4137,6 @@ static int block_two_stream(const lcat_st_header *h, int layer,
     /* Host F32 self-attn weights are needed only when the host cond stream
      * actually runs (no cache) or when the device chain is unavailable.  On a
      * cond-cache hit the noise stream consumes the device-resident weights. */
-    int cache_hit = cache && cache->filled && lcat_dit_cache_ready(cache, layer);
     /* M2-2: the cond stream runs on the device whenever the noise stream can,
      * which removes the last consumer of the host F32 self-attention weights.
      * Dump mode keeps the host path so LCAT_DIT_DUMP output stays identical,
@@ -4725,7 +4855,8 @@ static int select_audio_frames(const lcat_f32_tensor *proj, int speakers,
  * Returns 1 on success, 0 to let the caller run the host chain.  Any failure
  * here is treated as "decline" rather than an error, so LCAT_DIT_HEAD=0 and a
  * device without room both fall through to the reference path. */
-static int head_project_dev(const lcat_f32_tensor *x, const lcat_f32_tensor *mod,
+static int head_project_dev(const lcat_f32_tensor *x, lcat_dev_act *act,
+                            const lcat_f32_tensor *mod,
                             const lcat_f32_tensor *w, const lcat_f32_tensor *b,
                             int64_t rows, lcat_f32_tensor *hout,
                             char *error, size_t size) {
@@ -4734,13 +4865,48 @@ static int head_project_dev(const lcat_f32_tensor *x, const lcat_f32_tensor *mod
         const char *e = getenv("LCAT_DIT_HEAD");
         enabled = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
     }
-    if (!enabled || !x || !x->data || !mod || !mod->data || !w || !w->data ||
+    if (!enabled || !x || !mod || !mod->data || !w || !w->data ||
         !hout || rows <= 0) return 0;
+    if (!(act && act->ptr) && !x->data) return 0;
     if (!lcat_cuda_build_enabled() || !dit_dev_enabled()) return 0;
     if (w->ndim != 2 || w->shape[0] != LCAT_DIT_DIM || w->shape[1] != 64) return 0;
 
     const int64_t dim = LCAT_DIT_DIM, out_c = 64;
     const size_t n = (size_t)rows * (size_t)dim;
+    if (act && act->ptr && act->is_bf16) {
+        /* Fast GPU-resident BF16 head: zero 588 MB D2H + zero 588 MB H2D! */
+        void *d_x = (void *)act->ptr;
+        act->ptr = NULL; act->is_bf16 = 0;
+        void *d_a = lcat_cuda_dev_alloc_bytes(n * sizeof(uint16_t));
+        float *d_s = lcat_cuda_dev_alloc((size_t)dim);
+        float *d_t = lcat_cuda_dev_alloc((size_t)dim);
+        float *d_b = (b && b->data) ? lcat_cuda_dev_alloc((size_t)out_c) : NULL;
+        float *d_o = lcat_cuda_dev_alloc((size_t)rows * (size_t)out_c);
+        void *d_wb = lcat_cuda_dev_weight_bf16(w->data, dim, out_c);
+        int ok = d_a && d_s && d_t && d_o && d_wb && (!b || !b->data || d_b);
+        if (ok)
+            ok = lcat_cuda_dev_upload_bytes(d_s, mod->data + dim, (size_t)dim * sizeof(float)) &&
+                 lcat_cuda_dev_upload_bytes(d_t, mod->data, (size_t)dim * sizeof(float)) &&
+                 (!d_b || lcat_cuda_dev_upload_bytes(d_b, b->data, (size_t)out_c * sizeof(float))) &&
+                 lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_s, d_t, rows, dim, d_a) &&
+                 lcat_cuda_dev_gemm_bf16(d_a, rows, dim, d_wb, out_c, d_b, d_o);
+        if (ok) {
+            memset(hout, 0, sizeof(*hout));
+            hout->ndim = 2; hout->shape[0] = rows; hout->shape[1] = out_c;
+            hout->data = (float *)malloc((size_t)rows * (size_t)out_c * sizeof(float));
+            ok = hout->data &&
+                 lcat_cuda_dev_download(hout->data, d_o, (size_t)rows * (size_t)out_c);
+            if (!ok) lcat_f32_free(hout);
+        }
+        lcat_cuda_dev_free((float *)d_x);
+        lcat_cuda_dev_free((float *)d_a);
+        lcat_cuda_dev_free(d_s); lcat_cuda_dev_free(d_t);
+        lcat_cuda_dev_free(d_b); lcat_cuda_dev_free(d_o);
+        lcat_cuda_dev_free((float *)d_wb);
+        (void)error; (void)size;
+        return ok;
+    }
+
     float *d_x = lcat_cuda_dev_alloc(n);
     float *d_n = lcat_cuda_dev_alloc(n);
     float *d_a = lcat_cuda_dev_alloc(n);
@@ -5062,23 +5228,61 @@ int lcat_dit_forward(const char *model_path,
     dump_dit("patches", &patches);
     dump_dit("patch_wt", &pwt);
     lcat_f32_tensor tokens = {0};
-    if (!linear_fwd(&patches, &pwt, NULL, &tokens, error, error_size, "patch_embed")) goto cleanup;
-    if (pb.data) {
-        for (int64_t t = 0; t < (int64_t)total_tokens * LCAT_DIT_DIM; ++t)
-            tokens.data[t] += pb.data[t % LCAT_DIT_DIM];
-    }
-    dump_dit("patch_tokens", &tokens);
-
     lcat_f32_tensor x_cond = {0}, x_noise = {0};
     x_cond.ndim = 2; x_cond.shape[0] = cond_len > 0 ? cond_len : 1; x_cond.shape[1] = LCAT_DIT_DIM;
     x_cond.data = (float *)malloc((size_t)x_cond.shape[0] * LCAT_DIT_DIM * sizeof(float));
     x_noise.ndim = 2; x_noise.shape[0] = noise_len; x_noise.shape[1] = LCAT_DIT_DIM;
     x_noise.data = (float *)malloc((size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
     if (!x_cond.data || !x_noise.data) { failf(error, error_size, "OOM streams"); goto cleanup; }
-    if (cond_len > 0)
-        memcpy(x_cond.data, tokens.data, (size_t)cond_len * LCAT_DIT_DIM * sizeof(float));
-    memcpy(x_noise.data, tokens.data + (size_t)cond_len * LCAT_DIT_DIM,
-           (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
+    {
+        int patch_gpu_ok = 0;
+        if (dit_dev_enabled() && dit_bf16_act_enabled() && !getenv("LCAT_DIT_DUMP")) {
+            const int need_cond_tok = (cond_len > 0 && !(cache && cache->filled));
+            void *d_pw = lcat_cuda_dev_weight_bf16(pwt.data, 64, LCAT_DIT_DIM);
+            float *d_pb = pb.data ? lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM) : NULL;
+            void *d_pbf = lcat_cuda_dev_alloc_bytes((size_t)total_tokens * 64 * sizeof(uint16_t));
+            void *d_xn = lcat_cuda_dev_alloc_bytes((size_t)noise_len * LCAT_DIT_DIM * sizeof(uint16_t));
+            void *d_xc = need_cond_tok
+                ? lcat_cuda_dev_alloc_bytes((size_t)cond_len * LCAT_DIT_DIM * sizeof(uint16_t))
+                : NULL;
+            if (d_pw && (!pb.data || d_pb) && d_pbf && d_xn && (!need_cond_tok || d_xc) &&
+                (!d_pb || lcat_cuda_dev_upload(d_pb, pb.data, (size_t)LCAT_DIT_DIM)) &&
+                dev_upload_bf16_from_f32(d_pbf, patches.data, (size_t)total_tokens * 64) &&
+                lcat_cuda_dev_gemm_bf16_out(
+                    (const uint16_t *)d_pbf + (size_t)cond_len * 64,
+                    noise_len, 64, d_pw, LCAT_DIT_DIM, d_pb, d_xn) &&
+                (!need_cond_tok ||
+                 lcat_cuda_dev_gemm_bf16_out(
+                     d_pbf, cond_len, 64, d_pw, LCAT_DIT_DIM, d_pb, d_xc))) {
+                noise_act.ptr = (float *)d_xn;
+                noise_act.is_bf16 = 1;
+                d_xn = NULL;
+                if (need_cond_tok) {
+                    cond_act.ptr = (float *)d_xc;
+                    cond_act.is_bf16 = 1;
+                    d_xc = NULL;
+                }
+                patch_gpu_ok = 1;
+            }
+            lcat_cuda_dev_free((float *)d_pw);
+            lcat_cuda_dev_free(d_pb);
+            lcat_cuda_dev_free((float *)d_pbf);
+            lcat_cuda_dev_free((float *)d_xn);
+            lcat_cuda_dev_free((float *)d_xc);
+        }
+        if (!patch_gpu_ok) {
+            if (!linear_fwd(&patches, &pwt, NULL, &tokens, error, error_size, "patch_embed")) goto cleanup;
+            if (pb.data) {
+                for (int64_t t = 0; t < (int64_t)total_tokens * LCAT_DIT_DIM; ++t)
+                    tokens.data[t] += pb.data[t % LCAT_DIT_DIM];
+            }
+            dump_dit("patch_tokens", &tokens);
+            if (cond_len > 0)
+                memcpy(x_cond.data, tokens.data, (size_t)cond_len * LCAT_DIT_DIM * sizeof(float));
+            memcpy(x_noise.data, tokens.data + (size_t)cond_len * LCAT_DIT_DIM,
+                   (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
+        }
+    }
 
     /* ---- positions + RoPE cos/sin --------------------------------------- */
     /* frame ids: [ref_index]*n_ref + range(T) */
@@ -5371,7 +5575,9 @@ int lcat_dit_forward(const char *model_path,
                               opts ? opts->sol_attn : NULL,
                               opts ? opts->lora : NULL,
                               wpool_p, &noise_act, &cond_act,
-                              (layer + 1 < num_layers) ? 1 : 0,
+                              ((layer + 1 < num_layers) ||
+                               (dit_dev_enabled() && dit_bf16_act_enabled() &&
+                                !getenv("LCAT_DIT_DUMP"))) ? 1 : 0,
                               error, error_size)) goto cleanup;
         if (pf_slot_used >= 0) {
             lcat_cuda_compute_record(pf_slot_used);
@@ -5438,8 +5644,11 @@ int lcat_dit_forward(const char *model_path,
     if (!linear_fwd(&hes, &hmw, &hmb, &hmod, error, error_size, "head.modulation")) goto cleanup;
     if (hmod.shape[1] != 2 * LCAT_DIT_DIM) { failf(error, error_size, "head modulation shape"); goto cleanup; }
     if (!load_linear(hp, "head.head.weight", &hmw, &hmb, error, error_size)) goto cleanup;
-    if (!head_project_dev(&x_noise, &hmod, &hmw, &hmb, noise_len, &hout,
+    if (!head_project_dev(&x_noise, &noise_act, &hmod, &hmw, &hmb, noise_len, &hout,
                           error, error_size)) {
+        if (noise_act.ptr)
+            dev_act_pull_to_host(x_noise.data, &noise_act,
+                                 (size_t)noise_len * LCAT_DIT_DIM);
         /* host fallback: also the LCAT_DIT_HEAD=0 A/B path */
         if (!lcat_cuda_layernorm_f32(&x_noise, NULL, NULL, LCAT_DIT_EPS, &hnorm) ||
             !lcat_cuda_affine_f32(&hnorm, hmod.data + LCAT_DIT_DIM, hmod.data, &hada)) {

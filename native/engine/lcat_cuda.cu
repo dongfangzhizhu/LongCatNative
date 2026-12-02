@@ -10966,10 +10966,11 @@ int lcat_cuda_dev_copy_bytes(void *dst, const void *src, size_t bytes) {
                           cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice));
 }
 
-/* C-6: Non-blocking async H2D copy stream + pinned staging for streaming layers. */
+/* C-6: Non-blocking async H2D copy stream + pinned staging (slots 0/1: streaming
+ * weights, slot 2: async cond_cache H2D overlap inside self_attn_bf16_dev). */
 static cudaStream_t g_copy_stream = NULL;
-static cudaEvent_t g_copy_done[2] = {NULL, NULL};
-static cudaEvent_t g_comp_done[2] = {NULL, NULL};
+static cudaEvent_t g_copy_done[3] = {NULL, NULL, NULL};
+static cudaEvent_t g_comp_done[3] = {NULL, NULL, NULL};
 static int g_copy_stream_ready = 0;
 
 void *lcat_cuda_host_alloc_pinned(size_t bytes) {
@@ -10988,10 +10989,10 @@ int lcat_cuda_copy_stream_init(void) {
     if (g_copy_stream_ready) return 1;
     if (cudaStreamCreateWithFlags(&g_copy_stream, cudaStreamNonBlocking) != cudaSuccess)
         return 0;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (cudaEventCreateWithFlags(&g_copy_done[i], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&g_comp_done[i], cudaEventDisableTiming) != cudaSuccess) {
-            for (int j = 0; j < 2; ++j) {
+            for (int j = 0; j < 3; ++j) {
                 if (g_copy_done[j]) { cudaEventDestroy(g_copy_done[j]); g_copy_done[j] = NULL; }
                 if (g_comp_done[j]) { cudaEventDestroy(g_comp_done[j]); g_comp_done[j] = NULL; }
             }
@@ -10999,7 +11000,7 @@ int lcat_cuda_copy_stream_init(void) {
             g_copy_stream = NULL;
             return 0;
         }
-        /* Pre-record compute-done events so the first wait on slot 0/1 is a no-op. */
+        /* Pre-record compute-done events so the first wait on slot 0/1/2 is a no-op. */
         cudaEventRecord(g_comp_done[i], 0);
         cudaEventRecord(g_copy_done[i], g_copy_stream);
     }
@@ -11015,27 +11016,27 @@ int lcat_cuda_copy_stream_upload_bytes(void *dev_dst, const void *host_src,
 }
 
 int lcat_cuda_copy_stream_record(int slot) {
-    if (!g_copy_stream_ready || slot < 0 || slot > 1) return 0;
+    if (!g_copy_stream_ready || slot < 0 || slot > 2) return 0;
     return cudaEventRecord(g_copy_done[slot], g_copy_stream) == cudaSuccess;
 }
 
 int lcat_cuda_copy_stream_wait_slot_done(int slot) {
-    if (!g_copy_stream_ready || slot < 0 || slot > 1) return 1;
+    if (!g_copy_stream_ready || slot < 0 || slot > 2) return 1;
     return cudaEventSynchronize(g_copy_done[slot]) == cudaSuccess;
 }
 
 int lcat_cuda_compute_wait_copy(int slot) {
-    if (!g_copy_stream_ready || slot < 0 || slot > 1) return 0;
+    if (!g_copy_stream_ready || slot < 0 || slot > 2) return 0;
     return cudaStreamWaitEvent(0, g_copy_done[slot], 0) == cudaSuccess;
 }
 
 int lcat_cuda_compute_record(int slot) {
-    if (!g_copy_stream_ready || slot < 0 || slot > 1) return 0;
+    if (!g_copy_stream_ready || slot < 0 || slot > 2) return 0;
     return cudaEventRecord(g_comp_done[slot], 0) == cudaSuccess;
 }
 
 int lcat_cuda_copy_wait_compute(int slot) {
-    if (!g_copy_stream_ready || slot < 0 || slot > 1) return 0;
+    if (!g_copy_stream_ready || slot < 0 || slot > 2) return 0;
     return cudaStreamWaitEvent(g_copy_stream, g_comp_done[slot], 0) == cudaSuccess;
 }
 

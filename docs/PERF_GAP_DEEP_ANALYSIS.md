@@ -2,6 +2,10 @@
 
 > **文档目的**：基于 `LongCatNative`（C/CUDA + .NET 封装）、`ComfyUI_LongCat-Video-Avatar`（PyTorch + ComfyUI + `comfy_kitchen` + `comfy-aimdo`）以及上游源码 `LongCat-Video` 的三方代码级与实测级深度对比，全面定位当前 3.2×～3.7× 端到端性能差距的真实根因，纠偏既往归因中的盲区与隐患，并给出可落地的排查方法论与分阶段性能提升路径，用于指导后续工程开发。
 >
+> **迭代记录**：
+> - **v1（§1–§6）**：初始基线分析与 P0/P1/P2 优化蓝图。
+> - **v2（§7–§8，2026-12-02 增补）**：针对最新一轮代码改动（P0-1/P0-2/P0-3/P0-4、P1-2 Epilogue 融合、P1-3 cuDNN 3D 卷积、Whisper I8MMA）与配套文档（`docs/PROGRESS_HANDOFF.md`、`docs/PERF_ALIGNMENT_PLAN.md` §50–§54）的**全面代码级审核、发现的 6 类 Bug/隐患、文档结论纠偏，以及重排后的可执行后续任务清单**。
+>
 > **基准环境与口径**：NVIDIA GeForce RTX 4090 24 GB（Ada `sm_89`，实测 BF16 稠密峰值 ~174 TFLOPS、FP16-FP16acc ~330 TFLOPS、INT8 稠密峰值 ~330 TOPS、HBM 带宽 ~920 GB/s、PCIe 4.0 x16 Pinned ~24 GB/s / Pageable ~10.9 GB/s）；统一权重 `C:\AI_Models\LongCat`（`longcat-avatar-1.6_int8_convrot`、`umt5_xxl_int8_convrot`、`whisper_large_v3_encoder_fp16`、`wan_2.1_vae`、DMD/OPSD rank-128 BF16 LoRA）；统一输入 `480×832`、5 s 音频、seed=42、mode=`sol`、8 步、Bypass LoRA、2 段 × 93 帧（共 16 次 DiT 48 层前向 + 2 次 VAE 解码）。
 
 ---
@@ -385,7 +389,137 @@
 2. **性能验收规范**：
    - 每次只合入一个独立优化分支（`perf/<milestone>`），用 `bench/run_bench.py` 或 `lcat_e2e_run` 在**空载 GPU** 上连续跑 2 次（同时记录 `rep1` 冷态与 `rep2` 热态），严禁 `rep2` 出现 > 5% 的热态退化；
    - 每个 PR 必须附带 `nsys` 或 `LCAT_DIT_FINE` 的改动前后分桶对比表以及峰值显存（`peak_gpu_mem_mb`）记录。
-3. **立即启动的第一步建议（Next Action）**：
+3. **立即启动的第一步建议（Next Action，v1 历史记录）**：
    1. 先用 **Nsight Systems (`nsys`)** 分别抓 1 步 ComfyUI 与 1 步 LongCatNative 的 GPU 时间线，锁定所有隐藏的同步气泡与未归因 `other` 耗时；
    2. 并行实施 **P0-1（VAE Encoder 设备化，立省 ~24 s）** 与 **P0-2（RoPE 32× 压缩 + `self_attn_dev` 缓冲复用，立省 ~6.4 GB VRAM）**；
    3. 随即修复 **P0-3（M11i 双折 Bug + 48 层常驻高速 Bypass LoRA Delta）**，再全力推进 **P1（BF16 激活全量常驻 + Epilogue 融合 + cuDNN VAE）**。
+
+---
+
+## 7. 第二轮代码与文档深度审核报告（2026-12-02）
+
+> **审核范围**：对近期合入/修改的全部核心源码（`native/engine/lcat_cuda.cu`、`lcat_dit_full.c`、`lcat_dit_audio.c`、`lcat_lora.c`、`lcat_vae_encoder.c`、`lcat_umt5.c`、`lcat_whisper.c`、`src/lcatrt.c`）及配套交接/实验文档（`docs/PROGRESS_HANDOFF.md`、`docs/PERF_ALIGNMENT_PLAN.md` §50–§54）逐行复核。
+> **总体评价**：本轮推进速度很快，**P0-1、P0-2、P0-3、P0-4、P1-2（部分）、P1-3（部分）的主体思路与基础数值正确性成立**，单测覆盖到位；但代码中存在 **2 个高危显存泄漏/滞留 Bug、3 个显著架构/性能瑕疵、若干次要代码缺陷**，同时文档中关于 **Whisper 瓶颈、VAE cuDNN 精度门禁、DiT I8 门禁与常驻上限** 存在需要立即纠偏的关键误判。在放开任何新开关为默认路径前，必须先完成 §8.1 的即时修复与 §8.2 的空载 GPU 验收。
+
+### 7.1 逐项代码改动审核总表
+
+| 改动项 | 涉及文件 | 总体判定 | 确认正确的部分 | 发现的 Bug / 隐患与缺失 |
+|---|---|---|---|---|
+| **P0-1**：VAE Encoder 全链路 GPU 化 | `lcat_vae_encoder.c`、`lcat_cuda.cu:4670-4695` | ⚠️ **主体正确，含 1 处 32 位索引隐患** | `enc_act` / `enc_slot`（`frames`/`tlast`/`deferred`）统一按 `dev` 标签分配/释放，失败路径均走 `act_free` / `slot_free`，无明显显存泄漏；`lcat_vae_encoder_test` 数值通过。 | **[次要-移植性]** `lcat_cuda.cu:4670-4690` (`lcat_vae_pad_hw_kernel` / `lcat_cuda_vae_pad_hw_dev`) 用 `long` 存总元素数。Windows (LLP64) 下 `long` 为 **32 位有符号整数**（上限 2.14×10⁹），480p 尚安全，升至 720p/高帧数会静默溢出；应改为 `size_t` / `int64_t`。另外 `LCAT_VAE_ENC_GPU` 峰值 ~8 GB FP32，需与 BUG-2 联动处理。 |
+| **P0-2**：RoPE 32× 压缩 + `self_attn_dev` 别名 + `sol_attn` `off` | `lcat_cuda.cu:2568-2620, 4952-5204`、`lcat_dit_full.c:288-315, 675-698, 2140-2455` | ⚠️ **数值正确，但有 1 个空转 Bug + 1 个策略锁死** | 1. RoPE 索引 `(row/heads)*head_dim + (pair % (head_dim/2))*2` 对 flat 与 3D 均严格等价；<br>2. `self_attn_dev` 别名链（`d_att=d_nm`, `d_o=d_q`, `d_k/d_v` 指向 `d_kall/d_vall + cond_kv*D`）经生命周期逐行核对完全安全，仅释放基址指针，无写覆盖/双重释放。 | 1. **[性能 Bug-4]** `sol_fa2_bf16_d128_kernel` (`lcat_cuda.cu:4952-5195`) 与 `sol_route_kernel` 忘了跳过 `(nb+1)*64 <= off` 的前导条件块 CTA！Segment 1 (`cond_kv=7800`) 中 **15.6% 的 CTA 全速空跑完整个 Pooled+FA2 MMA 循环**，仅在 `sol_out_kernel:5204` 丢弃！<br>2. **[策略 Bug-5]** `dev_resident_init` (`lcat_dit_full.c:677, 685-687`) 仍硬编码 `frac = 0.60` 且用 `by_ceiling = ceiling - margin` 双重扣减，导致 P0-2 省出的 ~6.3 GB 显存**无法自动转化为更多常驻层**！<br>3. `cross_attn_dev` (`lcat_dit_full.c:1825-1856`) 仍独立分配 6 份 F32 缓冲（5.32 GB），反超 `self_attn_dev`（4.75 GB）成为新显存峰值。 |
+| **P0-3**：M11i 双折修复 + LoRA GPU 缓存 + 共享 BF16 投射 | `lcat_dit_full.c:941-951, 2538-2578`、`lcat_lora.c:187-236, 449-472, 680-858`、`src/lcatrt.c:1135, 1215` | ❌ **存在 2 个高危问题（跨段显存滞留 + 混合分支非确定性）** | 1. 常驻层 0..19 不再原地反复 fold 权重，已消除最严重的二次污染 Bug；<br>2. 栈作用域 `lora_cast` (`lcat_lora.c:732-749`) 避免了 `d_att = d_nm` 别名后的悬空缓存指针风险，设计干净。 | 1. **[高危 Bug-2 显存滞留]** `g_lora_gpu_cache`（1.1~2.4 GB）与 `g_lora_x_bf16`（~396 MB）**未在 `lcat_dit_release_cache()` (`lcat_dit_full.c:941-951`) 中释放**，仅在整任务 `cleanup:` (`lcatrt.c:1215`) 释放！导致段间 VAE Decode 与段 1 首步 8 GB FP32 VAE Encoder 期间白占 **1.5~2.1 GB VRAM**。<br>2. **[架构 Bug-3 非确定性]** 流送层 20..47 (`!resident_layer`) 仍走有损 `lcat_lora_fold_into_i8`（`lcat_dit_full.c:2538-2578`），导致：(a) 输出随 `LCAT_DIT_WRES_PCT` 变化（跨显存非确定性）；(b) 流送层继续承受二次量化误差 + 每步重折开销；(c) 额外缓存 `down_f32/up_f32` 反倒多占 **~1.3 GB VRAM**。 |
+| **P0-4**：UMT5 进程级文本缓存 + 设备化研究 | `src/lcatrt.c:504-564, 690-785`、`lcat_umt5.c:148-156` | ✅ **缓存逻辑正确（附带并发/冷态改进空间）** | 缓存 key 覆盖 `(model, prompt, max_len)`，热态重复调用直接命中 0 ms（省 ~7 s）。 | 1. **[次要-并发]** `g_text_cache` (`lcatrt.c:511`) 为无锁静态全局结构体，并发多 `lcatrt_handle` 调用存在数据竞争（单进程串行安全）。<br>2. **[冷态可优化]** `lcat_umt5.c:148-156` 仍用 `lcat_st_read_bytes`（主机拷贝）+ 每层 `cudaMalloc/cudaFree` + 反量化为 18.4 GB F32；改零拷贝 mmap + 复用设备缓冲 + 直跑 I8/BF16 GEMM 可把冷态 ~5 s 再砍半。 |
+| **P1-2（部分）**：`lcat_i8mm_kernel` 融合 Epilogue | `lcat_cuda.cu:6790-7025`、`lcat_dit_full.c:1754-1790`、`lcat_dit_audio.c:706-730` | ⚠️ **数值正确，Kernel 仍有明显代码生成优化空间** | `lcat_i8mm_test`（`max_abs=0, rel_rms=0`）与 DiT/Audio 接线正确；消除 `acc_i32` 二次写读。 | **[性能-代码生成]** `lcat_cuda.cu:6803-6935` 中 `int fused` 是运行时参数而非 `template<bool FUSED>`，使 `C` 与 `(xs, ws, bias, out)` 同时存活于主 MMA 循环增加寄存器压力（`__launch_bounds__(256, 2)`）；`i8mm_store_epilogue` 在 `nt` 内循环重复加载 16× `xs[row0]/xs[row1]` 且使用标量 `float` 写回而非 `float2` 向量化写回。且尚未融合前驱 `adaln_rotquant` / `swiglu_rotquant`。 |
+| **P1-3（部分）**：cuDNN 3D 卷积动态加载接入 | `lcat_cuda.cu:3165-3470, 5347-5355` | ❌ **存在严重显存泄漏 Bug + 路径选型未达加速目标** | 运行时 `LoadLibraryA` 动态探测 `cudnn_cnn64_9.dll` / `cudnn_ops64_9.dll`，缺失时优雅回退自研路径，零硬依赖设计正确。 | 1. **[高危 Bug-1 永久显存泄漏]** `vae_conv3d_cudnn_dev` 新增的 `g_vae_sc.d_pre`、`d_yb`、`d_ws`（数百 MB，`lcat_cuda.cu:3212-3220, 3310-3359`）**在 `lcat_cuda_release_scratch()` (`lcat_cuda.cu:5353-5354`) 中漏了 `cudaFree` 直接被 `memset(0)` 清零指针**！每次段间释放永久泄漏数百 MB VRAM（同期 `g_sol_sc.cnt` 在 5347-5350 行也漏释放）。<br>2. **[路径选型限制]** 当前走的是 **`NCDHW + FP32 + CUDNN_DEFAULT_MATH`** 旧路径（而非 Ada 高速的 **`NDHWC + BF16/FP16 + TENSOR_OP_MATH`**）；`pad_t == 0` 时仍无条件分配 `d_pre` 并启动 5D 全拷贝；每次卷积都创建并销毁 4 个 cuDNN descriptor。 |
+| **Whisper I8MMA**（新增实验） | `lcat_whisper.c:570-615, 794-865` | ⚠️ **有 1 处小泄漏 + 重复 `rotquant` + 找错主瓶颈** | ConvRot I8 路径单测通过且对 fp16 checkpoint 有回退逻辑。 | 1. **[次要泄漏]** `lcat_whisper.c:594-596` (`whisper_dev_weight_i8`) 当 `lcat_st_read_convrot_raw` 成功但尺寸不匹配时直接 `return 0`，漏了 `free(q); free(sc);`。<br>2. **[冗余算力]** `DEV_LIN` (`lcat_whisper.c:809-813, 855-857`) 对 `q/k/v` 共享的 `d_norm` 重复执行 3 次 `rotquant`，且 32×6=192 次 Linear 每次都主机 `malloc/free` + `cudaMalloc/cudaFree` 上传权重。<br>3. **漏掉占总耗时 57% 的真正大头 Attention（见 §7.2）**。 |
+
+---
+
+### 7.2 既往文档结论复核与关键纠偏（对照 `PROGRESS_HANDOFF.md` & `PERF_ALIGNMENT_PLAN.md` §50–§54）
+
+1. **纠偏 1：Whisper（§54）最大瓶颈根本不是 Linear，而是 568.7 ms 的标量 F32 Attention（占总耗时 57%！）**
+   - **文档现状**：§54.5 实测 Whisper 32 层总计 `1005 ms`（`Linear = 390.5 ms`，`Attention = 568.7 ms`），却把精力花在验证 I8MMA Linear 上，并依据 strict F32 门禁否决了 BF16/I8 Linear。
+   - **代码真因**：`lcat_whisper.c:860-862` 的注释写着 *"F32 device attention: 11.5 GFLOP per layer, ~1 ms"*，**这是严重错误估算**！因为 `lcat_fa2_bf16_d128_kernel` 只支持 `head_dim=128`，而 Whisper 是 `20 heads × head_dim=64`（`T=1500`），代码回退到了未用 Tensor Core 的标量 `lcat_attention_f32_kernel`，单层实测 **17.8 ms × 32 层 = 568.7 ms**！
+   - **正确方向**：
+     - 只需用 `cublasGemmStridedBatchedEx`（FP16/BF16 Tensor Core，`[20, 1500, 64]`）或 1 个 60 行的 `head_dim=64` FlashAttention-2 kernel，Attention 会从 **568.7 ms 断崖跌至 ~15~25 ms（提速 > 25×）**！
+     - 同时，生产使用的权重本就是 **`whisper_large_v3_encoder_fp16.safetensors`（FP16）**，而非 ConvRot I8！§54 从未测试 **FP16 (`CUDA_R_16F`) Tensor Core + F32 累加**（FP16 尾数 10 位，精度是 BF16 的 8×，直接对齐 ComfyUI 80.6 ms 的精度与速度），加上把 616 MB FP16 权重缓存/预留（避免每段重读 + 192 次 malloc/free），Whisper 完全可从 2.84 s / 1.0 s 压至 **~100~200 ms**。
+
+2. **纠偏 2：VAE cuDNN（`PROGRESS_HANDOFF.md` §7.3）用 FP32 严门禁（5e-3）否决 BF16 属于门禁口径误用**
+   - **文档现状**：§7.3 因 `LCAT_VAE_CUDNN_BF16=1` 在 `lcat_k3_test` 上对 FP32 CPU 参考的 `max_abs = 9.53e-3 > 5e-3`，认为 BF16 不可接受。
+   - **事实纠偏**：ComfyUI 自身的 Wan 2.1 VAE **全程运行在 `torch.bfloat16`**（见 `comfyui_cu130.log:63`），对 FP32 CPU 的 max_abs 同样在 `1e-2` 量级，但端到端画质 PSNR > 46 dB（肉眼完全无损）！拿 FP32 绝对误差 `5e-3` 卡死低精度 VAE，等于锁死了 ~30 s 的核心优化空间。
+   - **正确方向**：(a) 优先测试 **`FP16 (CUDA_R_16F) + NDHWC + CUDNN_TENSOR_OP_MATH`**（FP16 精度比 BF16 高 8×，极大概率连 5e-3 门禁都能过，且 Ada 上 Tensor Core 算力翻倍）；(b) 对 BF16 VAE 改用合理的精度门禁（`cos ≥ 0.999` + 整段解码 PSNR ≥ 40 dB）。
+
+3. **纠偏 3：DiT I8 精度门禁（§8.2 / §50.3）不应沿用 BF16 对 F32 门禁**
+   - `LCAT_DIT_I8=1` 在 8 层 `lcat_dit_align_test` 已达 `cos = 0.99949` 仍被标为 FAIL，是因为 W8A8 动态激活量化固有 ~4~5% rel RMS，而当前门禁是按 BF16 对 F32 设定的。注意 **ComfyUI 自己跑的就是 W8A8**！应为 W8A8 设立独立门禁（对齐 ComfyUI W8A8 参考或 48 层 `cos ≥ 0.9985` + 同版端到端 PSNR ≥ 35 dB），并先修掉 BUG-3（全 48 层统一无损 BF16 Bypass LoRA）。
+
+4. **肯定与补充：UMT5（§53）的实测纠偏是正确的，且冷态仍可再提速 2~3×**
+   - §53 通过实测证明了短 prompt（13 token）下 UMT5 耗时 ~5 s 的主因是 4.6 GB ConvRot 权重读取/反量化而非激活 PCIe 往返，这一实测证伪很有价值；热态缓存（P0-4）也已直接归零（省 ~7 s）。
+   - **补充**：`lcat_umt5.c:148-156` 当前仍用 `lcat_st_read_bytes`（分配主机内存 + `fread` 拷贝）+ 每层 `cudaMalloc/cudaFree` + GPU 反量化成 18.4 GB F32 权重（24×7=168 次）。改为零拷贝 `lcat_st_tensor_ptr` mmap + 复用 1 份设备权重缓冲 + 直接走 BF16/I8 GEMM（无需 4× 膨胀为 F32），即使冷态不常驻也能将 ~5 s 压缩至 **~1.5~2.0 s**。
+
+5. **现状提醒：所有本轮改动的端到端收益目前仍处于“未实测 + 默认关闭”状态**
+   - 由于 GPU 此前被外部进程占用 ~5.9 GB，`PROGRESS_HANDOFF.md` 中所有改动目前均缺少空载 GPU 的端到端 `rep1/rep2`、`peak_gpu_mem_mb` 与画质实测；且 `LCAT_DIT_I8`、`LCAT_I8_FUSED`、`LCAT_VAE_CUDNN` 均为默认关闭。**在完成 §8.1 修 Bug + §8.2 空载基准并切换默认开关前，默认运行时间尚未兑现预期加速。**
+
+---
+
+## 8. 更新后的后续开发任务清单（按严格执行顺序排列）
+
+为指导后续开发最高效地追平并超越 ComfyUI，现将所有剩余任务重排为 4 个清晰梯队：
+
+### 梯队 A：立即修复（合入/放开默认前必做，工作量 ~0.5~1 天）
+
+- [ ] **A-1 [高危] 修复 `lcat_cuda_release_scratch()` 显存泄漏**
+  - 文件：`native/engine/lcat_cuda.cu:5347-5355`
+  - 改动：补全 `cudaFree(g_vae_sc.d_pre)`、`cudaFree(g_vae_sc.d_yb)`、`cudaFree(g_vae_sc.d_ws)` 及 `cudaFree(g_sol_sc.cnt)`；同时修复 `lcat_vae_pad_hw_kernel` / `lcat_cuda_vae_pad_hw_dev` (`lcat_cuda.cu:4670-4690`) 中的 32 位 `long` 为 `size_t`。
+- [ ] **A-2 [高危] 在 `lcat_dit_release_cache()` 中释放 LoRA GPU 缓存**
+  - 文件：`native/engine/lcat_lora.h`、`native/engine/lcat_lora.c:187-236, 449-472`、`native/engine/lcat_dit_full.c:941-951`
+  - 改动：导出 `lcat_lora_release_gpu_cache(void)`，同时释放 `g_lora_gpu_cache` 与 `g_lora_x_bf16`，并在 `lcat_dit_release_cache()` 中调用，防止段间 VAE Decode / Segment 1 VAE Encoder 期间白占 1.5~2.1 GB VRAM（待 P1-1 实现全常驻不再释放 DiT 缓存后可统一保留）。
+- [ ] **A-3 [高危] 统一 I8 模式下全 48 层走无损 BF16 Bypass LoRA Delta**
+  - 文件：`native/engine/lcat_dit_full.c:2538-2578`、`native/engine/lcat_lora.c:187-236`
+  - 改动：删除流送层（`!resident_layer`）的 `lcat_lora_fold_into_i8` 分支与 `g_lora_gpu_cache` 中的 `down_f32/up_f32` 字段，全 48 层统一使用 BF16 Bypass Delta（省去 ~1.3 GB 重复缓存 + 消除流送层重折开销与二次量化误差 + 保证 `LCAT_DIT_WRES_PCT=0` 与 `100` 数值一致）。
+- [ ] **A-4 [低成本高收益] `sol_fa2_bf16_d128_kernel` 与 `sol_route_kernel` 跳过前导无效条件块**
+  - 文件：`native/engine/lcat_cuda.cu:4952-5195`
+  - 改动：在 `sol_fa2_bf16_d128_kernel` 与 `sol_route_kernel` 入口添加 `if ((nb + 1) * 64 <= off) return;`（确保 `sol_out_kernel` 已跳过 `t < off`），续写段立省 ~15.6% SOL 计算。
+- [ ] **A-5 [低成本高收益] `cross_attn_dev` 缓冲别名 + 重算 `dev_resident_init` 常驻上限公式**
+  - 文件：`native/engine/lcat_dit_full.c:288-315, 675-698, 1825-1856`
+  - 改动：
+    1. 在 `cross_attn_dev` 中复用 `d_qn = d_cq`、`d_att = d_fn`、`d_o = d_cq`，将 `cross` 峰值从 5.32 GB（6 份 F32）降至 **2.86 GB（3 份 F32）**，并同步更新 `dit_act_peak_estimate`；
+    2. 修正 `dev_resident_init` (`lcat_dit_full.c:677, 685-687`) 的双重扣减（`0.60 * tb - margin`）：改为 `budget = min(free_bytes, total_bytes * frac) - margin` 并将 `frac` 默认上限在空载实测后提升至 ~0.85~0.90（释放 P0-2 + `cross_attn_dev` 省下的 ~7 GB 显存，让常驻层数从 20/48 直接跃升至 **~35~42/48**！）。
+- [ ] **A-6 [微调] 清理 `lcat_i8mm_kernel` 代码生成与 `lcat_whisper.c` 小泄漏**
+  - 文件：`native/engine/lcat_cuda.cu:6803-6935`、`native/engine/lcat_whisper.c:594-596`
+  - 改动：`lcat_i8mm_kernel` 改为 `template<bool FUSED>`，循环外 hoist `xs[row0]/xs[row1]` 并用 `float2` 向量化写回；`whisper_dev_weight_i8` 尺寸不匹配分支补齐 `free(q); free(sc);`。
+
+---
+
+### 梯队 B：空载 GPU 验收与默认开关切换（在梯队 A 完成后立即执行）
+
+- [ ] **B-1 空载 GPU 端到端基准矩阵**（确保 `nvidia-smi` 无其他进程占位）
+  - 跑完整 2 段 125 帧 `rep1` + `rep2`，记录分阶段耗时、`LCAT_DIT_FINE`、`peak_gpu_mem_mb`、常驻层数以及输出 MP4 的 PSNR/SSIM：
+    1. 默认 BF16 + P0-1/P0-2/P0-4 + 梯队 A 修复（预期已从 383 s 降至 **~310~330 s**）；
+    2. 开启 `LCAT_DIT_I8=1` + `LCAT_I8_FUSED=1`（验证常驻层数跃升与 DiT 加速，预期降至 **~250~275 s**）；
+    3. 验证 `LCAT_DIT_WRES_PCT=0` vs 默认常驻在 `LCAT_DIT_I8=1` 下 8 层输出严格一致（确认 A-3 彻底根除流送/常驻差异）。
+- [ ] **B-2 校准精度门禁并升格默认路径**
+  - 为 W8A8 DiT 建立独立门禁（对齐 ComfyUI W8A8 参考 / 48 层 `cos ≥ 0.9985` + 同版 PSNR ≥ 35 dB），验证通过后将 **`LCAT_DIT_I8=1` + `LCAT_I8_FUSED=1`** 切换为默认开启（保留 `=0` 回退开关）。
+  - 用 `nsys profile` 抓 1 个完整 DiT Step + 1 次 VAE Decode 时间线，确认剩余未归因气泡。
+
+---
+
+### 梯队 C：高 ROI 核心改造（目标：~260 s → ~130~155 s，预计周期 1.5~2 周）
+
+按投入产出比从高到低排序：
+
+1. **C-1 [最高优先级 · 战略核心] P1-1：DiT 主干激活全面切换 BF16 → 实现 48/48 全层常驻 + 取消段间销毁缓存**
+   - 将 `self_attn_dev`、`cross_attn_dev`、`cond_attn_dev`、`ffn_dev_run_normed`、`audio_block_dev` 的激活缓冲全面由 `float*` 改为 `__nv_bfloat16*`（LayerNorm/RMSNorm/Softmax/Modulation 内部保留 FP32 累加）。
+   - 达成效果：激活峰值再砍半至 **~2.5 GB** → **48/48 全层 INT8 权重 (~13 GB) + LoRA (1.1 GB) + VAE (0.24 GB) 全量常驻 24 GB VRAM** → **彻底移除段间 `lcat_dit_release_cache()`**，同时把所有 memory-bound 算子带宽减半，预计回收 **~45~60 s** 并根治 `rep2` 热态退化。
+2. **C-2 [立竿见影 · ~28~30 s] P1-3 续：VAE Decoder / Encoder 全面升级为 cuDNN 9 `NDHWC + FP16/BF16 Tensor Core` + 2 帧递归微块全 GPU 化**
+   - 改造 `vae_conv3d_cudnn_dev` (`lcat_cuda.cu:3287-3424`)：
+     - 内部张量改为 **`CUDNN_TENSOR_NHWC` (NDHWC)** 布局 + **`CUDNN_DATA_HALF` (FP16，优先验证)** 或 `CUDNN_DATA_BFLOAT16` + `CUDNN_TENSOR_OP_MATH`；
+     - `pad_t == 0` 时直接零拷贝传入 `d_x`（跳过 `lcat_vae_prepad_f32_kernel`）；
+     - 复用/缓存 cuDNN Tensor/Filter/Conv 描述符，避免每次卷积重建销毁；
+     - 参照 `ComfyUI/comfy/ldm/wan/vae.py:363-399` 将 `lcat_vae_decoder.c` 改为 2 帧递归微块全 GPU 流水，彻底移除 `vae_frames_staged` Host Staging IO，并同步下调 `lcat_vae_encoder.c` 激活为 FP16/BF16（峰值从 ~8 GB 降至 ~4 GB）。
+   - 目标：VAE Decode **40 s → 10~12 s**，VAE Encode **~1.5~2.5 s**。
+3. **C-3 [快速大胜 · ~2.5 s → 0.15 s] Whisper 专项修复（解决 568.7 ms Attention + FP16 Tensor Core 常驻）**
+   - 替换 `lcat_whisper.c:862` 的标量 F32 Attention 为 `cublasGemmStridedBatchedEx` (FP16/BF16 Tensor Core) 或 `head_dim=64` FA2 Kernel（568.7 ms → ~15~25 ms）；
+   - 对 `whisper_large_v3_encoder_fp16.safetensors` 直接使用 **`CUDA_R_16F` FP16 Tensor Core GEMM**（F32 累加）+ 预上传/复用层权重缓冲（或常驻 616 MB VRAM，用完随需释放），并在 `q/k/v` 间复用输入激活准备（消除 3× 重复 `rotquant` / cast）。
+4. **C-4 [~12~18 s] P1-2 续：融合前驱算子与 Epilogue 直出 BF16**
+   - 实现 `lcat_cuda_dev_adaln_rotquant_bf16`（LayerNorm + AdaLN + Hadamard 旋转量化一步完成，可选旁路输出一份 BF16 给 Bypass LoRA）；
+   - 实现 `lcat_cuda_dev_swiglu_rotquant_bf16`（`silu(h1) * h3` + Hadamard 旋转量化一步完成，**彻底消灭 FFN 中 1.58 GB 的 `d_g` 张量**）；
+   - 配合 C-1，使 `lcat_i8mm_kernel` Epilogue 直接输出 BF16，并支持可选融合 `gated_residual` 写回 `d_x`。
+5. **C-5 [冷态 ~3 s] UMT5 冷态零拷贝提速**
+   - 将 `lcat_umt5.c:148-156` 改为零拷贝 `lcat_st_tensor_ptr` mmap 读取 + 复用单个设备层缓冲 + 直跑 `lcat_i8mm` / BF16 GEMM（不再每次 `malloc` + `cudaMalloc/cudaFree` + 4× 膨胀为 F32 权重），把冷态 ~5 s 压至 ~1.5~2 s。
+6. **C-6 [低显存适配] P1-4：`cudaMallocAsync` + 双 CUDA Stream 权重异步预取**
+   - 用 CUDA 11.2+ `cudaMemPool_t` / `cudaMallocAsync` 替代手工 `dev_pool`；为 12 GB/16 GB 低显存卡增加 `copy_stream` + Pinned 权重缓存实现层间 H2D/计算重叠。
+
+---
+
+### 梯队 D：终极内核冲刺——追平并反超 ComfyUI（目标：~130 s → 85~100 s，预计周期 2~3 周）
+
+1. **D-1：P2-1 Attention 升级为 INT8 QK + FP16-accum PV（SageAttention2 路线）+ SOL 紧凑索引**
+   - 针对 RTX 4090 (`sm_89`) 实现 `m16n8k32.s8` $QK^T$（330 TOPS）+ `m16n8k16.f16.f16` $P \cdot V$（330 TFLOPS，tile 内 FP16 累加、tile 间 FP32 rescale），覆盖稠密 Self-Attn、SOL 稀疏 Self-Attn、Cross-Attn 与 Audio-Attn；
+   - 在 `sol_route_kernel` 尾部生成稀疏块紧凑索引表 `exact_indices` + Warp 并行 Pooled 归约（替代单线程遍历 780 块）。
+   - 预期：稠密层 147 ms → ~65~75 ms，SOL 稀疏层 45 ms → ~18~24 ms，16 次前向再省 **~30~45 s**。
+2. **D-2：P2-3 小算子与大矩阵融合**
+   - `QKV` 三矩阵合并为 `[3*4096, 4096]` 单次 GEMM，FFN `w1+w3` 合并为 `[2*12288, 4096]` 单次 GEMM；
+   - 融合 `rms_rope`（RMSNorm + 3D RoPE + INT8 块量化，对齐 `comfy_kitchen.rms_rope`）；
+   - `cross_attn` 文本 K/V 在段首预计算并缓存（8 步免重算）。
+3. **D-3：P2-2 CUDA Graph 整图捕获（反超 ComfyUI 的决胜招）**
+   - 在 C-1 全常驻 + 静态地址布局完成后，对每个 DiT Block（或整 48 层前向）执行 `cudaStreamBeginCapture` / `cudaGraphInstantiate` / `cudaGraphLaunch`，彻底消除数千次/步的 Host-side kernel launch 与驱动调度开销，发挥原生 C/CUDA 相对 Python/PyTorch 的结构性优势，端到端冲刺 **85~100 s**。

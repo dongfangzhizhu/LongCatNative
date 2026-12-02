@@ -533,6 +533,29 @@ typedef struct {
 } lcat_dev_resident;
 
 typedef struct {
+    int enabled;
+    void *qi2[LCAT_DIT_DEVW_COUNT];
+    float *qsc2[LCAT_DIT_DEVW_COUNT];
+    uint8_t *h_stage;
+    size_t h_stage_cap;
+    int last_dma_slot;
+    int cur_layer;
+    int cur_slot;
+    const lcat_st_header *req_h;
+    int req_layer;
+    int req_count;
+    int req_slot;
+    int req_ok;
+    int inflight;
+#ifdef _WIN32
+    HANDLE thread;
+    HANDLE ev_start;
+    HANDLE ev_done;
+    int stop;
+#endif
+} lcat_dev_prefetch;
+
+typedef struct {
     void *d_q;
     float *d_sc;
     size_t q_cap, sc_cap;
@@ -543,6 +566,7 @@ typedef struct {
     void *qi[LCAT_DIT_DEVW_COUNT];
     float *qsc[LCAT_DIT_DEVW_COUNT];
     lcat_dev_resident resident;
+    lcat_dev_prefetch prefetch;
     /* M8t: host-side bf16 cache of blocks.N.modulation.1.weight, already in the
      * GEMM's [512, 6*dim] layout.  The matrix is 50 MB of F32 per block and the
      * same for every sampling step, so the per-step host transpose was ~17 ms x
@@ -774,8 +798,213 @@ fail:
     return 0;
 }
 
+static int dit_prefetch_enabled(void) {
+    const char *e = getenv("LCAT_DIT_PREFETCH");
+    return !(e && (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "false")));
+}
+
+#ifdef _WIN32
+static DWORD WINAPI dev_prefetch_worker(LPVOID arg) {
+    lcat_dev_wpool *p = (lcat_dev_wpool *)arg;
+    lcat_dev_prefetch *pf = &p->prefetch;
+    for (;;) {
+        WaitForSingleObject(pf->ev_start, INFINITE);
+        if (pf->stop) break;
+        const lcat_st_header *h = pf->req_h;
+        const int layer = pf->req_layer;
+        const int count = pf->req_count;
+        const int slot = pf->req_slot;
+        void **dq_arr = (slot == 0) ? p->qi : pf->qi2;
+        float **dsc_arr = (slot == 0) ? p->qsc : pf->qsc2;
+        int ok = 1;
+        /* Wait for the previous DMA to finish reading h_stage before we
+         * overwrite h_stage with the next layer's weights. */
+        if (pf->last_dma_slot >= 0) {
+            if (!lcat_cuda_copy_stream_wait_slot_done(pf->last_dma_slot))
+                ok = 0;
+        }
+        size_t off = 0;
+        size_t q_off[LCAT_DIT_DEVW_COUNT], q_len[LCAT_DIT_DEVW_COUNT];
+        size_t s_off[LCAT_DIT_DEVW_COUNT], s_len[LCAT_DIT_DEVW_COUNT];
+        char prefix[64], name[256], sname[512];
+        snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
+        for (int i = 0; i < count && ok; ++i) {
+            snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
+            size_t nl = strlen(name);
+            if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
+            snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
+            const void *qp = NULL, *scp = NULL;
+            size_t qn = 0, sn = 0;
+            if (!lcat_st_tensor_ptr(h, name, &qp, &qn) ||
+                !lcat_st_tensor_ptr(h, sname, &scp, &sn) ||
+                off + qn + sn + 64 > pf->h_stage_cap) {
+                ok = 0;
+                break;
+            }
+            q_off[i] = off; q_len[i] = qn;
+            memcpy(pf->h_stage + off, qp, qn);
+            off = (off + qn + 31) & ~(size_t)31;
+            s_off[i] = off; s_len[i] = sn;
+            memcpy(pf->h_stage + off, scp, sn);
+            off = (off + sn + 31) & ~(size_t)31;
+        }
+        if (ok && !lcat_cuda_copy_wait_compute(slot)) ok = 0;
+        for (int i = 0; i < count && ok; ++i) {
+            if (!lcat_cuda_copy_stream_upload_bytes(dq_arr[i], pf->h_stage + q_off[i], q_len[i]) ||
+                !lcat_cuda_copy_stream_upload_bytes(dsc_arr[i], pf->h_stage + s_off[i], s_len[i])) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok && !lcat_cuda_copy_stream_record(slot)) ok = 0;
+        if (ok) pf->last_dma_slot = slot;
+        pf->req_ok = ok;
+        SetEvent(pf->ev_done);
+    }
+    return 0;
+}
+#endif
+
+static void dev_prefetch_drain(lcat_dev_wpool *p) {
+    if (!p || !p->prefetch.enabled) return;
+    lcat_dev_prefetch *pf = &p->prefetch;
+#ifdef _WIN32
+    if (pf->inflight && pf->ev_done) {
+        WaitForSingleObject(pf->ev_done, INFINITE);
+        pf->inflight = 0;
+    }
+#endif
+    lcat_cuda_copy_stream_sync();
+    pf->cur_layer = -1;
+    pf->cur_slot = -1;
+}
+
+static void dev_prefetch_free(lcat_dev_wpool *p) {
+    if (!p) return;
+    lcat_dev_prefetch *pf = &p->prefetch;
+#ifdef _WIN32
+    if (pf->thread) {
+        if (pf->inflight && pf->ev_done)
+            WaitForSingleObject(pf->ev_done, INFINITE);
+        pf->stop = 1;
+        SetEvent(pf->ev_start);
+        WaitForSingleObject(pf->thread, INFINITE);
+        CloseHandle(pf->thread);
+        pf->thread = NULL;
+    }
+    if (pf->ev_start) { CloseHandle(pf->ev_start); pf->ev_start = NULL; }
+    if (pf->ev_done) { CloseHandle(pf->ev_done); pf->ev_done = NULL; }
+#endif
+    lcat_cuda_copy_stream_sync();
+    lcat_cuda_host_free_pinned(pf->h_stage);
+    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+        lcat_cuda_dev_free((float *)pf->qi2[i]);
+        lcat_cuda_dev_free(pf->qsc2[i]);
+    }
+    memset(pf, 0, sizeof(*pf));
+    pf->cur_layer = -1;
+    pf->cur_slot = -1;
+    pf->last_dma_slot = -1;
+}
+
+static void dev_prefetch_init(const lcat_st_header *h, int num_layers,
+                              int count, const uint64_t *max_elems,
+                              const uint64_t *max_rows, lcat_dev_wpool *p) {
+    lcat_dev_prefetch *pf = &p->prefetch;
+    memset(pf, 0, sizeof(*pf));
+    pf->cur_layer = -1;
+    pf->cur_slot = -1;
+    pf->last_dma_slot = -1;
+#ifdef _WIN32
+    if (!dit_i8_enabled() || !dit_prefetch_enabled()) return;
+    int res_cnt = p->resident.ready ? p->resident.count : 0;
+    if (res_cnt >= num_layers) return;
+    /* Require mmap-backed zero-copy safetensors header so worker reads are lock-free. */
+    {
+        char probe[256];
+        const void *pp = NULL;
+        size_t pn = 0;
+        snprintf(probe, sizeof(probe), "blocks.%d.%s", res_cnt, lcat_devw_names[0]);
+        if (!lcat_st_tensor_ptr(h, probe, &pp, &pn)) return;
+    }
+    if (!lcat_cuda_copy_stream_init()) return;
+    size_t stage_bytes = 0;
+    for (int i = 0; i < count; ++i) {
+        pf->qi2[i] = lcat_cuda_dev_alloc_bytes((size_t)max_elems[i]);
+        pf->qsc2[i] = lcat_cuda_dev_alloc((int64_t)max_rows[i]);
+        if (!pf->qi2[i] || !pf->qsc2[i]) {
+            dev_prefetch_free(p);
+            return;
+        }
+        stage_bytes += ((size_t)max_elems[i] + 31) & ~(size_t)31;
+        stage_bytes += ((size_t)max_rows[i] * sizeof(float) + 31) & ~(size_t)31;
+    }
+    stage_bytes += 1024;
+    pf->h_stage = (uint8_t *)lcat_cuda_host_alloc_pinned(stage_bytes);
+    if (!pf->h_stage) { dev_prefetch_free(p); return; }
+    pf->h_stage_cap = stage_bytes;
+    pf->ev_start = CreateEventA(NULL, FALSE, FALSE, NULL);
+    pf->ev_done = CreateEventA(NULL, TRUE, TRUE, NULL);
+    if (!pf->ev_start || !pf->ev_done) { dev_prefetch_free(p); return; }
+    pf->thread = CreateThread(NULL, 0, dev_prefetch_worker, p, 0, NULL);
+    if (!pf->thread) { dev_prefetch_free(p); return; }
+    pf->enabled = 1;
+    fprintf(stderr, "dit streaming prefetch: enabled (2 slots, %.0f MB pinned staging)\n",
+            (double)stage_bytes / (1024.0 * 1024.0));
+    fflush(stderr);
+#else
+    (void)h; (void)num_layers; (void)count; (void)max_elems; (void)max_rows;
+#endif
+}
+
+static void dev_prefetch_kick(lcat_dev_wpool *p, const lcat_st_header *h,
+                              int layer, int count, int slot) {
+#ifdef _WIN32
+    lcat_dev_prefetch *pf = &p->prefetch;
+    if (!pf->enabled) return;
+    if (pf->inflight) WaitForSingleObject(pf->ev_done, INFINITE);
+    ResetEvent(pf->ev_done);
+    pf->req_h = h;
+    pf->req_layer = layer;
+    pf->req_count = count;
+    pf->req_slot = slot;
+    pf->req_ok = 0;
+    pf->inflight = 1;
+    SetEvent(pf->ev_start);
+#else
+    (void)p; (void)h; (void)layer; (void)count; (void)slot;
+#endif
+}
+
+static int dev_prefetch_wait_and_bind(lcat_dev_wpool *p, int layer, int slot) {
+#ifdef _WIN32
+    lcat_dev_prefetch *pf = &p->prefetch;
+    if (!pf->enabled || !pf->inflight) return 0;
+    double t0 = g_dit_prof ? dit_now_ms() : 0.0;
+    WaitForSingleObject(pf->ev_done, INFINITE);
+    pf->inflight = 0;
+    if (!pf->req_ok || pf->req_layer != layer || pf->req_slot != slot) {
+        pf->cur_layer = -1;
+        pf->cur_slot = -1;
+        return 0;
+    }
+    if (!lcat_cuda_compute_wait_copy(slot)) {
+        pf->cur_layer = -1;
+        pf->cur_slot = -1;
+        return 0;
+    }
+    pf->cur_layer = layer;
+    pf->cur_slot = slot;
+    if (g_dit_prof) g_dit_wdeq_ms += dit_now_ms() - t0;
+    return 1;
+#else
+    (void)p; (void)layer; (void)slot; return 0;
+#endif
+}
+
 static void dev_wpool_free(lcat_dev_wpool *p) {
     if (!p) return;
+    dev_prefetch_free(p);
     /* The bf16 slots came from the device pool, so they must go back through
      * it; a bare cudaFree here would strand the pool's bookkeeping. */
     dev_weights_free_ex(&p->weights, 1);
@@ -891,6 +1120,7 @@ static int dev_wpool_init(const lcat_st_header *h, int num_layers,
             fflush(stderr);
         }
     }
+    dev_prefetch_init(h, num_layers, count, max_elems, max_rows, p);
     return 1;
 fail:
     dev_wpool_free(p);
@@ -1169,6 +1399,18 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
             fprintf(stderr, "dit-deq layer %2d  launch %6.2f ms  gpu %6.2f ms\n",
                     layer, t0 > 0 ? (s0 - t0) : 0.0, s1 - s0);
             fflush(stderr);
+        }
+        return 1;
+    }
+    if (pool->prefetch.enabled && dit_i8_enabled() &&
+        pool->prefetch.cur_layer == layer && pool->prefetch.cur_slot >= 0) {
+        void *const *dq_arr = (pool->prefetch.cur_slot == 0)
+            ? pool->qi : pool->prefetch.qi2;
+        float *const *dsc_arr = (pool->prefetch.cur_slot == 0)
+            ? pool->qsc : pool->prefetch.qsc2;
+        for (int i = 0; i < count; ++i) {
+            dw->i8[i] = dq_arr[i];
+            dw->sc[i] = dsc_arr[i];
         }
         return 1;
     }
@@ -4994,6 +5236,14 @@ int lcat_dit_forward(const char *model_path,
                 dit_now_ms() - fwd_t0, noise_len, cond_len, num_layers);
         fflush(stderr);
     }
+    const int pf_on = (wpool_p && wpool_p->ready && wpool_p->prefetch.enabled &&
+                       dit_i8_enabled());
+    const int pf_first = (pf_on && wpool_p->resident.ready)
+                         ? wpool_p->resident.count : 0;
+    const int pf_count = (audio.data != NULL)
+                         ? LCAT_DIT_DEVW_COUNT : LCAT_DIT_DEVW_BASE;
+    if (pf_on && pf_first == 0 && num_layers > 0)
+        dev_prefetch_kick(wpool_p, hp, 0, pf_count, 0);
     for (int layer = 0; layer < num_layers; ++layer) {
         double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
         double l0 = g_dit_load_ms;
@@ -5003,6 +5253,21 @@ int lcat_dit_forward(const char *model_path,
         double s0 = g_dit_self_ms, c0 = g_dit_cross_ms, f0 = g_dit_ffn_ms;
         double mo0 = g_dit_mod_ms, co0 = g_dit_cond_ms, no0 = g_dit_norm_ms;
         double kv0 = g_dit_kv_ms, au0 = g_dit_audio_ms;
+        int pf_slot_used = -1;
+        if (pf_on) {
+            if (layer + 1 == pf_first && pf_first < num_layers) {
+                /* Last resident layer: prefetch first streaming layer in parallel! */
+                dev_prefetch_kick(wpool_p, hp, pf_first, pf_count, 0);
+            }
+            if (layer >= pf_first) {
+                int slot = (layer - pf_first) & 1;
+                if (dev_prefetch_wait_and_bind(wpool_p, layer, slot)) {
+                    pf_slot_used = slot;
+                    if (layer + 1 < num_layers)
+                        dev_prefetch_kick(wpool_p, hp, layer + 1, pf_count, slot ^ 1);
+                }
+            }
+        }
         lcat_cuda_xfer_stat_reset();
         if (!block_two_stream(hp, layer,
                               &x_cond, cond_len, pe_cond,
@@ -5022,6 +5287,11 @@ int lcat_dit_forward(const char *model_path,
                               wpool_p, &noise_act, &cond_act,
                               (layer + 1 < num_layers) ? 1 : 0,
                               error, error_size)) goto cleanup;
+        if (pf_slot_used >= 0) {
+            lcat_cuda_compute_record(pf_slot_used);
+            wpool_p->prefetch.cur_layer = -1;
+            wpool_p->prefetch.cur_slot = -1;
+        }
         if (g_dit_prof) {
             double total = dit_now_ms() - lt0;
             double load = (g_dit_load_ms - l0) + (g_dit_wdeq_ms - w0);
@@ -5062,6 +5332,7 @@ int lcat_dit_forward(const char *model_path,
             fflush(stderr);
         }
     }
+    if (pf_on) dev_prefetch_drain(wpool_p);
     if (cache) cache->filled = 1;
     lcat_f32_free(&t2);
     dump_dit("final_tokens", &x_noise);
@@ -5158,6 +5429,7 @@ int lcat_dit_forward(const char *model_path,
     return 1;
 
 cleanup:
+    if (wpool_p) dev_prefetch_drain(wpool_p);
     lcat_f32_free(&pw); lcat_f32_free(&pb); lcat_f32_free(&pwt);
     lcat_f32_free(&patches); lcat_f32_free(&tokens);
     lcat_f32_free(&x_cond); lcat_f32_free(&x_noise);

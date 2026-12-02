@@ -654,3 +654,15 @@ int lcat_cuda_dev_layernorm_affine_rotquant_bf16(
 int lcat_cuda_dev_copy_bytes(void *dst, const void *src, size_t bytes) {
     (void)dst; (void)src; (void)bytes; return 0;
 }
+void *lcat_cuda_host_alloc_pinned(size_t bytes) { (void)bytes; return NULL; }
+void lcat_cuda_host_free_pinned(void *ptr) { (void)ptr; }
+int lcat_cuda_copy_stream_init(void) { return 0; }
+int lcat_cuda_copy_stream_upload_bytes(void *d, const void *s, size_t b) {
+    (void)d; (void)s; (void)b; return 0;
+}
+int lcat_cuda_copy_stream_record(int slot) { (void)slot; return 0; }
+int lcat_cuda_copy_stream_wait_slot_done(int slot) { (void)slot; return 0; }
+int lcat_cuda_compute_wait_copy(int slot) { (void)slot; return 0; }
+int lcat_cuda_compute_record(int slot) { (void)slot; return 0; }
+int lcat_cuda_copy_wait_compute(int slot) { (void)slot; return 0; }
+int lcat_cuda_copy_stream_sync(void) { return 0; }

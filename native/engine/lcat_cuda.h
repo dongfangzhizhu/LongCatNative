@@ -595,6 +595,20 @@ int lcat_cuda_dev_layernorm_affine_rotquant_bf16(
     void *q_i8, float *xs, void *out_bf16);
 int lcat_cuda_dev_copy_bytes(void *dst, const void *src, size_t bytes);
 
+/* C-6: Dedicated non-blocking copy stream + pinned host staging for async
+ * double-buffered streaming weight prefetch (slot in {0, 1}). */
+void *lcat_cuda_host_alloc_pinned(size_t bytes);
+void lcat_cuda_host_free_pinned(void *ptr);
+int lcat_cuda_copy_stream_init(void);
+int lcat_cuda_copy_stream_upload_bytes(void *dev_dst, const void *host_src,
+                                       size_t bytes);
+int lcat_cuda_copy_stream_record(int slot);
+int lcat_cuda_copy_stream_wait_slot_done(int slot);
+int lcat_cuda_compute_wait_copy(int slot);
+int lcat_cuda_compute_record(int slot);
+int lcat_cuda_copy_wait_compute(int slot);
+int lcat_cuda_copy_stream_sync(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -193,3 +193,71 @@ LCAT_VAE_CONV_PROF=1 ./build-cuda/bin/lcat_vae_bench.exe
 - `native/engine/lcat_cuda.h:401/427` conv3d 设备 API 声明
 - `docs/PERF_GAP_DEEP_ANALYSIS.md:315` P1-3 定义、`:360` 门禁
 - `docs/PERF_ALIGNMENT_PLAN.md:2650` §36 M10b im2col 优化与分桶数据
+
+---
+
+## 7. P1-3 续作记录（cuDNN 后端已落地，未做性能验收）
+
+### 7.1 依赖决策已解开
+
+"机器上没有 cuDNN"只适用于 CUDA Toolkit 目录。实际 `venv_cu130` 的
+PyTorch 2.9.1+cu130 自带完整 cuDNN 9：
+
+```
+D:/AI/ComfyUI_LongCat-Video-Avatar/venv_cu130/Lib/site-packages/torch/lib/
+  cudnn64_9.dll  cudnn_ops64_9.dll  cudnn_cnn64_9.dll  ...
+```
+
+`cudnn64_9.dll` 是伞形 DLL，探测到 18/18 个所需 legacy API 全部导出
+（`cudnnCreate` / `cudnnSetTensorNdDescriptor` / `cudnnSetConvolutionNdDescriptor` /
+`cudnnConvolutionForward` / ...）。因此无需下载安装，也无需 header/import lib：
+用 `LoadLibraryA` + `GetProcAddress` 运行时绑定，缺失时自动回退原路径。
+
+### 7.2 实现（`native/engine/lcat_cuda.cu`）
+
+- 新增 `lcat_cudnn_init()`：按 `LCAT_CUDNN_DLL` → PATH → 模块目录 /
+  `LCAT_CUDNN_DIR` 顺序找 `cudnn64_9.dll`，绑定函数指针并创建 handle。
+- 新增 `vae_conv3d_cudnn_dev()`：把 `[C,T,H,W]` 输入加 `pad_front` 个零帧
+  （cuDNN 只支持对称 pad）后做 3D 卷积；权重 `[O,I,KT,KH,KW]` 与 cuDNN
+  NCHW filter 布局天然一致；输出 `[1,O,T,H,W]` 直接写回调用方缓冲。
+- 在 `vae_conv3d_sgemm_dev()` 入口按 `LCAT_VAE_CUDNN=1` 选择新路径，
+  任何 cuDNN 失败都回退 im2col + cuBLAS。
+
+**环境变量**（均为可选项，默认全关）：
+
+| 变量 | 作用 |
+|---|---|
+| `LCAT_VAE_CUDNN=1` | 启用 cuDNN 后端 |
+| `LCAT_CUDNN_DLL` | DLL 完整路径；不设则按 PATH / 模块目录查找 |
+| `LCAT_VAE_CUDNN_DBG=1` | 打印回退原因 |
+| `LCAT_VAE_CUDNN_ALGO` | 卷积算法，默认 1（IMPLICIT_PRECOMP_GEMM） |
+| `LCAT_VAE_CUDNN_MATH` | mathType，默认 0；1=TENSOR_OP，2=ALLOW_CONVERSION |
+| `LCAT_VAE_CUDNN_BF16=1` | BF16 x/w/y（**精度门禁不过**，见下） |
+
+### 7.3 已做的独立模块验证（GPU 被占用，只验功能不计时）
+
+```
+lcat_k3_test   基线  max=3.0081e-03 rms=7.0298e-04 cos=0.999999354  ALL PASS
+               cuDNN F32  max=4.2343e-04 rms=8.9988e-05 cos=0.999999989  ALL PASS
+               （math=0/1/2 三者数值相同）
+lcat_vae_bench 小几何 [16,6,8,14]->[3,21,64,112]：
+               基线 rms=0.3132 max=0.8014 fnv=d8eb5541a7f1abd8
+               cuDNN rms=0.3132 max=0.8022 fnv=54a7a2cd674fd6b1（均 finite）
+lcat_l5_vae_test  cos=1.000000000  ALL PASS（不受影响）
+lcat_vae_encoder_test 基线 t13 FAIL（既有问题）；
+               cuDNN 下 t13 PASS（max 4.82e-3 -> 1.06e-3），无非 cuDNN 回归
+```
+
+关键负结果：**cuDNN 拒绝 BF16 x/w + F32 y**（workspace query 报
+`CUDNN_STATUS_NOT_SUPPORTED`）；纯 BF16 x/w/y 虽可跑，但 K3 max 涨到
+9.53e-3，超过 5e-3 门禁。所以默认是全 F32 张量（精度反而优于原 bf16
+im2col 路径），TF32 math 的数值结果本次与默认一致。
+
+### 7.4 尚未完成（必须等 GPU 空载）
+
+- **性能未验收**：全 F32 cuDNN 是否比现有 bf16 im2col+cuBLAS 快是未知数，
+  `LCAT_VAE_CUDNN_MATH=1/2` 的 TF32 路线也只验了精度。空载后必须用
+  `LCAT_VAE_CONV_PROF=1` + 小几何 `lcat_vae_bench` 做同进程 A/B，再决定
+  是否把开关转正 / 改默认。
+- 未做端到端 `rep1/rep2`、PSNR/SSIM 与 `peak_gpu_mem_mb`。
+- 若 TF32 仍不够快，再考虑 NDHWC 显式布局或 P2 的 implicit-GEMM 自研 kernel。

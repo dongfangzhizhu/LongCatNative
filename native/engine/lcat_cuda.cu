@@ -9,6 +9,19 @@
  */
 #include "lcat_cuda.h"
 
+/* P1-3: cuDNN 9 is bound at runtime with LoadLibraryA/GetProcAddress so the
+ * engine keeps its zero-header/zero-import-lib build.  WIN32_LEAN_AND_MEAN +
+ * NOMINMAX keep windows.h from colliding with the CUDA headers' min/max. */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -3099,8 +3112,316 @@ typedef struct {
     float *dtmp;
     __nv_bfloat16 *d_wb;
     size_t col_cap, tmp_cap, wb_cap;
+    /* P1-3: cuDNN path scratch (front-padded input, bf16 output, workspace). */
+    void *d_pre, *d_yb, *d_ws;
+    size_t pre_cap, yb_cap, ws_cap;
 } vae_conv_scratch;
 static vae_conv_scratch g_vae_sc = {0};
+
+/* ------------------------------------------------------------------------ */
+/* P1-3: optional cuDNN 9 forward-convolution backend                        */
+/* ------------------------------------------------------------------------ */
+/* The Wan decoder's convs are channel-major [C,T,H,W] with front-only
+ * temporal padding.  cuDNN only takes symmetric pad, so we materialise a
+ * front-padded copy once per call (small next to the im2col column matrix)
+ * and use padA = {0, spatial, spatial}.  Everything else maps 1:1:
+ * weight is already PyTorch [O,I,KT,KH,KW] == cuDNN NCHW filter layout, and
+ * the output is [1,O,T,H,W] contiguous == [O,T,H,W]. */
+__global__ void lcat_vae_add_bias_inplace_kernel(
+    float *__restrict__ out, const float *__restrict__ bias,
+    int out_c, long n_total);
+
+enum {
+    LCDNN_DATA_FLOAT = 0,
+    LCDNN_DATA_BFLOAT16 = 9,
+    LCDNN_TENSOR_NCHW = 0,
+    LCDNN_CROSS_CORRELATION = 1,
+    LCDNN_FWD_IMPLICIT_GEMM = 0,
+    LCDNN_FWD_IMPLICIT_PRECOMP_GEMM = 1
+};
+
+typedef struct {
+    int (*create)(void **);
+    int (*destroy)(void *);
+    int (*set_stream)(void *, void *);
+    int (*create_tensor_desc)(void **);
+    int (*set_tensor_nd)(void *, int, int, const int *, const int *);
+    int (*destroy_tensor_desc)(void *);
+    int (*create_filter_desc)(void **);
+    int (*set_filter_nd)(void *, int, int, int, const int *);
+    int (*destroy_filter_desc)(void *);
+    int (*create_conv_desc)(void **);
+    int (*set_conv_nd)(void *, int, const int *, const int *,
+                       const int *, int, int);
+    int (*set_conv_math)(void *, int);
+    int (*destroy_conv_desc)(void *);
+    int (*get_ws_size)(void *, void *, void *, void *, void *, int, size_t *);
+    int (*conv_fwd)(void *, const void *, void *, const void *, void *,
+                    const void *, void *, int, void *, size_t,
+                    const void *, void *, void *);
+    const char *(*get_error_string)(int);
+#ifdef _WIN32
+    HMODULE lib;
+#endif
+    void *handle;
+    int state; /* 0 = untried, 1 = ready, -1 = unavailable */
+} lcat_cudnn_api;
+static lcat_cudnn_api g_cdnn;
+
+static int lcat_cudnn_init(void) {
+    if (g_cdnn.state) return g_cdnn.state > 0;
+#ifdef _WIN32
+    HMODULE lib = NULL;
+    const char *env_dll = getenv("LCAT_CUDNN_DLL");
+    if (env_dll && *env_dll) lib = LoadLibraryA(env_dll);
+    if (!lib) lib = LoadLibraryA("cudnn64_9.dll");
+    if (!lib) {
+        char path[MAX_PATH];
+        const char *dir = getenv("LCAT_CUDNN_DIR");
+        if (dir && *dir)
+            snprintf(path, sizeof(path), "%s\\cudnn64_9.dll", dir);
+        else {
+            GetModuleFileNameA(NULL, path, MAX_PATH);
+            char *slash = strrchr(path, '\\');
+            if (slash) strcpy(slash + 1, "cudnn64_9.dll");
+            else strcpy(path, "cudnn64_9.dll");
+        }
+        lib = LoadLibraryA(path);
+    }
+    if (!lib) {
+        set_error_msg("cudnn: cudnn64_9.dll not found (set LCAT_CUDNN_DLL)");
+        g_cdnn.state = -1;
+        return 0;
+    }
+#define LCDNN_BIND(field, sym)                                                 \
+    do {                                                                       \
+        g_cdnn.field = (decltype(g_cdnn.field))GetProcAddress(lib, sym);        \
+        if (!g_cdnn.field) {                                                   \
+            set_error_msg("cudnn: missing export %s", sym);                    \
+            FreeLibrary(lib);                                                  \
+            g_cdnn.state = -1;                                                 \
+            return 0;                                                          \
+        }                                                                      \
+    } while (0)
+    LCDNN_BIND(create, "cudnnCreate");
+    LCDNN_BIND(destroy, "cudnnDestroy");
+    LCDNN_BIND(set_stream, "cudnnSetStream");
+    LCDNN_BIND(create_tensor_desc, "cudnnCreateTensorDescriptor");
+    LCDNN_BIND(set_tensor_nd, "cudnnSetTensorNdDescriptor");
+    LCDNN_BIND(destroy_tensor_desc, "cudnnDestroyTensorDescriptor");
+    LCDNN_BIND(create_filter_desc, "cudnnCreateFilterDescriptor");
+    LCDNN_BIND(set_filter_nd, "cudnnSetFilterNdDescriptor");
+    LCDNN_BIND(destroy_filter_desc, "cudnnDestroyFilterDescriptor");
+    LCDNN_BIND(create_conv_desc, "cudnnCreateConvolutionDescriptor");
+    LCDNN_BIND(set_conv_nd, "cudnnSetConvolutionNdDescriptor");
+    LCDNN_BIND(set_conv_math, "cudnnSetConvolutionMathType");
+    LCDNN_BIND(destroy_conv_desc, "cudnnDestroyConvolutionDescriptor");
+    LCDNN_BIND(get_ws_size, "cudnnGetConvolutionForwardWorkspaceSize");
+    LCDNN_BIND(conv_fwd, "cudnnConvolutionForward");
+    LCDNN_BIND(get_error_string, "cudnnGetErrorString");
+#undef LCDNN_BIND
+    g_cdnn.lib = lib;
+    int st = g_cdnn.create(&g_cdnn.handle);
+    if (st != 0) {
+        set_error_msg("cudnnCreate: %s", g_cdnn.get_error_string(st));
+        FreeLibrary(lib);
+        g_cdnn.lib = NULL;
+        g_cdnn.state = -1;
+        return 0;
+    }
+    g_cdnn.state = 1;
+    return 1;
+#else
+    set_error_msg("cudnn: only supported on Windows in this build");
+    g_cdnn.state = -1;
+    return 0;
+#endif
+}
+
+/* Front-pad and cast in one pass so the extra halo frames cost one write.
+ * dst is [C, in_t+pad, H, W] BF16; src is [C, in_t, H, W] F32. */
+__global__ void lcat_vae_prepad_bf16_kernel(const float *__restrict__ src,
+                                            __nv_bfloat16 *__restrict__ dst,
+                                            int c_in, int in_t, int pad,
+                                            long plane) {
+    const int t2 = in_t + pad;
+    const long total = (long)c_in * t2 * plane;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long)gridDim.x * blockDim.x) {
+        long q = i / plane;
+        int t = (int)(q % t2);
+        long c = q / t2;
+        long p = i % plane;
+        dst[i] = t < pad ? __float2bfloat16(0.0f)
+                         : __float2bfloat16(
+                               src[(c * in_t + (t - pad)) * plane + p]);
+    }
+}
+
+/* F32 variant used by the accuracy-preserving path: cuDNN accepts an F32
+ * output descriptor only when x/w are F32 too. */
+__global__ void lcat_vae_prepad_f32_kernel(const float *__restrict__ src,
+                                           float *__restrict__ dst,
+                                           int c_in, int in_t, int pad,
+                                           long plane) {
+    const int t2 = in_t + pad;
+    const long total = (long)c_in * t2 * plane;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long)gridDim.x * blockDim.x) {
+        long q = i / plane;
+        int t = (int)(q % t2);
+        long c = q / t2;
+        long p = i % plane;
+        dst[i] = t < pad ? 0.0f
+                         : src[(c * in_t + (t - pad)) * plane + p];
+    }
+}
+
+__global__ void lcat_bf16_to_f32_kernel(const __nv_bfloat16 *__restrict__ src,
+                                        float *__restrict__ dst, int64_t total) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x)
+        dst[i] = __bfloat162float(src[i]);
+}
+
+static int vae_conv3d_cudnn_dev(const lcat_conv3d_desc *desc,
+                                int in_t, int in_h, int in_w,
+                                const float *d_x, const float *d_w,
+                                const float *d_b, float *d_out,
+                                int out_t, int out_h, int out_w) {
+    if (!lcat_cudnn_init()) return 0;
+    const int c_in = desc->in_channels, c_out = desc->out_channels;
+    const int pad_t = desc->pad_front, pad_s = desc->pad_spatial;
+    if (c_in < 1 || c_out < 1 || pad_t < 0 || pad_s < 0 ||
+        desc->stride_t != 1 || desc->stride_h != 1 || desc->stride_w != 1)
+        return set_error_msg("cudnn conv3d: unsupported descriptor");
+    int algo = LCDNN_FWD_IMPLICIT_PRECOMP_GEMM;
+    const char *ae = getenv("LCAT_VAE_CUDNN_ALGO");
+    if (ae) algo = atoi(ae);
+    /* Default to all-F32 tensors: cuDNN rejects bf16 x/w with an F32 y, and
+     * a bf16 y adds one quantisation per layer (K3 max 3.0e-3 -> 9.5e-3).
+     * LCAT_VAE_CUDNN_BF16=1 opts into the faster lower-precision path. */
+    const char *be = getenv("LCAT_VAE_CUDNN_BF16");
+    const int use_bf16 = be && (be[0] == '1' || !strcmp(be, "on"));
+    const int dtype = use_bf16 ? LCDNN_DATA_BFLOAT16 : LCDNN_DATA_FLOAT;
+    const int math = getenv("LCAT_VAE_CUDNN_MATH")
+                         ? atoi(getenv("LCAT_VAE_CUDNN_MATH")) : 0;
+
+    vae_conv_scratch *sc = &g_vae_sc;
+    const long in_t2 = in_t + pad_t;
+    const long plane_in = (long)in_h * in_w;
+    const long plane_out = (long)out_h * out_w;
+    const size_t pre_elems = (size_t)c_in * in_t2 * plane_in;
+    const size_t out_elems = (size_t)c_out * out_t * plane_out;
+    const size_t wb_elems = (size_t)c_out * c_in * desc->kernel_t *
+                            desc->kernel_h * desc->kernel_w;
+
+    if (!attn_sc_reserve((void **)&sc->d_pre, &sc->pre_cap,
+                         pre_elems * (use_bf16 ? sizeof(__nv_bfloat16)
+                                               : sizeof(float)),
+                         "cudaMalloc(cudnn conv3d input)") ||
+        (use_bf16 && !attn_sc_reserve((void **)&sc->d_wb, &sc->wb_cap,
+                                      wb_elems * sizeof(__nv_bfloat16),
+                                      "cudaMalloc(cudnn conv3d weight)")) ||
+        (use_bf16 && !attn_sc_reserve((void **)&sc->d_yb, &sc->yb_cap,
+                                      out_elems * sizeof(__nv_bfloat16),
+                                      "cudaMalloc(cudnn conv3d output)")))
+        return 0;
+
+    int blocks = (int)((pre_elems + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    if (use_bf16)
+        lcat_vae_prepad_bf16_kernel<<<blocks, 256>>>(
+            d_x, (__nv_bfloat16 *)sc->d_pre, c_in, in_t, pad_t, plane_in);
+    else
+        lcat_vae_prepad_f32_kernel<<<blocks, 256>>>(
+            d_x, (float *)sc->d_pre, c_in, in_t, pad_t, plane_in);
+    if (use_bf16) {
+        blocks = (int)((wb_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_f32_to_bf16_kernel<<<blocks, 256>>>(
+            d_w, (__nv_bfloat16 *)sc->d_wb, (int64_t)wb_elems);
+    }
+
+    void *xd = NULL, *wd = NULL, *yd = NULL, *cd = NULL;
+    int ok = 0, st = 0;
+#define LCDNN_TRY(tag, expr)                                                   \
+    do {                                                                       \
+        st = (expr);                                                           \
+        if (st != 0) {                                                         \
+            set_error_msg("cudnn %s: %s", tag,                                  \
+                          g_cdnn.get_error_string                              \
+                              ? g_cdnn.get_error_string(st) : "?");            \
+            goto cudnn_cleanup;                                                \
+        }                                                                      \
+    } while (0)
+
+    LCDNN_TRY("create x", g_cdnn.create_tensor_desc(&xd));
+    LCDNN_TRY("create w", g_cdnn.create_filter_desc(&wd));
+    LCDNN_TRY("create y", g_cdnn.create_tensor_desc(&yd));
+    LCDNN_TRY("create conv", g_cdnn.create_conv_desc(&cd));
+    {
+        const int dims_x[5] = {1, c_in, (int)in_t2, in_h, in_w};
+        const int stride_x[5] = {(int)((size_t)c_in * in_t2 * plane_in),
+                                 (int)(in_t2 * plane_in), (int)plane_in,
+                                 in_w, 1};
+        const int dims_y[5] = {1, c_out, out_t, out_h, out_w};
+        const int stride_y[5] = {(int)out_elems,
+                                 (int)((size_t)out_t * plane_out),
+                                 (int)plane_out, out_w, 1};
+        const int dims_w[5] = {c_out, c_in, desc->kernel_t,
+                               desc->kernel_h, desc->kernel_w};
+        const int pads[3] = {0, pad_s, pad_s};
+        const int strides[3] = {1, 1, 1};
+        const int dilations[3] = {1, 1, 1};
+        LCDNN_TRY("set x", g_cdnn.set_tensor_nd(xd, dtype, 5,
+                                                dims_x, stride_x));
+        LCDNN_TRY("set w", g_cdnn.set_filter_nd(wd, dtype,
+                                                LCDNN_TENSOR_NCHW, 5, dims_w));
+        LCDNN_TRY("set y", g_cdnn.set_tensor_nd(yd, dtype, 5,
+                                                dims_y, stride_y));
+        LCDNN_TRY("set conv", g_cdnn.set_conv_nd(cd, 3, pads, strides,
+                                                 dilations,
+                                                 LCDNN_CROSS_CORRELATION,
+                                                 LCDNN_DATA_FLOAT));
+        if (math)
+            LCDNN_TRY("set math", g_cdnn.set_conv_math(cd, math));
+    }
+    {
+        size_t ws = 0;
+        LCDNN_TRY("workspace query",
+                  g_cdnn.get_ws_size(g_cdnn.handle, xd, wd, cd, yd, algo, &ws));
+        if (!attn_sc_reserve((void **)&sc->d_ws, &sc->ws_cap, ws ? ws : 1,
+                             "cudaMalloc(cudnn conv3d workspace)"))
+            goto cudnn_cleanup;
+        const float alpha = 1.0f, beta = 0.0f;
+        LCDNN_TRY("convolution forward",
+                  g_cdnn.conv_fwd(g_cdnn.handle, &alpha, xd, sc->d_pre,
+                                  wd, use_bf16 ? sc->d_wb : (void *)d_w,
+                                  cd, algo, sc->d_ws, ws, &beta, yd,
+                                  use_bf16 ? sc->d_yb : (void *)d_out));
+    }
+    if (use_bf16) {
+        blocks = (int)((out_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_bf16_to_f32_kernel<<<blocks, 256>>>(
+            (const __nv_bfloat16 *)sc->d_yb, d_out, (int64_t)out_elems);
+    }
+    if (d_b) {
+        blocks = (int)((out_elems + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_vae_add_bias_inplace_kernel<<<blocks, 256>>>(
+            d_out, d_b, c_out, (long)out_t * plane_out);
+    }
+    ok = set_cuda_error("cudnn conv3d", cudaGetLastError());
+#undef LCDNN_TRY
+cudnn_cleanup:
+    if (cd) g_cdnn.destroy_conv_desc(cd);
+    if (yd) g_cdnn.destroy_tensor_desc(yd);
+    if (wd) g_cdnn.destroy_filter_desc(wd);
+    if (xd) g_cdnn.destroy_tensor_desc(xd);
+    return ok;
+}
 
 __global__ void lcat_vae_add_bias_inplace_kernel(
     float *__restrict__ out, const float *__restrict__ bias,
@@ -3121,6 +3442,18 @@ static int vae_conv3d_sgemm_dev(const lcat_conv3d_desc *desc,
                                 const float *d_x, const float *d_weight,
                                 const float *d_bias, float *d_out,
                                 int out_t, int out_h, int out_w) {
+    /* P1-3 opt-in: cuDNN implicit-GEMM Conv3d avoids materialising the
+     * ~16.6 GB im2col column matrix.  Any failure falls through to the
+     * existing im2col + cuBLAS path, so enabling it cannot break a decode. */
+    const char *ce = getenv("LCAT_VAE_CUDNN");
+    if (ce && (ce[0] == '1' || !strcmp(ce, "on"))) {
+        if (vae_conv3d_cudnn_dev(desc, in_t, in_h, in_w, d_x, d_weight,
+                                 d_bias, d_out, out_t, out_h, out_w))
+            return 1;
+        if (getenv("LCAT_VAE_CUDNN_DBG"))
+            fprintf(stderr, "cudnn conv3d fallback: %s\n", g_last_error);
+        (void)cudaGetLastError(); /* clear a half-built cuDNN attempt */
+    }
     const long k_total = (long)desc->in_channels * desc->kernel_t *
                          desc->kernel_h * desc->kernel_w;
     const long n_total = (long)out_t * out_h * out_w;

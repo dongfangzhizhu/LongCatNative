@@ -88,8 +88,12 @@ int lcat_dit_cache_init_dtype(lcat_dit_cond_cache *cache, int num_layers,
 void lcat_dit_cache_free(lcat_dit_cond_cache *cache);
 
 /* Release persistent DiT GPU weight pool & scratch caches (call before loading
- * Wan2.1 VAE / RealESRGAN / MuseTalk to preserve the 24 GB VRAM budget). */
+ * RealESRGAN / MuseTalk or on OOM to preserve the 24 GB VRAM budget). */
 void lcat_dit_release_cache(void);
+/* Release only sampling activation/scratch caches while keeping resident I8
+ * weights + modcache + LoRA hot across Wan2.1 VAE decode and consecutive jobs.
+ * Automatically falls back to lcat_dit_release_cache() if free VRAM < 5.5 GB. */
+void lcat_dit_release_workspace(void);
 /* M9: 1 when `layer` can be read back. */
 int lcat_dit_cache_ready(const lcat_dit_cond_cache *cache, int layer);
 /* M9: store one layer's post-RoPE K/V, consuming both tensors. */

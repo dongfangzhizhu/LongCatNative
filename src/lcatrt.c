@@ -1130,9 +1130,10 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         }
         gen_progress(job, "sample_segment", 100, 100);
 
-        /* Release persistent DiT GPU weight pool & scratch before loading
-         * Wan2.1 VAE decoder so 24 GB VRAM never spills or OOMs (K6). */
-        lcat_dit_release_cache();
+        /* Release sampling activation/scratch workspace before Wan2.1 VAE decode
+         * while keeping resident I8 DiT layers + modcache + LoRA hot in VRAM
+         * (falls back to full release automatically when free VRAM < 5.5 GB). */
+        lcat_dit_release_workspace();
 
         /* K6: load VAE decoder only after sampling, release before next segment. */
         gen_progress(job, "vae_load", 0, 100);
@@ -1211,7 +1212,8 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     status = LCATRT_OK;
 
 cleanup:
-    lcat_dit_release_cache();
+    if (status == LCATRT_OK) lcat_dit_release_workspace();
+    else lcat_dit_release_cache();
     if (lora_loaded) lcat_lora_free(&lora_ctx);
     for (i = 0; i < segments_ready; ++i) free((void *)segments[i]);
     free(segments);
@@ -1283,6 +1285,7 @@ static int gen_upscale(gen_job *job, cJSON *req, const char *in_path,
     }
 
     gen_progress(job, "esrgan_forward", 0, 100);
+    lcat_dit_release_cache();
     sr = lcat_realesrgan_load(model, error, sizeof(error));
     if (!sr) { status = LCATRT_ERR_MODEL; goto cleanup; }
     if (!lcat_realesrgan_upscale_rgb24(sr, rgb, frames, w, ht,
@@ -1361,6 +1364,7 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
                         const char *audio, double *elapsed) {
     double t0 = lcat_wall_sec();
     lcatrt_handle *h = job->handle;
+    lcat_dit_release_cache();
     lcat_face_cache cache; memset(&cache, 0, sizeof(cache));
     unsigned char *video_rgb = NULL, *face_rgb = NULL, *blend_out = NULL;
     unsigned char *face_scratch = NULL;

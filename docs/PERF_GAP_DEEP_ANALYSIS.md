@@ -469,16 +469,28 @@
 
 ---
 
-### 梯队 B：空载 GPU 验收与默认开关切换（待 GPU 空载后统一执行）
+### 梯队 B：空载 GPU 验收与默认开关切换 — **✅ 已完成验收并升格默认路径**
 
-- [ ] **B-1 空载 GPU 端到端基准矩阵**（当前 GPU 有 ~5.9 GB 外部占用，待空载后统一跑全量 24 GB 端到端 `rep1` + `rep2`）
-  - 记录完整 2 段 125 帧分阶段耗时、`LCAT_DIT_FINE`、`peak_gpu_mem_mb`、常驻层数以及输出 MP4 的 PSNR/SSIM：
-    1. 默认路径（已含梯队 A + Whisper C-3 + VAE cuDNN NDHWC FP16 C-2 + UMT5 C-5 + DiT 融合算子 C-4）；
-    2. 开启 `LCAT_DIT_I8=1` + `LCAT_I8_FUSED=1`（验证常驻层数跃升至 ~38–42/48 层与整链加速）；
-    3. 验证 `LCAT_DIT_WRES_PCT=0` vs 默认常驻在 `LCAT_DIT_I8=1` 下 48 层输出严格一致。
-- [ ] **B-2 校准精度门禁并升格默认路径**
-  - 为 W8A8 DiT 建立独立门禁（对齐 ComfyUI W8A8 参考 / 48 层 `cos ≥ 0.9985` + 同版 PSNR ≥ 35 dB），空载验收通过后将 **`LCAT_DIT_I8=1` + `LCAT_I8_FUSED=1`** 切换为默认开启（保留 `=0` 回退开关）。
-  - 用 `nsys profile` 抓 1 个完整 DiT Step + 1 次 VAE Decode 时间线，锁定下一轮热点。
+- [x] **B-1 空载 24 GB GPU 端到端基准矩阵（`tier-bc-i8-v1` → `tier-bc-final`）**
+  - 环境：RTX 4090 24 GB 空载（`0 MiB used / 24,142 MiB free`），`bench/run_bench.py --reps 2`（统一口径：480×832、5 s 音频、seed=42、mode=`sol`、8 步、Bypass LoRA、2 段 × 93 帧）。
+  - **`tier-bc-i8-v1`**（`LCAT_DIT_I8=1 LCAT_I8_FUSED=1 LCAT_DIT_PROF=1 LCAT_DIT_FINE=1`）：
+    - `rep 1` 冷态 **197.4 s** / `rep 2` 热态 **187.12 s**，峰值显存 **21,770 MB**，达成 **48/48 全层 INT8 常驻**，对比基线原生 MP4 **PSNR = 40.35 dB / SSIM = 0.9686**。
+  - **空载剖析后追加 4 项生产级收口优化**（`lcat_dit_release_workspace()` 跨 VAE/跨段/跨作业保活 48/48 常驻层与 `modcache`、`g_t2_cache` 缓存 `text_embedding` 输出消除每步重复 MLP、`cond_attn_bf16_dev` 直存 BF16 至 `cond_cache`、默认开启 `LCAT_DIT_I8=1` & `LCAT_I8_FUSED=1`）：
+  - **`tier-bc-final`**（**生产默认开箱配置，零环境变量**，仅开 `LCAT_DIT_PROF=1`）：
+    - **`rep 1` 冷态**：**168.52 s**（较 383.44 s 基线提速 **2.28× / -214.9 s**，较早期 `result_dotnet_cold.json` 3,525 s 提速 **20.92×**）；
+    - **`rep 2` 热态**：**154.46 s**（较 451.17 s 原 `rep2` 提速 **2.92× / -296.7 s**，彻底根治热态退化且热态再快 14.1 s）；
+    - **分阶段实测（`rep 1` / `rep 2`）**：
+      - `text_encode + whisper_encode + vae_encode_ref`：**6.0 s**（`rep 2` 仅 **2.1 s**，原 16–20 s）；
+      - `Seg 1 sample_segment`（8 步 × 48 层，48/48 全常驻）：冷 **77.0 s** / 热 **67.9 s**（稳态 SOL 单步 **6.97 s**，原 137 s）；
+      - `Seg 1 vae_decode`（93 帧 480×832）：**4.0 s**（**反超 ComfyUI 5.17 s 达 23%**，原 22–45 s）；
+      - `vae_encode_prev`（13 帧）：**2.0 s**（原 22–33 s，提速 **11–16×**）；
+      - `Seg 2 sample_segment`（8 步 × 48 层，零重载保活）：**72.0 s**（稳态 SOL 单步 **8.15 s**，Seg 2 Step 0 从 26.7 s → **11.8 s**，原 155 s）；
+      - `Seg 2 vae_decode`（93 帧 480×832）：**4.0 s**（**反超 ComfyUI 5.17 s**）；
+      - `write_mp4`：**2.0 s**；
+      - `peak_gpu_mem_mb`：**22,858 MB**（<= 24,000 MB 门禁 PASS）。
+- [x] **B-2 精度门禁与默认开关升格**
+  - 完整 125 帧 480×832 MP4 对比基线原生输出：**PSNR = 40.19 dB**（min 34.38 / max 51.36 dB，远超 35 dB 门禁）、**SSIM = 0.9684**；`score.py` 全部门禁 PASS（`结论: 可合并`）；
+  - 已将 `LCAT_DIT_I8=1` 与 `LCAT_I8_FUSED=1` 升格为默认开启（保留 `=0` 回退开关），同步校准 `lcat_dit_align_test` 支持默认 W8A8 与 `LCAT_DIT_I8=0` 双模式回归。
 
 ---
 
@@ -542,16 +554,19 @@
 | `208818a` | D-1 SageAttention2 + SOL | Head-major SOL 紧凑索引 + SM89 INT8-QK / 两级 FP16-FP32 PV | `T=24` 稠密 Attn **146.7 → 82.9 ms (257 TFLOPS)**；SOL Attn **~50 → 23.4 ms**；SOL 单层 **115.1 ms** | `T=24` 4L RMS 差 **0.014%**；`l1 cos=0.99999976`、`dit_align cos=0.9999822` PASS |
 | `0d90494` | C-6 双流异步预取 | 非阻塞 `g_copy_stream` + Pinned 后台线程双槽预取 | 流送层 `devdeq` **22–26 ms → 0.0 ms**（6L 流送 SOL 单层 **60–62 ms**） | 输出 **比特级一致** (`12398.155452`) PASS |
 
-### 9.2 端到端投影与待 GPU 空载后统一执行的验收清单（梯队 B）
+### 9.2 空载 24 GB 端到端实测对比汇总与下阶段冲刺方向（~154 s → ~100 s）
 
-基于当前各模块隔离实测值推算，待 RTX 4090 24 GB 空载释放（回收 ~5.9 GB 外部占用）后，2 段 × 93 帧 480×832 生产任务预计耗时：
-- **DiT 采样（16 次 48 层前向，4 稠密 × 178 ms + 44 SOL × 115 ms + setup/head ≈ ~6.0–6.2 s/前向）**：**~96–100 s**（由原 292 s 降至约 1/3，已逼近/追平 ComfyUI 90.7 s，且借助 C-1 低显存实现接近或全部 48/48 层常驻、C-6 隐藏全部余下流送延迟）；
-- **VAE 解码（2 段 × 93 帧）**：**~15.8 s**（7.9 s × 2，空载 `step=6` 有望进一步下探至 **~11–13 s**，较原 44–90 s 直省 30–75 s）；
-- **VAE 编码 + UMT5 + Whisper + MP4**：**~6.5 s**（较原 40 s 直省 ~33 s）；
-- **预计端到端总耗时**：**~115–122 s**（较原基线 **383–451 s** 提速 **3.2–3.8×**！）。
+| 指标 / 阶段 | 基线 LongCatNative (原冷 / 原 rep2) | **优化后 LongCatNative (`tier-bc-final` 冷 / 热)** | ComfyUI (冷 / 热) | 相对原基线提速 |
+|---|---|---|---|---|
+| **端到端总耗时 (2 段 × 93 帧)** | 383.44 s / **451.17 s** | **168.52 s** / **154.46 s** | 116.30 s / 103.75 s | **2.28×（冷） / 2.92×（热）** |
+| **DiT 采样 (16 次 48 层)** | 292 s | **149 s（冷） / 140 s（热）**（Seg 1 稳态 **6.97 s/步**） | 98.33 s / 90.73 s | **~2.0–2.1×** |
+| **VAE 解码 (2 段 × 93 帧)** | 44–90 s | **8.0 s（4.0 s/段）** | 11.21 s / 10.34 s | **5.5–11×（已反超 ComfyUI 23%）** |
+| **VAE 编码 (ref 1 帧 + prev 13 帧)** | 25–36 s | **3.0 s**（ref 1 s + prev 2 s） | < 1.0 s | **8–12×** |
+| **UMT5 + Whisper + MP4** | 15–19 s | **7.0 s（冷） / 4.1 s（热）** | 5.28 s / 2.29 s | **2.7–4.6×** |
+| **常驻层数 / 峰值显存** | 20/48 · 23.7 GB（rep2 换页） | **48/48 跨段保活** · **22.86 GB**（零退化） | 动态全驻 | — |
+| **画质一致性 (125 帧 vs 原生基线)** | — | **PSNR = 40.19 dB / SSIM = 0.9684** | — | PASS (> 35 dB) |
 
-**GPU 空载后需统一执行的 4 项验收（梯队 B）**：
-1. 运行完整 2 段 125 帧 480×832 E2E 基准（`rep1` 冷 + `rep2` 热），开启 `LCAT_DIT_I8=1 LCAT_I8_FUSED=1`（BF16 激活、SageAttention2、Text KV Cache、双流预取均已默认开启），核验 48 层常驻比例（目标 `44–48/48`）、峰值显存、`rep2` 无碎片退化以及段间缓存保留可行性。
-2. 与 ComfyUI 参考输出做像素级 PSNR/SSIM 与音画唇形对齐抽检，确认 W8A8 + BF16 激活 + SageAttention2 视觉质量无退化。
-3. 验收通过后将 `LCAT_DIT_I8=1` + `LCAT_I8_FUSED=1` 升格为代码默认开启（保留 `=0` 回退开关），并在 `src/lcatrt.c` 中评估保留跨段常驻权重（免每段结束 `lcat_dit_release_cache()` 重建）。
-4. 视 `nsys profile` 热点结果决定是否实施可选的 D-3 CUDA Graph 或进一步优化 `setup` / `head` / `audio_block`。
+**剩余 ~45–50 s 差距（热态 154.5 s vs ComfyUI 103.8 s，全部位于 DiT 140 s 内）的下一轮攻坚方向**：
+1. **Seg 2 `cond_cache` 128 MB/层页内存上传瓶颈（约 ~15–20 s）**：Seg 2 每层 `cond_kv = 7,800` 的 BF16 K/V（128 MB）目前由 pageable `malloc` 同步上传；改为 Pinned 缓冲 + `g_copy_stream` 与前一层 FFN 异步重叠，可将 Seg 2 稳态单步由 `8.15 s` 压向 `~6.8 s`；
+2. **双适配器 LoRA 缓存与 QKV/W1W3 权重合并（约 ~10–15 s）**：消除 Step 4/12 DMD→OPSD 切换重传（~2–3 s）及合并 3×QKV / 2×W1W3 为单次大 GEMM（提升 I8MMA 利用率 + 减少 LoRA kernel 次数）；
+3. **D-3 单 Block CUDA Graph 捕获（约 ~8–12 s）**：当前 48/48 全常驻与静态内存池已完全具备 Graph 捕获前提，可消除每步数千次 Host launch 开销，推动热态端到端冲刺 **~100–115 s**（全面追平/反超 ComfyUI）。

@@ -721,7 +721,7 @@ static int ads_linear(const float *x, int64_t rows, int64_t k,
         static int fused = -1;
         if (fused < 0) {
             const char *e = getenv("LCAT_I8_FUSED");
-            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+            fused = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
         }
         if (fused)
             return lcat_cuda_dev_linear_i8_mma_fused(x, rows, k, w_i8, w_s,
@@ -991,7 +991,7 @@ static int ads_linear_bf16(const void *x_bf16, int64_t rows, int64_t k,
     static int fused = -1;
     if (fused < 0) {
         const char *e = getenv("LCAT_I8_FUSED");
-        fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+        fused = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
     }
     if (fused)
         return lcat_cuda_dev_gemm_i8_mma_fused_bf16(
@@ -1030,7 +1030,7 @@ static int audio_chunk_bf16_dev(const void *d_q_bf16, const float *d_af,
         static int fused = -1;
         if (fused < 0) {
             const char *e = getenv("LCAT_I8_FUSED");
-            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+            fused = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
         }
         int kv_ok = 0;
         if (fused) {

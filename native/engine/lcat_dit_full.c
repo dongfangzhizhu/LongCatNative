@@ -703,7 +703,12 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
              * ~3.6 GB below WDDM paging).  Override with LCAT_DIT_WRES_PCT. */
             uint64_t ceiling = 0;
             {
-                double frac = dit_bf16_act_enabled() ? 0.88 : 0.85;
+                /* With BF16 activations + I8 weights + C-6 async streaming prefetch,
+                 * cap residency at 78% (~40-42/48 layers on 24 GB) so total live VRAM
+                 * stays ~19.5 GB (well below Windows WDDM's ~21.5 GB paging cliff)
+                 * while the remaining 6-8 layers overlap H2D with compute at 0 ms! */
+                double frac = (dit_bf16_act_enabled() && dit_i8_enabled()) ? 0.78
+                            : (dit_bf16_act_enabled() ? 0.85 : 0.82);
                 const char *fe = getenv("LCAT_DIT_WRES_PCT");
                 if (fe && *fe) {
                     long v = strtol(fe, NULL, 10);
@@ -1282,6 +1287,20 @@ typedef struct {
 } dit_persistent_cache;
 static dit_persistent_cache g_dit_cache = {0};
 
+typedef struct {
+    int valid;
+    char model_path[1400];
+    int64_t ctx;
+    uint64_t ctx_hash;
+    lcat_f32_tensor t2;
+} dit_t2_cache;
+static dit_t2_cache g_t2_cache = {0};
+
+static void t2_cache_free(void) {
+    lcat_f32_free(&g_t2_cache.t2);
+    memset(&g_t2_cache, 0, sizeof(g_t2_cache));
+}
+
 void lcat_dit_release_cache(void) {
     lcat_cuda_pool_leave_sampling();
     if (g_dit_cache.valid) {
@@ -1291,9 +1310,29 @@ void lcat_dit_release_cache(void) {
     }
     rope_cache_free();
     text_kv_cache_free();
+    t2_cache_free();
     lcat_lora_release_gpu_cache();
     lcat_dit_audio_release_cache();
     lcat_cuda_release_scratch();
+}
+
+void lcat_dit_release_workspace(void) {
+    const char *ke = getenv("LCAT_DIT_KEEP_RESIDENT");
+    if (ke && (!strcmp(ke, "0") || !strcmp(ke, "off"))) {
+        lcat_dit_release_cache();
+        return;
+    }
+    lcat_cuda_pool_leave_sampling();
+    rope_cache_free();
+    text_kv_cache_free();
+    lcat_dit_audio_release_cache();
+    lcat_cuda_release_scratch();
+    /* Keep resident I8 layers + mod_bf16 + LoRA GPU cache hot across Wan2.1
+     * VAE decode and consecutive jobs as long as >= 5.5 GB VRAM is free. */
+    uint64_t fb = 0, tb = 0;
+    if (!lcat_cuda_mem_info(&fb, &tb) || fb < 5500ULL * 1024ULL * 1024ULL) {
+        lcat_dit_release_cache();
+    }
 }
 
 static int dit_cache_acquire(const char *model_path, int num_layers,
@@ -2036,7 +2075,7 @@ static int dev_linear_prepped_bf16(const void *a_src, int64_t rows, int64_t k,
         static int fused = -1;
         if (fused < 0) {
             const char *e = getenv("LCAT_I8_FUSED");
-            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+            fused = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
         }
         if (fused)
             return lcat_cuda_dev_gemm_i8_mma_fused_bf16(
@@ -2416,7 +2455,7 @@ static int dit_i8_enabled(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("LCAT_DIT_I8");
-        v = e && *e && strcmp(e, "0") && strcmp(e, "off");
+        v = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
     }
     return v;
 }
@@ -2450,7 +2489,7 @@ static int dev_linear_prepped(void *scratch, int64_t rows, int64_t k,
         static int fused = -1;
         if (fused < 0) {
             const char *e = getenv("LCAT_I8_FUSED");
-            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+            fused = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
         }
         if (fused &&
             !lcat_cuda_dev_gemm_i8_mma_fused(scratch, rows, k, w_i8, n,
@@ -2964,7 +3003,23 @@ static int cond_attn_bf16_dev(lcat_f32_tensor *x_cond, int cond_len,
         ok = lcat_cuda_dev_gated_residual_bf16(d_x, d_nm, d_gate, rows * D, D) &&
              lcat_cuda_dev_sync();
         if (!ok) { failf(error, size, "cond bf16 residual: %s", lcat_cuda_last_error()); goto done; }
-        {
+        if (cache && cache->dtype == LCAT_DIT_CACHE_BF16 &&
+            cache->qk && cache->qv && layer >= 0 && layer < cache->num_layers &&
+            cache->cond_len == (int)rows) {
+            /* Direct BF16 download straight into LongCatCache: skips 256 MB
+             * F32 malloc, GPU BF16->F32 widen, 2x PCIe transfer, and CPU cast! */
+            const size_t base = (size_t)layer * (size_t)rows * (size_t)D;
+            const size_t bytes = (size_t)rows * (size_t)D * sizeof(uint16_t);
+            if ((!(act && act->keep) &&
+                 !dev_download_f32_from_bf16(x_cond->data, d_x, (size_t)rows * D)) ||
+                !lcat_cuda_dev_download_bytes((uint16_t *)cache->qk + base, d_k, bytes) ||
+                !lcat_cuda_dev_download_bytes((uint16_t *)cache->qv + base, d_v, bytes)) {
+                failf(error, size, "cond bf16 direct cache download: %s",
+                      lcat_cuda_last_error());
+                goto done;
+            }
+            if (cache->scratch_layer == layer) cache->scratch_layer = -1;
+        } else {
             lcat_f32_tensor kh = {0}, vh = {0};
             kh.ndim = vh.ndim = 3;
             kh.shape[0] = vh.shape[0] = rows;
@@ -5153,24 +5208,55 @@ int lcat_dit_forward(const char *model_path,
     /* ---- text embedding: Linear -> GELU(tanh) -> Linear, mask zero rows -- */
     lcat_f32_tensor te0w = {0}, te0b = {0}, te2w = {0}, te2b = {0};
     lcat_f32_tensor t0 = {0}, tg = {0}, ones = {0}, t2 = {0};
-    if (!load_linear(hp, "text_embedding.0.weight", &te0w, &te0b, error, error_size) ||
-        !load_linear(hp, "text_embedding.2.weight", &te2w, &te2b, error, error_size)) goto cleanup;
-    if (!linear_fwd(context, &te0w, &te0b, &t0, error, error_size, "text.0")) goto cleanup;
-    ones.ndim = 2; ones.shape[0] = t0.shape[0]; ones.shape[1] = t0.shape[1];
-    ones.data = (float *)malloc((size_t)t0.shape[0] * t0.shape[1] * sizeof(float));
-    if (!ones.data) { failf(error, error_size, "OOM ones"); goto cleanup; }
-    for (int64_t i = 0; i < (int64_t)ones.shape[0] * ones.shape[1]; ++i) ones.data[i] = 1.0f;
-    if (!lcat_cuda_gelu_mul_f32(&t0, &ones, &tg)) {
-        failf(error, error_size, "text gelu: %s", lcat_cuda_last_error()); goto cleanup;
+    {
+        const int64_t ctx_rows = context->shape[0];
+        const size_t ctx_elems = (size_t)ctx_rows * (size_t)context->shape[1];
+        const uint64_t chash = hash_f32_fnv1a(context->data, ctx_elems);
+        if (g_t2_cache.valid &&
+            g_t2_cache.ctx == ctx_rows &&
+            g_t2_cache.ctx_hash == chash &&
+            strcmp(g_t2_cache.model_path, model_path) == 0 &&
+            g_t2_cache.t2.data) {
+            const size_t t2n = (size_t)ctx_rows * (size_t)LCAT_DIT_DIM;
+            t2.ndim = 2; t2.shape[0] = ctx_rows; t2.shape[1] = LCAT_DIT_DIM;
+            t2.data = (float *)malloc(t2n * sizeof(float));
+            if (!t2.data) { failf(error, error_size, "OOM t2 copy"); goto cleanup; }
+            memcpy(t2.data, g_t2_cache.t2.data, t2n * sizeof(float));
+        } else {
+            if (!load_linear(hp, "text_embedding.0.weight", &te0w, &te0b, error, error_size) ||
+                !load_linear(hp, "text_embedding.2.weight", &te2w, &te2b, error, error_size)) goto cleanup;
+            if (!linear_fwd(context, &te0w, &te0b, &t0, error, error_size, "text.0")) goto cleanup;
+            ones.ndim = 2; ones.shape[0] = t0.shape[0]; ones.shape[1] = t0.shape[1];
+            ones.data = (float *)malloc((size_t)t0.shape[0] * t0.shape[1] * sizeof(float));
+            if (!ones.data) { failf(error, error_size, "OOM ones"); goto cleanup; }
+            for (int64_t i = 0; i < (int64_t)ones.shape[0] * ones.shape[1]; ++i) ones.data[i] = 1.0f;
+            if (!lcat_cuda_gelu_mul_f32(&t0, &ones, &tg)) {
+                failf(error, error_size, "text gelu: %s", lcat_cuda_last_error()); goto cleanup;
+            }
+            if (!linear_fwd(&tg, &te2w, &te2b, &t2, error, error_size, "text.2")) goto cleanup;
+            for (int64_t r = 0; r < t2.shape[0]; ++r) {
+                int zero = 1;
+                for (int64_t c = 0; c < context->shape[1]; ++c)
+                    if (fabsf(context->data[r * context->shape[1] + c]) > 0.0f) { zero = 0; break; }
+                if (zero) memset(t2.data + r * LCAT_DIT_DIM, 0, LCAT_DIT_DIM * sizeof(float));
+            }
+            lcat_f32_free(&t0); lcat_f32_free(&tg); lcat_f32_free(&ones);
+            /* Cache t2 across all denoising steps / segments for this prompt. */
+            t2_cache_free();
+            const size_t t2n = (size_t)ctx_rows * (size_t)LCAT_DIT_DIM;
+            g_t2_cache.t2.ndim = 2;
+            g_t2_cache.t2.shape[0] = ctx_rows;
+            g_t2_cache.t2.shape[1] = LCAT_DIT_DIM;
+            g_t2_cache.t2.data = (float *)malloc(t2n * sizeof(float));
+            if (g_t2_cache.t2.data) {
+                memcpy(g_t2_cache.t2.data, t2.data, t2n * sizeof(float));
+                snprintf(g_t2_cache.model_path, sizeof(g_t2_cache.model_path), "%s", model_path);
+                g_t2_cache.ctx = ctx_rows;
+                g_t2_cache.ctx_hash = chash;
+                g_t2_cache.valid = 1;
+            }
+        }
     }
-    if (!linear_fwd(&tg, &te2w, &te2b, &t2, error, error_size, "text.2")) goto cleanup;
-    for (int64_t r = 0; r < t2.shape[0]; ++r) {
-        int zero = 1;
-        for (int64_t c = 0; c < context->shape[1]; ++c)
-            if (fabsf(context->data[r * context->shape[1] + c]) > 0.0f) { zero = 0; break; }
-        if (zero) memset(t2.data + r * LCAT_DIT_DIM, 0, LCAT_DIT_DIM * sizeof(float));
-    }
-    lcat_f32_free(&t0); lcat_f32_free(&tg); lcat_f32_free(&ones);
 
     /* ---- 48 blocks, streamed -------------------------------------------- */
     int ref_mask_a = -1, ref_mask_b = -1;

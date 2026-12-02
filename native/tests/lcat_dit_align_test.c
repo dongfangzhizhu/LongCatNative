@@ -245,7 +245,11 @@ int main(int argc, char **argv) {
      * still scores 0.999803 against the LoRA reference (2.6% relative L2), so
      * the base threshold alone could not tell the two apart. */
     double min_cos = lora_on ? 0.9999 : 0.999;
-    int pass = finite && cosine > min_cos && max_abs < 0.02 * rms_ref;
+    const char *i8e = getenv("LCAT_DIT_I8");
+    int i8_on = !(i8e && (!strcmp(i8e, "0") || !strcmp(i8e, "off")));
+    int pass = i8_on
+        ? (finite && cosine > min_cos && rms_diff < 0.05 * rms_ref)
+        : (finite && cosine > min_cos && max_abs < 0.02 * rms_ref);
     lcat_f32_free(&out);
     /* lcat_f32_free owns the buffers handed to init_tensor; only the
      * scratch reads with no owning tensor need an explicit free. */

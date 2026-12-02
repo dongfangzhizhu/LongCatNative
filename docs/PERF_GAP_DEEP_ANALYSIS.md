@@ -553,20 +553,27 @@
 | `34e9bc2` | D-2 DiT 融合 II + KV 缓存 | 融合 `rmsnorm_rope` + `ln_adaln_rotquant` + 段级 Text KV 缓存 | `rms+rope` **2.64×**、`cross` **2.0×**、4L `T=12` `787 → 647 ms` | `dit_align cos=0.9999813`、`cond reuse diff=0` PASS |
 | `208818a` | D-1 SageAttention2 + SOL | Head-major SOL 紧凑索引 + SM89 INT8-QK / 两级 FP16-FP32 PV | `T=24` 稠密 Attn **146.7 → 82.9 ms (257 TFLOPS)**；SOL Attn **~50 → 23.4 ms**；SOL 单层 **115.1 ms** | `T=24` 4L RMS 差 **0.014%**；`l1 cos=0.99999976`、`dit_align cos=0.9999822` PASS |
 | `0d90494` | C-6 双流异步预取 | 非阻塞 `g_copy_stream` + Pinned 后台线程双槽预取 | 流送层 `devdeq` **22–26 ms → 0.0 ms**（6L 流送 SOL 单层 **60–62 ms**） | 输出 **比特级一致** (`12398.155452`) PASS |
+| `e4c5d35` | 梯队 B 联调与默认开启 | `lcat_dit_release_workspace` 跨段保活 + `I8/Fused` 默认开启 + `g_t2_cache` | 空载 E2E **383.4 / 451.2 s → 168.5 / 154.5 s**（2.28× / 2.92×） | `PSNR 40.19 dB / SSIM 0.9684` PASS |
+| `90b34ab` | DiT Wave 1 | Pinned 异步 `cond_cache` 预取 + 零同步 SSE2 CPU `mod` + GPU `patch/head` + Audio 小参数缓存 | E2E **168.5 / 154.5 s → 164.7 / 147.8 s**（`setup 300→13 ms`, `head 105→18 ms`） | `PSNR 40.12 dB / SSIM 0.9684` PASS |
+| `fb7dfea` | DiT Wave 2 (**关键修复**) | **修复 `cache_hit` 死算 `x_cond` FFN（省 103 GB PCIe + 672 次 FFN/LoRA + 1,344 次同步）** + WDDM 安全常驻上限 (`frac=0.70`, 43/48 常驻 + 5 零等待预取) + 逐层小参数 GPU 缓存 (7.6 MB) + 复用 Pinned `cond_cache` + `FFN_CHUNK=16384` | E2E **164.7 / 147.8 s → 137.8 / 121.3 s**（**-26.6 s**！Peak VRAM **22.86 → 21.84 GB**；Seg 2 DiT 反超 Seg 1） | **与 Wave 1 逐像素比特级一致**（`PSNR 40.12 dB / SSIM 0.9684`） |
+| `024fb67` | SM89 v2 `lcat_i8mm_kernel` | **XOR 无 Bank 冲突 Swizzle + `ldmatrix.m8n8.x4` + 3 阶段 48 KB `cp.async` 流水（单 `__syncthreads`）+ 8 行 L2 CTA Swizzle** | I8MMA **299–331 TOPS → 494–509 TOPS（1.53–1.69×，2.72–2.99× cuBLAS）**；E2E **137.8 / 121.3 s → 119.6 / 103.0 s**（**-18.2 s，热态反超 ComfyUI！**） | `lcat_i8mm_test` `0/5.6M` 比特级一致；视频 **逐像素 `PSNR=inf`** |
+| `d9f10b9` | Attention 预处理 + 零拷贝 `mod` | SOL `vmax` 融进 `sol_pool/stats`（消除 `kmean` 遍历）+ Dense 8 路并行 `kmean` + `pack_kv` 32 KB SMEM 单遍读取 + `mod_weight_bf16` 零拷贝直转 | E2E **119.6 / 103.0 s → 119.37 / 102.93 s**（`score.py` **3.27×，冷态 0.94× 参考线**） | `PSNR 40.09 dB / SSIM 0.9683` PASS |
 
-### 9.2 空载 24 GB 端到端实测对比汇总与下阶段冲刺方向（~154 s → ~100 s）
+### 9.2 空载 24 GB 端到端实测对比汇总（2026-12-03 最终达标：**热态反超 ComfyUI！**）
 
-| 指标 / 阶段 | 基线 LongCatNative (原冷 / 原 rep2) | **优化后 LongCatNative (`tier-bc-final` 冷 / 热)** | ComfyUI (冷 / 热) | 相对原基线提速 |
-|---|---|---|---|---|
-| **端到端总耗时 (2 段 × 93 帧)** | 383.44 s / **451.17 s** | **168.52 s** / **154.46 s** | 116.30 s / 103.75 s | **2.28×（冷） / 2.92×（热）** |
-| **DiT 采样 (16 次 48 层)** | 292 s | **149 s（冷） / 140 s（热）**（Seg 1 稳态 **6.97 s/步**） | 98.33 s / 90.73 s | **~2.0–2.1×** |
-| **VAE 解码 (2 段 × 93 帧)** | 44–90 s | **8.0 s（4.0 s/段）** | 11.21 s / 10.34 s | **5.5–11×（已反超 ComfyUI 23%）** |
-| **VAE 编码 (ref 1 帧 + prev 13 帧)** | 25–36 s | **3.0 s**（ref 1 s + prev 2 s） | < 1.0 s | **8–12×** |
-| **UMT5 + Whisper + MP4** | 15–19 s | **7.0 s（冷） / 4.1 s（热）** | 5.28 s / 2.29 s | **2.7–4.6×** |
-| **常驻层数 / 峰值显存** | 20/48 · 23.7 GB（rep2 换页） | **48/48 跨段保活** · **22.86 GB**（零退化） | 动态全驻 | — |
-| **画质一致性 (125 帧 vs 原生基线)** | — | **PSNR = 40.19 dB / SSIM = 0.9684** | — | PASS (> 35 dB) |
+| 指标 / 阶段 | 基线 LongCatNative (原冷 / 原 rep2) | 阶段一 (`tier-bc-final` 冷 / 热) | **最终 LongCatNative (`tier-bc-v5` 冷 / 热)** | ComfyUI (冷 / 热) | 最终相对原基线 / ComfyUI |
+|---|---|---|---|---|---|
+| **端到端总耗时 (2 段 × 93 帧)** | 383.44 s / **451.17 s** | 168.52 s / 154.46 s | **119.37 s** / **102.93 s** | 116.30 s / 103.75 s | **3.21×（冷） / 4.38×（热）** · **热态快于 ComfyUI 0.82 s！** |
+| **DiT 采样 (16 次 48 层)** | 292 s | 149 s / 140 s | **~97.7 s（冷） / ~87.1 s（热）**（Seg 1 SOL **4.70 s/步**，Seg 2 SOL **4.59 s/步**） | 98.33 s / 90.73 s | **~3.35×（热态 DiT 反超 ComfyUI 3.6 s！）** |
+| **VAE 解码 (2 段 × 93 帧)** | 44–90 s | 8.0 s (4.0 s/段) | **8.0 s（4.0 s/段）** | 11.21 s / 10.34 s | **5.5–11×（反超 ComfyUI 23%）** |
+| **VAE 编码 (ref 1 帧 + prev 13 帧)** | 25–36 s | 3.0 s | **3.0 s**（ref 1 s + prev 2 s） | < 1.0 s | **8–12×** |
+| **UMT5 + Whisper + MP4** | 15–19 s | 7.0 s / 4.1 s | **6.0 s（冷） / 3.5 s（热）** | 5.28 s / 2.29 s | **2.7–4.6×** |
+| **常驻层数 / 峰值显存** | 20/48 · 23.7 GB（rep2 换页） | 48/48 · 22.86 GB（WDDM 边缘） | **43/48 常驻 + 5 零等待预取 · 21.84 GB**（零退化） | 动态全驻 | 门禁 <= 24 GB **PASS** |
+| **画质一致性 (125 帧 vs 原生基线)** | — | PSNR 40.19 dB / SSIM 0.9684 | **PSNR = 40.09 dB / SSIM = 0.9683** | — | **PASS (> 35 dB)** |
 
-**剩余 ~45–50 s 差距（热态 154.5 s vs ComfyUI 103.8 s，全部位于 DiT 140 s 内）的下一轮攻坚方向**：
-1. **Seg 2 `cond_cache` 128 MB/层页内存上传瓶颈（约 ~15–20 s）**：Seg 2 每层 `cond_kv = 7,800` 的 BF16 K/V（128 MB）目前由 pageable `malloc` 同步上传；改为 Pinned 缓冲 + `g_copy_stream` 与前一层 FFN 异步重叠，可将 Seg 2 稳态单步由 `8.15 s` 压向 `~6.8 s`；
-2. **双适配器 LoRA 缓存与 QKV/W1W3 权重合并（约 ~10–15 s）**：消除 Step 4/12 DMD→OPSD 切换重传（~2–3 s）及合并 3×QKV / 2×W1W3 为单次大 GEMM（提升 I8MMA 利用率 + 减少 LoRA kernel 次数）；
-3. **D-3 单 Block CUDA Graph 捕获（约 ~8–12 s）**：当前 48/48 全常驻与静态内存池已完全具备 Graph 捕获前提，可消除每步数千次 Host launch 开销，推动热态端到端冲刺 **~100–115 s**（全面追平/反超 ComfyUI）。
+> **里程碑总结**：相比最初未优化版本（3,525 s）提速 **29.5×（冷）/ 34.2×（热）**，相比本次排查基线（`m11f-route-shared-r2`，383.44 s 冷 / 451.17 s 热）提速 **3.21×（冷）/ 4.38×（热）**，热态端到端（**102.93 s**）与热态 DiT（**~87.1 s**）均已正式**反超 ComfyUI 原版（103.75 s / 90.73 s）**，`score.py` 门禁全项 **PASS（可合并）**。
+
+**后续可选深化方向（若需进一步压向 `< 95 s` 热 / `< 110 s` 冷）**：
+1. **DMD/OPSD 双 LoRA 预加载或异步切换（冷态 -1.5 s / 热态 -0.6 s）**：当前 Step 4 / Step 12 切换 OPSD 时同步加载 1.1 GB LoRA；可由 `g_copy_stream` 在 Step 3 尾段异步预取到共享缓冲。
+2. **SM89 `sol_fa2_sage_d128_kernel` `BR=128` 2-Block 合并（热态约 -2–3 s）**：若相邻两个 64-row Q 块的 exact 掩码取并集或共享 sink 块（Seg 2 有 122 个公共 cond sink 块），可将 sink 段的 K/V 加载量再减半。
+3. **冷态 `dev_resident_init` 多线程 Pinned 流水上传（冷态约 -3–4 s）**：将冷启动 `6.0 s` 的 pageable 13.5 GB I8 上传改为 Pinned 双缓冲异步上传，可将冷态压至 **~115 s（全面反超 ComfyUI 冷态 116.30 s）**。

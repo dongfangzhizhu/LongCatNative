@@ -4976,8 +4976,7 @@ static int sol_tc_enabled(void) {
 
 typedef struct {
     __nv_bfloat16 *x_bf16, *h_bf16;
-    float *h_f32;
-    size_t x_cap, h_bf16_cap, h_f32_cap;
+    size_t x_cap, h_bf16_cap;
 } lora_bf16_scratch;
 static lora_bf16_scratch g_lora_sc = {0};
 static void dev_pool_purge_free(void);
@@ -4991,7 +4990,7 @@ void lcat_cuda_release_scratch(void) {
     cudaFree(g_sol_sc.kmean); cudaFree(g_sol_sc.kvar);
     cudaFree(g_sol_sc.colmean); cudaFree(g_sol_sc.thr); cudaFree(g_sol_sc.exact);
     memset(&g_sol_sc, 0, sizeof(g_sol_sc));
-    cudaFree(g_lora_sc.x_bf16); cudaFree(g_lora_sc.h_bf16); cudaFree(g_lora_sc.h_f32);
+    cudaFree(g_lora_sc.x_bf16); cudaFree(g_lora_sc.h_bf16);
     memset(&g_lora_sc, 0, sizeof(g_lora_sc));
     cudaFree(g_vae_sc.dcol); cudaFree(g_vae_sc.dtmp); cudaFree(g_vae_sc.d_wb);
     memset(&g_vae_sc, 0, sizeof(g_vae_sc));
@@ -5903,9 +5902,7 @@ int lcat_cuda_dev_lora_bf16_add_pre(const void *x_bf16, int64_t rows,
         return 0;
     const size_t h_elems = (size_t)rows * (size_t)rank;
     lora_bf16_scratch *sc = &g_lora_sc;
-    if (!attn_sc_reserve((void **)&sc->h_f32, &sc->h_f32_cap,
-                         h_elems * sizeof(float), "lora h_f32") ||
-        !attn_sc_reserve((void **)&sc->h_bf16, &sc->h_bf16_cap,
+    if (!attn_sc_reserve((void **)&sc->h_bf16, &sc->h_bf16_cap,
                          h_elems * sizeof(__nv_bfloat16), "lora h_bf16"))
         return 0;
     const float one = 1.0f, zero = 0.0f;
@@ -5915,12 +5912,9 @@ int lcat_cuda_dev_lora_bf16_add_pre(const void *x_bf16, int64_t rows,
                          (int)rank, (int)rows, (int)in_dim, &one,
                          down_bf16, CUDA_R_16BF, (int)in_dim,
                          x_bf16, CUDA_R_16BF, (int)in_dim,
-                         &zero, sc->h_f32, CUDA_R_32F, (int)rank,
+                         &zero, sc->h_bf16, CUDA_R_16BF, (int)rank,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
         return 0;
-    {
-        launch_f32_to_bf16(sc->h_f32, (__nv_bfloat16 *)sc->h_bf16, (int64_t)h_elems);
-    }
     /* Out[rows, out_dim] += scale * (H[rows, rank] @ up[out_dim, rank]^T) */
     if (!set_cublas_error("cublasGemmEx(lora up)",
             cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,

@@ -3941,3 +3941,11 @@ q 拷进去、算完再把 noise 段拷出来。现在入口多一个 `off`：
 kernel，只是次数少了，所以本来就应当逐位相同）；`lcat_j5_test` ALL PASS
 （`lora-dmd-dev` / `lora-opsd-dev` 走的就是这条新路径）；`lcat_l1_test`
 ALL PASS。端到端收益待空载后计时。
+
+顺带把 down GEMM 的中间 `h` 直接写成 BF16（`C=CUDA_R_16BF`），省掉一次
+`[rows,128]` 的 F32→BF16 转换、一次 kernel launch 和 24 MB scratch。注意这条
+**不保证逐位一致**：cuBLAS 对 bf16 输出可能选不同的 kernel，累加顺序会变。
+实测 bf16 对齐路径不变（cos 0.999832038，因为它走的是权重 fold，根本不进这段
+代码），`LCAT_DIT_I8=1` 的 delta 路径从 cos 0.999428320 变为 0.999439473
+（max 1.2468 → 1.2306），即略微更接近参考；`lcat_j5_test` 的
+`lora-dmd-dev` 结果一位不变（1.0851e-05）。

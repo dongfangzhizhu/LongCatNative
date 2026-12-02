@@ -122,12 +122,29 @@ static int umt5_linear_forward(const lcat_st_header *h, const char *name,
     return ok;
 }
 
-/* M12: one Linear entirely on the device.  The ConvRot payload is dequantised
- * straight into a device F32 [in, out] buffer, used once, and released, so the
- * 5.7 GB of dequantised weights never have to be resident. */
+/* C-5: reusable device weight/activation staging for UMT5-XXL.
+ * Eliminates 504 cudaMalloc/cudaFree pairs and 4.6 GB of host malloc+memcpy
+ * copies per cold encode(), using zero-copy safetensors mmap pointers. */
+typedef struct {
+    void *d_q;      /* [FF, D] raw int8 ConvRot payload (40 MB) */
+    float *d_sc;    /* [FF] per-row ConvRot scales (40 KB) */
+    void *d_w;      /* [FF, D] reusable BF16 (80 MB) or F32 (160 MB) weight */
+    void *d_xstage; /* [rows, FF] BF16 cast or INT8 rotquant activation */
+    float *d_xs;    /* [rows] per-row activation scales for W8A8 */
+    int mode;       /* 0 = bf16 (default), 1 = i8mma (opt-in), 2 = f32 (strict) */
+} umt5_dev_stage;
+
+static int umt5_gemm_mode(void) {
+    const char *e = getenv("LCAT_UMT5_MODE");
+    if (e && !strcmp(e, "i8")) return 1;
+    if (e && (!strcmp(e, "f32") || !strcmp(e, "fp32"))) return 2;
+    return 0; /* bf16 default: fast Tensor Core, ~0.999999 cosine */
+}
+
 static int umt5_linear_dev(const lcat_st_header *h, const char *name,
                            const float *d_in, int64_t rows, int64_t k,
-                           int64_t n, float *d_out, char *error, size_t size) {
+                           int64_t n, float *d_out, umt5_dev_stage *st,
+                           int *x_prepped, char *error, size_t size) {
     const lcat_st_tensor *t = lcat_st_find(h, name);
     if (!t || t->ndim != 2 || t->dtype != LCAT_T_DTYPE_I8) {
         failf(error, size, "%s: not a 2-D I8 ConvRot weight", name);
@@ -143,23 +160,59 @@ static int umt5_linear_dev(const lcat_st_header *h, const char *name,
     size_t nl = strlen(name);
     if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
     snprintf(sname, sizeof(sname), "%.*s.weight_scale", (int)nl, name);
-    uint8_t *q = NULL, *sc = NULL;
+
+    const void *qp = NULL, *scp = NULL;
+    uint8_t *q_alloc = NULL, *sc_alloc = NULL;
     size_t qbytes = 0, sbytes = 0;
-    if (!lcat_st_read_bytes(h, name, &q, &qbytes, error, size) ||
-        !lcat_st_read_bytes(h, sname, &sc, &sbytes, error, size)) {
-        free(q); free(sc);
-        return 0;
+    int ptr_ok = lcat_st_tensor_ptr(h, name, &qp, &qbytes) &&
+                 lcat_st_tensor_ptr(h, sname, &scp, &sbytes);
+    if (!ptr_ok) {
+        if (!lcat_st_read_bytes(h, name, &q_alloc, &qbytes, error, size) ||
+            !lcat_st_read_bytes(h, sname, &sc_alloc, &sbytes, error, size)) {
+            free(q_alloc); free(sc_alloc);
+            return 0;
+        }
+        qp = q_alloc; scp = sc_alloc;
     }
-    float *d_b = NULL;
-    int ok = lcat_cuda_convrot_dequantize_device(
-        (const int8_t *)q, (const float *)sc, (uint64_t)n, (uint64_t)k, 1, &d_b);
-    free(q); free(sc);
+    int ok = lcat_cuda_dev_upload_bytes(st->d_q, qp, qbytes) &&
+             lcat_cuda_dev_upload_bytes(st->d_sc, scp, sbytes);
+    free(q_alloc); free(sc_alloc);
     if (!ok) {
-        failf(error, size, "%s: device dequant: %s", name, lcat_cuda_last_error());
+        failf(error, size, "%s: weight upload: %s", name, lcat_cuda_last_error());
         return 0;
     }
-    ok = lcat_cuda_dev_linear(d_in, rows, k, d_b, n, NULL, d_out);
-    lcat_cuda_free_device(d_b);
+
+    if (st->mode == 1) {
+        if (!*x_prepped) {
+            if (!lcat_cuda_dev_rotquant(d_in, rows, k, st->d_xstage, st->d_xs)) {
+                failf(error, size, "%s: rotquant: %s", name, lcat_cuda_last_error());
+                return 0;
+            }
+            *x_prepped = 1;
+        }
+        ok = lcat_cuda_dev_gemm_i8_mma_fused(st->d_xstage, rows, k, st->d_q,
+                                             n, st->d_xs, st->d_sc, NULL, d_out);
+    } else if (st->mode == 2) {
+        ok = lcat_cuda_convrot_dequantize_f32_into((const int8_t *)st->d_q,
+                                                   st->d_sc, (uint64_t)n,
+                                                   (uint64_t)k, 1,
+                                                   (float *)st->d_w) &&
+             lcat_cuda_dev_linear(d_in, rows, k, (const float *)st->d_w,
+                                  n, NULL, d_out);
+    } else {
+        if (!*x_prepped) {
+            if (!lcat_cuda_dev_cast_bf16(st->d_xstage, d_in, (size_t)rows * (size_t)k)) {
+                failf(error, size, "%s: cast bf16: %s", name, lcat_cuda_last_error());
+                return 0;
+            }
+            *x_prepped = 1;
+        }
+        ok = lcat_cuda_convrot_dequantize_bf16_into((const int8_t *)st->d_q,
+                                                    st->d_sc, (uint64_t)n,
+                                                    (uint64_t)k, 1, st->d_w) &&
+             lcat_cuda_dev_gemm_bf16(st->d_xstage, rows, k, st->d_w,
+                                     n, NULL, d_out);
+    }
     if (!ok) failf(error, size, "%s: device matmul: %s", name, lcat_cuda_last_error());
     return ok;
 }
@@ -207,22 +260,43 @@ static int relative_bucket(int relative_position) {
     return bucket + (int)large;
 }
 
+static uint8_t *build_bucket_table(int seq) {
+    uint8_t *tbl = (uint8_t *)malloc((size_t)seq * (size_t)seq);
+    if (!tbl) return NULL;
+    for (int i = 0; i < seq; ++i) {
+        for (int j = 0; j < seq; ++j) {
+            int bucket = relative_bucket(j - i);
+            if (bucket < 0) bucket = 0;
+            if (bucket >= LCAT_UMT5_BUCKETS) bucket = LCAT_UMT5_BUCKETS - 1;
+            tbl[(size_t)i * (size_t)seq + (size_t)j] = (uint8_t)bucket;
+        }
+    }
+    return tbl;
+}
+
+static int fill_relative_bias_from_table(const lcat_f32_tensor *weights,
+                                         const uint8_t *tbl, int seq,
+                                         float *bias) {
+    if (!weights || !weights->data || !tbl || !bias) return 0;
+    const size_t n2 = (size_t)seq * (size_t)seq;
+    for (int h = 0; h < LCAT_UMT5_HEADS; ++h) {
+        float *dst = bias + (size_t)h * n2;
+        for (size_t p = 0; p < n2; ++p)
+            dst[p] = weights->data[(size_t)tbl[p] * LCAT_UMT5_HEADS + (size_t)h];
+    }
+    return 1;
+}
+
 static int build_relative_bias(const lcat_f32_tensor *weights, int seq,
                                float **out_bias, char *error, size_t size) {
     if (!weights || weights->data == NULL) return 0;
     size_t n = (size_t)LCAT_UMT5_HEADS * (size_t)seq * (size_t)seq;
     float *bias = (float *)malloc(n * sizeof(float));
     if (!bias) { failf(error, size, "out of memory for relative bias"); return 0; }
-    for (int i = 0; i < seq; ++i) {
-        for (int j = 0; j < seq; ++j) {
-            int bucket = relative_bucket(j - i);
-            if (bucket < 0) bucket = 0;
-            if (bucket >= LCAT_UMT5_BUCKETS) bucket = LCAT_UMT5_BUCKETS - 1;
-            const float *row = weights->data + (size_t)bucket * LCAT_UMT5_HEADS;
-            for (int h = 0; h < LCAT_UMT5_HEADS; ++h)
-                bias[((size_t)h * seq + i) * seq + j] = row[h];
-        }
-    }
+    uint8_t *tbl = build_bucket_table(seq);
+    if (!tbl) { free(bias); failf(error, size, "out of memory for bucket table"); return 0; }
+    fill_relative_bias_from_table(weights, tbl, seq, bias);
+    free(tbl);
     *out_bias = bias;
     return 1;
 }
@@ -267,9 +341,26 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
     float *d_h0 = NULL, *d_h1 = NULL, *d_gated = NULL, *d_ffn = NULL;
     float *d_gain = NULL, *d_bias = NULL;
     uint8_t *d_mask = NULL;
+    uint8_t *bucket_tbl = NULL;
+    umt5_dev_stage stage = {0};
     lcat_f32_tensor ln = {0}, relw = {0};
     char name[256];
     int ok = 0;
+
+    stage.mode = umt5_gemm_mode();
+    stage.d_q = lcat_cuda_dev_alloc_bytes((size_t)FF * (size_t)D);
+    stage.d_sc = lcat_cuda_dev_alloc((size_t)FF);
+    if (stage.mode == 0)
+        stage.d_w = lcat_cuda_dev_alloc_bytes((size_t)FF * (size_t)D * sizeof(uint16_t));
+    else if (stage.mode == 2)
+        stage.d_w = lcat_cuda_dev_alloc_bytes((size_t)FF * (size_t)D * sizeof(float));
+    if (stage.mode != 2)
+        stage.d_xstage = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)FF * sizeof(uint16_t));
+    if (stage.mode == 1)
+        stage.d_xs = lcat_cuda_dev_alloc((size_t)rows);
+    bucket_tbl = build_bucket_table(seq);
+    if (!bias->data)
+        bias->data = (float *)malloc(bias_elems * sizeof(float));
 
     d_x = lcat_cuda_dev_alloc((size_t)rows * D);
     d_norm = lcat_cuda_dev_alloc((size_t)rows * D);
@@ -286,7 +377,10 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
     d_gain = lcat_cuda_dev_alloc((size_t)D);
     d_bias = lcat_cuda_dev_alloc(bias_elems);
     d_mask = (uint8_t *)lcat_cuda_dev_alloc_bytes((size_t)rows);
-    if (!d_x || !d_norm || !d_q || !d_k || !d_v || !d_attn || !d_ao ||
+    if (!stage.d_q || !stage.d_sc || (stage.mode != 1 && !stage.d_w) ||
+        (stage.mode != 2 && !stage.d_xstage) || (stage.mode == 1 && !stage.d_xs) ||
+        !bucket_tbl || !bias->data ||
+        !d_x || !d_norm || !d_q || !d_k || !d_v || !d_attn || !d_ao ||
         !d_norm2 || !d_h0 || !d_h1 || !d_gated || !d_ffn || !d_gain ||
         !d_bias || !d_mask) {
         failf(error, error_size, "umt5 dev: device OOM");
@@ -299,6 +393,7 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
     }
 
     for (int layer = 0; layer < LCAT_UMT5_LAYERS; ++layer) {
+        int qkv_prep = 0, o_prep = 0, wi_prep = 0, wo_prep = 0;
         /* ---- attention half ---- */
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.0.layer_norm.weight", layer);
@@ -313,15 +408,18 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
 
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.0.SelfAttention.q.weight", layer);
-        if (!umt5_linear_dev(h, name, d_norm, rows, D, D, d_q, error, error_size))
+        if (!umt5_linear_dev(h, name, d_norm, rows, D, D, d_q, &stage, &qkv_prep,
+                             error, error_size))
             goto done;
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.0.SelfAttention.k.weight", layer);
-        if (!umt5_linear_dev(h, name, d_norm, rows, D, D, d_k, error, error_size))
+        if (!umt5_linear_dev(h, name, d_norm, rows, D, D, d_k, &stage, &qkv_prep,
+                             error, error_size))
             goto done;
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.0.SelfAttention.v.weight", layer);
-        if (!umt5_linear_dev(h, name, d_norm, rows, D, D, d_v, error, error_size))
+        if (!umt5_linear_dev(h, name, d_norm, rows, D, D, d_v, &stage, &qkv_prep,
+                             error, error_size))
             goto done;
 
         /* ComfyUI gives every block its own relative-attention-bias table. */
@@ -330,9 +428,7 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
                  "relative_attention_bias.weight", layer);
         lcat_f32_free(&relw);
         if (!load_f32(h, name, &relw, error, error_size)) goto done;
-        free(bias->data);
-        bias->data = NULL;
-        if (!build_relative_bias(&relw, seq, &bias->data, error, error_size)) {
+        if (!fill_relative_bias_from_table(&relw, bucket_tbl, seq, bias->data)) {
             lcat_f32_free(&relw);
             goto done;
         }
@@ -347,7 +443,8 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
         }
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.0.SelfAttention.o.weight", layer);
-        if (!umt5_linear_dev(h, name, d_attn, rows, D, D, d_ao, error, error_size) ||
+        if (!umt5_linear_dev(h, name, d_attn, rows, D, D, d_ao, &stage, &o_prep,
+                             error, error_size) ||
             !lcat_cuda_dev_add(d_x, d_ao, rows * D)) {
             failf(error, error_size, "L%d attn out: %s", layer,
                   lcat_cuda_last_error());
@@ -367,11 +464,13 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
         lcat_f32_free(&ln);
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.1.DenseReluDense.wi_0.weight", layer);
-        if (!umt5_linear_dev(h, name, d_norm2, rows, D, FF, d_h0, error, error_size))
+        if (!umt5_linear_dev(h, name, d_norm2, rows, D, FF, d_h0, &stage,
+                             &wi_prep, error, error_size))
             goto done;
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.1.DenseReluDense.wi_1.weight", layer);
-        if (!umt5_linear_dev(h, name, d_norm2, rows, D, FF, d_h1, error, error_size))
+        if (!umt5_linear_dev(h, name, d_norm2, rows, D, FF, d_h1, &stage,
+                             &wi_prep, error, error_size))
             goto done;
         if (!lcat_cuda_dev_gelu_mul(d_h0, d_h1, rows * FF, d_gated)) {
             failf(error, error_size, "L%d gelu_mul: %s", layer,
@@ -380,7 +479,8 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
         }
         snprintf(name, sizeof(name),
                  "encoder.block.%d.layer.1.DenseReluDense.wo.weight", layer);
-        if (!umt5_linear_dev(h, name, d_gated, rows, FF, D, d_ffn, error, error_size) ||
+        if (!umt5_linear_dev(h, name, d_gated, rows, FF, D, d_ffn, &stage,
+                             &wo_prep, error, error_size) ||
             !lcat_cuda_dev_add(d_x, d_ffn, rows * D)) {
             failf(error, error_size, "L%d ffn out: %s", layer,
                   lcat_cuda_last_error());
@@ -417,6 +517,12 @@ static int umt5_layers_dev(const lcat_st_header *h, const lcat_f32_tensor *x_in,
     ok = 1;
 
 done:
+    lcat_cuda_dev_free((float *)stage.d_q);
+    lcat_cuda_dev_free(stage.d_sc);
+    lcat_cuda_dev_free((float *)stage.d_w);
+    lcat_cuda_dev_free((float *)stage.d_xstage);
+    lcat_cuda_dev_free(stage.d_xs);
+    free(bucket_tbl);
     lcat_cuda_dev_free(d_x); lcat_cuda_dev_free(d_norm);
     lcat_cuda_dev_free(d_q); lcat_cuda_dev_free(d_k); lcat_cuda_dev_free(d_v);
     lcat_cuda_dev_free(d_attn); lcat_cuda_dev_free(d_ao);

@@ -110,6 +110,13 @@ int  lcat_lora_fold_fits(const lcat_lora_ctx *ctx, int layer,
 int  lcat_lora_fold_into_dev(const lcat_lora_ctx *ctx, int layer,
                              lcat_lora_module_id module, void *w_bf16,
                              char *error, size_t error_size);
+/* M11i: the int8 counterpart -- folds into a raw ConvRot payload and
+ * re-derives its per-output-channel scale, so the W8A8 chains can keep the
+ * weights quantised and still avoid per-chunk activation deltas. */
+int  lcat_lora_fold_into_i8(const lcat_lora_ctx *ctx, int layer,
+                            lcat_lora_module_id module, void *w_i8,
+                            float *w_scale, int64_t n, int64_t k,
+                            char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

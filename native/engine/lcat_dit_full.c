@@ -520,6 +520,13 @@ typedef struct {
      * dequant entirely. */
     void *qi[LCAT_DIT_DEVW_COUNT];
     float *qsc[LCAT_DIT_DEVW_COUNT];
+    /* M11i: which resident layers already carry the folded bypass LoRA.
+     * A resident payload lives for the whole job, so folding it twice would
+     * double-apply the adapter; the streaming scratch is re-uploaded every
+     * layer and therefore must be re-folded every time, so it is never
+     * recorded here. */
+    unsigned short fold_mask[64];
+    int fold_adapter;
     lcat_dev_resident resident;
     /* M8t: host-side bf16 cache of blocks.N.modulation.1.weight, already in the
      * GEMM's [512, 6*dim] layout.  The matrix is 50 MB of F32 per block and the
@@ -758,6 +765,12 @@ static void dev_wpool_free(lcat_dev_wpool *p) {
     }
     lcat_cuda_dev_free((float *)p->d_q);
     lcat_cuda_dev_free(p->d_sc);
+    /* M11h: the int8 streaming slots.  These bypass the device pool, so
+     * nothing else would ever return them. */
+    for (int i = 0; i < LCAT_DIT_DEVW_COUNT; ++i) {
+        lcat_cuda_dev_free((float *)p->qi[i]);
+        lcat_cuda_dev_free(p->qsc[i]);
+    }
     memset(p, 0, sizeof(*p));
 }
 
@@ -2487,6 +2500,62 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                     dev_weights_slots(&devw, fslots);
                     const int fn = has_audio ? LCAT_DIT_DEVW_COUNT
                                              : LCAT_DIT_DEVW_BASE;
+                    /* M11i: the W8A8 path has no bf16 slot to fold into, so
+                     * it folds the quantised payload in place instead.  A
+                     * resident payload survives the whole job and is folded
+                     * once; the streaming scratch is re-uploaded every layer,
+                     * so it is folded again each time.  Getting this wrong in
+                     * either direction is silent: skipping a fold drops the
+                     * adapter, repeating one applies it twice. */
+                    if (dit_i8_enabled() && wpool && wpool->ready) {
+                        const int resident_layer =
+                            wpool->resident.ready && layer >= 0 &&
+                            layer < wpool->resident.count;
+                        const int adapter = lora->active;
+                        if (wpool->fold_adapter != adapter) {
+                            memset(wpool->fold_mask, 0, sizeof(wpool->fold_mask));
+                            wpool->fold_adapter = adapter;
+                        }
+                        int want = 0, i8_folded = 0, i8_fail = 0;
+                        for (int i = 0; i < fn; ++i)
+                            if (fold_map[i] >= 0 && devw.i8[i] && devw.sc[i])
+                                want++;
+                        for (int i = 0; i < fn; ++i) {
+                            if (fold_map[i] < 0 || !devw.i8[i] || !devw.sc[i])
+                                continue;
+                            if (resident_layer &&
+                                ((wpool->fold_mask[layer] >> i) & 1)) {
+                                i8_folded++;   /* already folded by an earlier forward */
+                                continue;
+                            }
+                            if (!lcat_lora_fold_into_i8(
+                                    lora, layer,
+                                    (lcat_lora_module_id)fold_map[i],
+                                    devw.i8[i], devw.sc[i], 0, 0,
+                                    werr, sizeof(werr))) {
+                                failf(error, size, "L%d lora fold i8: %s",
+                                      layer, werr);
+                                i8_fail++;
+                            } else {
+                                i8_folded++;
+                            }
+                        }
+                        /* All-or-nothing, same reasoning as the bf16 branch:
+                         * dropping the deltas after a partial fold would leave
+                         * some modules with the adapter applied twice and the
+                         * rest not at all. */
+                        if (!i8_fail && want > 0 && i8_folded == want) {
+                            if (resident_layer && i8_folded)
+                                wpool->fold_mask[layer] =
+                                    (unsigned short)((1u << fn) - 1u);
+                            dev_lora = NULL;
+                        }
+                        if (g_dit_prof) {
+                            fprintf(stderr, "dit-lorafold-i8 layer %d (%d/%d)\n",
+                                    layer, i8_folded, want);
+                            fflush(stderr);
+                        }
+                    } else {
                     /* All-or-nothing: a half-folded layer would silently
                      * apply the folded modules twice and the rest never. */
                     int fits = 1;
@@ -2520,6 +2589,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                             fprintf(stderr, "dit-lorafold layer %d\n", layer);
                             fflush(stderr);
                         }
+                    }
                     }
                 }
             } else {

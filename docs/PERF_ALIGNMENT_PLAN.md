@@ -3658,3 +3658,104 @@ ws'[n]  = max_j | q[n,j]*ws[n] + (up@down)[n,j] | / 127
 对 bf16 的 12.88 s 是 1.21×，作业 387 → ~330 s。
 
 在那之前，int8 不应设成默认。
+
+## 49. int8 的一次性 LoRA fold（M11i）
+
+### 49.1 为什么必须做
+
+§48 的结论是 int8 核心快 1.21×，但 fold 不了 LoRA，逐块 delta 吃掉 3.69 s/前向。
+`lora_fold_impl` 把 delta 写进 bf16 权重槽，而 W8A8 路径根本没有 bf16 槽。
+
+### 49.2 ConvRot 的权重不是 `q*sc`
+
+第一版内核直接按 `v[j] = q[j]*sc + alpha*d[j]` 写，单元测试立刻打脸：
+**连基线反量化都不对**（max |d| 0.626）。`lcat_dequant_run` 的真相是
+
+```
+dst[i] = q[i] * (sc[row] * 0.0625);   /* 1/16 折进 scale */
+lcat_convrot_hadamard_256(dst + g);   /* 每个 256 组一次未归一化蝶形 */
+```
+
+即存的是 `H_norm(q*sc)`，不是 `q*sc`。H_norm 是正交对称的 Sylvester-Hadamard
+（`H^T = H`，且 `H² = I`），所以折叠的代数很短：
+
+```
+W'     = W + alpha*d
+q'*sc' = H^T W' = q*sc + H^T(alpha*d) = q*sc + H_norm(alpha*d)
+```
+
+delta 必须过一遍同一个蝶形。这一步没做，误差是 100% 级别的（cos 0.06）。
+
+### 49.3 rank 是 128，不是 4
+
+第一版内核按"rank 很小"设计，逐行重算 delta，并用 `r <= 64` 做守卫。
+实际 checkpoint 是 `loras/dmd_lora_rank128` 与 `opsd_lora_rank128` ——
+**rank = 128**，所有 fold 全部被守卫拒绝，日志只有 `(0/10)`，
+而 delta 计数一个没少。r=128 下逐行重算的代价也站不住：
+`down` 是 r*k 的矩阵，每行重读一遍，L2 流量 = n × 2 × r × k × 4 B，
+4096² 的矩阵就是 17 GB，约 3.4 ms/矩阵。
+
+### 49.4 最终方案：反量化 → f32 GEMM → 重量化，分块
+
+```
+chunk 512 行
+  dequant_f32_into(q+off, sc+off, rows, k, 0, W)   /* W = 有效权重 */
+  linear(up+off, rows, r, down, k, NULL, D)         /* D = up@down */
+  scale_add(W, D, alpha, rows*k)                    /* W += alpha*D */
+  requant_kernel(W, q+off, sc+off, rows, k)         /* 逆旋转 + 逐行求 max + 取整 */
+```
+
+分块是为了压住暂存：最宽的矩阵 k=11008，整块 [n,k] f32 双缓冲要 360 MB，
+而这台卡已经在 60% 权重常驻上跑。512 行把这一对压到 45 MB。
+
+`lcat_cuda_dev_lora_fold_bf16` 不能复用：它折的是 bf16 权重槽的 `[in,out]`
+布局，而 ConvRot 载荷是 `[n,k]`。给反了方向，误差 0.27（cos 0.96）。
+
+单元测试（`lcat_fold_i8_test`，n=512 k=1024 r=8）：
+
+| 检查 | 结果 |
+|---|---|
+| 反量化基线 vs 主机参考 | **max abs diff = 0（逐位相同）** |
+| fold 后 vs f32 参考 | rel rms 4.77e-3，cos 0.999988626 |
+| 一次全新 int8 量化约 | 1.4e-2 rel rms |
+
+fold 的误差比"重新量化一遍"还小 3 倍，因为 delta 改变了行 max，
+新旧两次量化误差部分抵消。注意 **max abs 不能用半 LSB 做门禁**：
+残差在旋转域里，半 LSB 的分量经 H_norm 反变换后会叠加成 256 项。
+
+### 49.5 端到端结果
+
+同一输入、48 层、8 步、sol 模式，稳态单次前向：
+
+| 配置 | 前向 | 全作业 |
+|---|---|---|
+| bf16（fold 进 bf16） | 12.88 s | — |
+| int8 + 逐块 delta | 14.34 s | 387.1 s |
+| int8 + `NOLORA` | 10.65 s | 328.3 s |
+| **int8 + int8 fold** | **10.92–11.08 s** | **336.2 s** |
+
+fold 只花 0.27–0.43 s/前向（流送层每次 H2D 后都要重折，常驻层只折一次）。
+相对 bf16 是 **1.17×**，相对"int8 + delta"是 **1.31×**。
+
+日志证据：`dit-lorafold-i8 layer N (10/10)`，768 个层-前向全部满折。
+
+### 49.6 代价：多一次量化
+
+| 对比 | PSNR y | SSIM all |
+|---|---|---|
+| bf16 vs int8(delta) | 38.34 | — |
+| bf16 vs int8(fold) | **31.10** | 0.952 |
+
+fold 版本比 delta 版本离 bf16 更远 7 dB。这是 fold 的固有代价：
+delta 路径只在 checkpoint 的 int8 上叠加 f32 增量，fold 路径则把
+`W + alpha*d` **重新量化**一次。对 DMD/OSPD 这种大幅修改权重的 bypass
+adapter，第二次量化的损失不可忽略。
+
+所以 int8 现在有三档，取舍明确：
+
+- **bf16**：保真基线，12.88 s/前向
+- **int8 + fold**（`LCAT_DIT_I8=1`）：10.92 s，快 1.17×，多一次重量化
+- **int8 + delta**（`LCAT_DIT_I8=1 LCAT_DIT_LORAFOLD=0`）：14.34 s，比 bf16 还慢
+
+`LCAT_DIT_I8` 仍然默认关闭：1.17× 是真的，但它换来的是权重精度的一档下降，
+这属于需要产品侧决定的取舍，不该由默认值替用户决定。

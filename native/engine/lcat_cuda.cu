@@ -6132,6 +6132,92 @@ __global__ void lcat_i32_scale_kernel(const int32_t *__restrict__ acc,
     }
 }
 
+/* M11i: re-quantise a ConvRot weight back to int8 + per-row scale.
+ *
+ * `w` holds the *effective* weight W in f32, i.e. the butterfly already
+ * applied, so the stored form has to be H_norm(W) again -- the rotation is an
+ * involution, so running the same butterfly is exactly the inverse.
+ *
+ * One block per row, 256-group at a time, so the row length is unbounded and
+ * the shared footprint is one group.  Two passes over the row: max, then
+ * write.  The f32 source stays untouched.
+ */
+#define LCAT_FOLD_GRP 256
+__global__ void lcat_convrot_requant_i8_kernel(const float *__restrict__ w,
+                                               signed char *__restrict__ q,
+                                               float *__restrict__ sc,
+                                               int n, int k) {
+    __shared__ float sd[LCAT_FOLD_GRP];
+    __shared__ float sw[32];
+    __shared__ float smax;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float *wr = w + (size_t)row * (size_t)k;
+    signed char *qr = q + (size_t)row * (size_t)k;
+
+    /* rotate one group into sd, in place, normalised by 1/16 */
+#define REQ_ROTATE(g)                                                        \
+    do {                                                                     \
+        sd[tid] = wr[(g) + tid];                                             \
+        __syncthreads();                                                     \
+        for (int pass = 0; pass < 4; ++pass) {                               \
+            const int stride = 1 << (2 * pass);                              \
+            const int groups = LCAT_FOLD_GRP / (4 * stride);                 \
+            for (int gi = tid; gi < groups * stride; gi += blockDim.x) {     \
+                const int grp = gi / stride, lane = gi - grp * stride;       \
+                float *b = sd + grp * 4 * stride;                            \
+                const float x0 = b[lane];                                    \
+                const float x1 = b[stride + lane];                           \
+                const float x2 = b[2 * stride + lane];                       \
+                const float x3 = b[3 * stride + lane];                       \
+                const float sum = (x0 + x1) + (x2 + x3);                     \
+                b[lane] = sum - 2.0f * x3;                                   \
+                b[stride + lane] = sum - 2.0f * x2;                          \
+                b[2 * stride + lane] = sum - 2.0f * x1;                      \
+                b[3 * stride + lane] = sum - 2.0f * x0;                      \
+            }                                                                \
+            __syncthreads();                                                 \
+        }                                                                    \
+        sd[tid] *= 0.0625f;                                                  \
+        __syncthreads();                                                     \
+    } while (0)
+
+    float lmax = 0.0f;
+    for (int g = 0; g < k; g += LCAT_FOLD_GRP) {
+        REQ_ROTATE(g);
+        const float av = fabsf(sd[tid]);
+        if (av > lmax) lmax = av;
+        __syncthreads();
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        lmax = fmaxf(lmax, __shfl_down_sync(0xffffffffu, lmax, off));
+    const int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) sw[warp] = lmax;
+    __syncthreads();
+    if (warp == 0) {
+        lmax = (lane < (int)(blockDim.x >> 5)) ? sw[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1)
+            lmax = fmaxf(lmax, __shfl_down_sync(0xffffffffu, lmax, off));
+        if (lane == 0) smax = lmax;
+    }
+    __syncthreads();
+    const float mx = smax;
+    /* An all-zero row would divide by zero; a unit scale keeps the result
+     * finite and the caller's GEMM then contributes exactly zero. */
+    const float s1 = mx > 0.0f ? mx / 127.0f : 1.0f;
+    const float inv = 1.0f / s1;
+
+    for (int g = 0; g < k; g += LCAT_FOLD_GRP) {
+        REQ_ROTATE(g);
+        int iv = __float2int_rn(sd[tid] * inv);
+        iv = iv > 127 ? 127 : (iv < -127 ? -127 : iv);
+        qr[g + tid] = (signed char)iv;
+        __syncthreads();
+    }
+#undef REQ_ROTATE
+    if (tid == 0) sc[row] = s1;
+}
+
 /* Transpose an int8 matrix: src [rows,cols] -> dst [cols,rows].  The ConvRot
  * payload is stored [out,in] (PyTorch Linear layout) but the GEMM wants the
  * [in,out] matrix, so residency keeps the transposed copy and the per-forward
@@ -6418,6 +6504,63 @@ int lcat_cuda_dev_linear_i8_mma(const float *x, int64_t m, int64_t k,
     if (!lcat_cuda_dev_gemm_i8_mma(q_i8, m, k, w_i8, n, acc_i32)) return 0;
     if (!lcat_cuda_dev_scale_i32(acc_i32, xs, w_scale, bias, m, n, out))
         return 0;
+    return 1;
+}
+
+/* M11i: in-place LoRA fold on a ConvRot int8 weight.
+ *
+ * Dequantise -> add the rank-r delta -> requantise, in row chunks.  Chunking
+ * bounds the f32 staging: the DiT's widest matrix is 11008 wide, so a full
+ * [n,k] f32 pair would be 360 MB of transient VRAM on a card already running
+ * at 60% weight residency.  512 rows caps the pair at 45 MB.
+ *
+ * The delta is computed in the [n,k] orientation the ConvRot payload uses, so
+ * `lcat_cuda_dev_lora_fold_bf16` is not reusable here -- it folds into the
+ * [in,out] layout of the bf16 weight slots.
+ */
+static void *g_fold_i8_w = NULL, *g_fold_i8_d = NULL;
+static size_t g_fold_i8_cap = 0;
+
+int lcat_cuda_convrot_fold_i8(void *q_i8, float *sc, int64_t n, int64_t k,
+                              const float *up_f32, const float *down_f32,
+                              int64_t r, float alpha) {
+    if (!q_i8 || !sc || !up_f32 || !down_f32 || n <= 0 || k <= 0 || r <= 0 ||
+        n > INT_MAX || k > INT_MAX)
+        return set_error_msg("convrot_fold_i8: bad arguments");
+    if (k % LCAT_FOLD_GRP)
+        return set_error_msg("convrot_fold_i8: k must be a multiple of 256");
+
+    const int64_t chunk = 512;
+    const size_t need = (size_t)chunk * (size_t)k * sizeof(float);
+    if (!g_fold_i8_w || g_fold_i8_cap < need) {
+        if (g_fold_i8_w) lcat_cuda_dev_free((float *)g_fold_i8_w);
+        if (g_fold_i8_d) lcat_cuda_dev_free((float *)g_fold_i8_d);
+        g_fold_i8_w = lcat_cuda_dev_alloc_bytes(need);
+        g_fold_i8_d = lcat_cuda_dev_alloc_bytes(need);
+        g_fold_i8_cap = (g_fold_i8_w && g_fold_i8_d) ? need : 0;
+        if (!g_fold_i8_cap)
+            return set_error_msg("convrot_fold_i8: staging OOM");
+    }
+
+    int8_t *q = (int8_t *)q_i8;
+    float *W = (float *)g_fold_i8_w, *D = (float *)g_fold_i8_d;
+    for (int64_t start = 0; start < n; start += chunk) {
+        const int64_t rows = (n - start) < chunk ? (n - start) : chunk;
+        if (!lcat_cuda_convrot_dequantize_f32_into(q + start * k, sc + start,
+                                                   (uint64_t)rows, (uint64_t)k,
+                                                   0, W))
+            return 0;
+        /* D = up[start..start+rows] @ down, both already [rows,r] and [r,k] */
+        if (!lcat_cuda_dev_linear(up_f32 + start * r, rows, r,
+                                  down_f32, k, NULL, D))
+            return 0;
+        if (!lcat_cuda_dev_scale_add(W, D, alpha, (size_t)rows * (size_t)k))
+            return 0;
+        lcat_convrot_requant_i8_kernel<<<(unsigned)rows, LCAT_FOLD_GRP>>>(
+            W, q + start * k, sc + start, (int)rows, (int)k);
+        if (cudaGetLastError() != cudaSuccess)
+            return set_cuda_error("convrot_fold_i8", cudaGetLastError());
+    }
     return 1;
 }
 

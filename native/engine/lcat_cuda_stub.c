@@ -90,6 +90,12 @@ int lcat_cuda_dev_linear_w8a8(const float *x, int64_t m, int64_t k,
 int lcat_cuda_i8_transpose_into(const void *s, int64_t r, int64_t c, void *d) {
     (void)s; (void)r; (void)c; (void)d; return 0;
 }
+int lcat_cuda_convrot_fold_i8(void *q, float *sc, int64_t n, int64_t k,
+                              const float *up, const float *dn, int64_t r,
+                              float a) {
+    (void)q; (void)sc; (void)n; (void)k; (void)up; (void)dn; (void)r; (void)a;
+    return 0;
+}
 int lcat_cuda_dev_download_bytes(void *h, const void *d, size_t n) {
     (void)h; (void)d; (void)n; return 0;
 }

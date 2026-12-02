@@ -179,6 +179,12 @@ target_link_libraries(lcat_e2e_run PRIVATE lcatrt)
 set_target_properties(lcat_e2e_run PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# --- M11i: in-place LoRA fold on a ConvRot int8 weight ---------------------
+add_executable(lcat_fold_i8_test "${E}/native/tests/lcat_fold_i8_test.c")
+target_link_libraries(lcat_fold_i8_test PRIVATE lcat_engine)
+set_target_properties(lcat_fold_i8_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 # --- M1 operator unit tests: ConvRot dequant + CPU reference operators ------
 add_executable(lcat_ops_test "${E}/native/tests/lcat_ops_test.c")
 target_link_libraries(lcat_ops_test PRIVATE lcat_engine lcatrt)

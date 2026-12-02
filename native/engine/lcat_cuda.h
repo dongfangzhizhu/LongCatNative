@@ -126,6 +126,13 @@ int lcat_cuda_dev_linear_i8_mma(const float *x, int64_t m, int64_t k,
                                 float *xs, void *acc_i32, float *out);
 int lcat_cuda_i8_transpose_into(const void *src_i8, int64_t rows, int64_t cols,
                                 void *dst_i8);
+/* M11i: fold a rank-r LoRA delta into a ConvRot int8 weight in place.
+ * `q_i8` is [n,k] with per-output-channel `sc`; `up_f32` is [n,r] and
+ * `down_f32` is [r,k].  Dequantise -> add the delta -> requantise, so the
+ * result keeps the layout and re-derives `sc`. */
+int lcat_cuda_convrot_fold_i8(void *q_i8, float *sc, int64_t n, int64_t k,
+                              const float *up_f32, const float *down_f32,
+                              int64_t r, float alpha);
 /* Byte-typed D2H, the counterpart of lcat_cuda_dev_upload_bytes. */
 int lcat_cuda_dev_download_bytes(void *host, const void *dev, size_t bytes);
 int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,

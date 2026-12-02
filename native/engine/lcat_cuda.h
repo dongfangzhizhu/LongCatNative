@@ -269,6 +269,11 @@ int lcat_cuda_attention_tc_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *
 /* T5 self-attention: q/k/v [seq, heads, dim], bias [heads, seq, seq] (may be
  * NULL), mask [seq] (may be NULL). Scores are unscaled because ComfyUI's T5
  * cancels SDPA's 1/sqrt(dim) by pre-scaling K by sqrt(dim). */
+/* M12: biased/masked attention with every operand already on the device. */
+int lcat_cuda_dev_attention_bias(const float *dq, const float *dk,
+                                 const float *dv, const float *d_bias,
+                                 const uint8_t *d_mask, int64_t seq,
+                                 int64_t heads, int64_t dim, float *d_out);
 int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
                                  const lcat_f32_tensor *k,
                                  const lcat_f32_tensor *v,
@@ -309,6 +314,8 @@ int lcat_cuda_gelu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
 int lcat_cuda_gelu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
 /* Same GELU over device-resident buffers (x may alias out). */
 int lcat_cuda_dev_gelu(const float *x, int64_t n, float *out);
+/* T5 gated FFN activation: out = gelu_tanh(a) * b, all on the device. */
+int lcat_cuda_dev_gelu_mul(const float *a, const float *b, int64_t n, float *out);
 
 /* --- LongCat DiT primitives --------------------------------------------- */
 /* LayerNorm over the last dimension. gain/bias may be NULL (no affine). */

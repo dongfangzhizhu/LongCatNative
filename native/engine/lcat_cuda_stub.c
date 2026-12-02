@@ -144,6 +144,17 @@ int lcat_cuda_dev_lora_bf16_add_pre(const void *xb, int64_t r, int64_t id,
 int lcat_cuda_dev_cast_bf16(void *dst, const float *src, size_t n) {
     (void)dst; (void)src; (void)n; return 0;
 }
+int lcat_cuda_dev_attention_bias(const float *dq, const float *dk,
+                                 const float *dv, const float *d_bias,
+                                 const uint8_t *d_mask, int64_t seq,
+                                 int64_t heads, int64_t dim, float *d_out) {
+    (void)dq; (void)dk; (void)dv; (void)d_bias; (void)d_mask; (void)seq;
+    (void)heads; (void)dim; (void)d_out; return 0;
+}
+int lcat_cuda_dev_gelu_mul(const float *a, const float *b, int64_t n,
+                           float *out) {
+    (void)a; (void)b; (void)n; (void)out; return 0;
+}
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *c, const float *s,
                              int64_t r, int64_t d, int hk) {
     (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hk; return 0;

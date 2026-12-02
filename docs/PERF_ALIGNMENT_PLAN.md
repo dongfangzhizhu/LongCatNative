@@ -3949,3 +3949,32 @@ ALL PASS。端到端收益待空载后计时。
 代码），`LCAT_DIT_I8=1` 的 delta 路径从 cos 0.999428320 变为 0.999439473
 （max 1.2468 → 1.2306），即略微更接近参考；`lcat_j5_test` 的
 `lora-dmd-dev` 结果一位不变（1.0851e-05）。
+
+## 53. P0-4 补：UMT5 整链设备化（以及一条与文档判断不符的实测）
+
+§50.4 只做了 prompt 缓存（热态 0 s），冷态仍然是逐算子 Host 乒乓：24 层 × 7 个
+Linear，每个都「上传激活 → F32 SGEMM → 下载结果」。
+
+本轮把整条链搬到设备上：
+
+- `umt5_linear_dev()`：ConvRot int8 直接反量化成设备上的 F32 `[in,out]`，
+  喂 `lcat_cuda_dev_linear`，用完立刻释放，所以 5.7 GB 反量化权重仍然不常驻；
+- `umt5_layers_dev()`：`x / norm / q / k / v / attn / ao / norm2 / h0 / h1 /
+  gated / ffn` 全部常驻，每层只剩一次相对位置 bias 的 H2D（seq=512 时 67 MB）；
+- 新增两个设备原语：`lcat_cuda_dev_attention_bias`（把
+  `lcat_attention_bias_kernel` 直接暴露给设备指针）和
+  `lcat_cuda_dev_gelu_mul`（T5 gated FFN 的 `gelu_tanh(a)*b`）；
+- 主机循环原样保留为 `LCAT_UMT5_CPU=1` 的参考路径，也是
+  `LCAT_UMT5_DUMP` 逐算子 dump 的唯一来源（设备链只 dump `x_in` 和
+  `block_NN`）。
+
+**验证**：`lcat_umt5_test` 两条路径的 ComfyUI 对齐 cos 都是 0.999999986
+（门限 0.999），embedding RMS 与非零个数一致。
+
+**但是**：文档里「冷态 6~10 s → ~1.5 s」的估计不成立。基准用的提示词只有
+13 个 token（`seq = active = 13`），此时激活只有 13×4096，逐算子乒乓总共
+不到 3 MB，真正的大头是每层读取并反量化 ~193 MB ConvRot（24 层合计 4.6 GB）。
+热态实测：设备链 5.34 / 4.95 s，主机链 5.77 s —— 只有 ~10%，不是 4~6×。
+设备化的价值在长 prompt（seq=512 时乒乓是 2.8 GB）和更干净的代码结构；要真正
+把冷态压到 1.5 s，需要让 4.6 GB int8 权重常驻或缓存反量化结果，那是显存决策，
+不是代码搬运。（GPU 仍在共享，数字待空载复测。）

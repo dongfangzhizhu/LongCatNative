@@ -2183,6 +2183,20 @@ __global__ void lcat_attention_bias_kernel(const float *q, const float *k,
     }
 }
 
+/* M12: same biased/masked attention with every operand already on the device
+ * (UMT5 keeps its 24-layer chain resident). */
+int lcat_cuda_dev_attention_bias(const float *dq, const float *dk,
+                                 const float *dv, const float *d_bias,
+                                 const uint8_t *d_mask, int64_t seq,
+                                 int64_t heads, int64_t dim, float *d_out) {
+    if (!dq || !dk || !dv || !d_out || seq <= 0 || heads <= 0 || dim <= 0 ||
+        seq > INT_MAX || heads > INT_MAX || dim > INT_MAX)
+        return set_error_msg("dev_attention_bias: bad arguments");
+    lcat_attention_bias_kernel<<<dim3((int)seq, (int)heads), 128>>>(
+        dq, dk, dv, d_bias, d_mask, d_out, (int)heads, (int)dim, (int)seq);
+    return finish_kernel();
+}
+
 int lcat_cuda_attention_bias_f32(const lcat_f32_tensor *q,
                                  const lcat_f32_tensor *k,
                                  const lcat_f32_tensor *v,
@@ -2235,6 +2249,17 @@ __global__ void lcat_gelu_mul_kernel(const float *a, const float *b,
     float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
     float gelu = 0.5f * x * (1.0f + tanhf(inner));
     out[i] = gelu * b[i];
+}
+
+/* M12: device-resident gated FFN activation, so a device chain (UMT5) does
+ * not have to round-trip through the host for a pointwise op. */
+int lcat_cuda_dev_gelu_mul(const float *a, const float *b, int64_t n, float *out) {
+    if (!a || !b || !out || n <= 0)
+        return set_error_msg("dev_gelu_mul: bad arguments");
+    if (n > INT_MAX) return set_error_msg("dev_gelu_mul: too large");
+    int blocks = (int)((n + 255) / 256);
+    lcat_gelu_mul_kernel<<<blocks, 256>>>(a, b, out, (int)n);
+    return set_cuda_error("dev_gelu_mul", cudaGetLastError());
 }
 
 __global__ void lcat_gelu_kernel(const float *x, float *out, int n) {

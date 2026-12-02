@@ -44,6 +44,9 @@ typedef struct {
      * checkpoint is only ~484 MB, so keeping all of it resident is cheap. */
     float *d_weight;
     float *d_bias;
+    /* C-2: pre-converted KDHWC FP16 filter for native NDHWC cuDNN 9 streaming
+     * (~242 MB total, eliminates ~700 per-chunk weight transposes per decode). */
+    void *d_weight_f16;
 } vae_conv;
 
 /* M8c: the K2 kernels have had device implementations since K2, but the
@@ -81,6 +84,9 @@ static int g_vae_stream_dev = 1;        /* M8m: whole streaming resblock on devi
  * 14.3 GB [96,93,480,832] activation in pageable host RAM.  Set to 0 to keep
  * the old download/re-upload path for A/B and as an OOM fallback. */
 static int g_vae_chain_up23 = 1;
+/* C-2: keep the entire device streaming chain (up0..up3 + head) in native
+ * NDHWC FP16 layout with valid-frame pad_t=0 causal convolutions. */
+static int g_vae_nhwc_f16 = 0;
 
 static double vae_now_ms(void) {
 #ifdef _WIN32
@@ -225,6 +231,7 @@ static void conv_free(vae_conv *c) {
     free(c->bias);
     if (c->d_weight) lcat_cuda_vae_dev_free(c->d_weight);
     if (c->d_bias) lcat_cuda_vae_dev_free(c->d_bias);
+    if (c->d_weight_f16) lcat_cuda_vae_dev_free(c->d_weight_f16);
     memset(c, 0, sizeof(*c));
 }
 
@@ -238,16 +245,27 @@ static void resblock_free(vae_resblock *rb) {
 
 /* M8m: upload one conv's F32 weights to device for the resident chain. */
 static int conv_upload(vae_conv *c) {
-    size_t wn = (size_t)c->desc.out_channels * c->desc.in_channels *
-                c->desc.kernel_t * c->desc.kernel_h * c->desc.kernel_w;
+    int kvol = c->desc.kernel_t * c->desc.kernel_h * c->desc.kernel_w;
+    size_t wn = (size_t)c->desc.out_channels * (size_t)c->desc.in_channels *
+                (size_t)kvol;
     c->d_weight = (float *)lcat_cuda_vae_dev_alloc(wn * sizeof(float));
     c->d_bias = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)c->desc.out_channels * sizeof(float));
     if (!c->d_weight || !c->d_bias) return 0;
-    return lcat_cuda_vae_upload(c->weight, wn * sizeof(float), c->d_weight) &&
-           lcat_cuda_vae_upload(c->bias,
-                                (size_t)c->desc.out_channels * sizeof(float),
-                                c->d_bias);
+    if (!lcat_cuda_vae_upload(c->weight, wn * sizeof(float), c->d_weight) ||
+        !lcat_cuda_vae_upload(c->bias,
+                              (size_t)c->desc.out_channels * sizeof(float),
+                              c->d_bias))
+        return 0;
+    if (g_vae_nhwc_f16) {
+        c->d_weight_f16 = lcat_cuda_vae_dev_alloc(wn * sizeof(uint16_t));
+        if (!c->d_weight_f16 ||
+            !lcat_cuda_vae_filter_to_kdhwc_f16(c->d_weight, c->d_weight_f16,
+                                               c->desc.out_channels,
+                                               c->desc.in_channels, kvol))
+            return 0;
+    }
+    return 1;
 }
 
 static int resblock_upload(vae_resblock *rb) {
@@ -364,8 +382,18 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
                                      !strcmp(chain, "off"));
         }
         {
+            const char *sdev = getenv("LCAT_VAE_STREAM_DEV");
+            g_vae_stream_dev = 1;
+            if (sdev && *sdev)
+                g_vae_stream_dev = !(!strcmp(sdev, "0") ||
+                                     !strcmp(sdev, "off"));
+        }
+        g_vae_nhwc_f16 = g_vae_gpu && g_vae_stream_dev &&
+                         lcat_cuda_vae_nhwc_f16_available();
+        {
             const char *upstage = getenv("LCAT_VAE_STREAM_UP_STAGE");
             const char *step = getenv("LCAT_VAE_STREAM_STEP");
+            g_vae_stream_step = 8;
             if (upstage && *upstage) g_vae_stream_up_stage = atoi(upstage);
             if (step && *step) {
                 g_vae_stream_step = atoi(step);
@@ -373,28 +401,26 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
             } else if (g_vae_chain_up23 && g_vae_stream_step > 6) {
                 /* M9o + C-2: size the up2+up3 chained chunk against actual free
                  * VRAM so a partially occupied 24 GB card (or 16 GB card) never
-                 * crosses the WDDM paging cliff (27 s -> 423 s).
-                 * Measured with 5.9 GB occupied (~18.2 GB free): step=4/6 both
-                 * page; step=2 stays ~8.5 GB and finishes in 27.3 s with cuDNN.
-                 *   >= 22 GB free -> step=6 (idle 24 GB card)
-                 *   >= 19 GB free -> step=4
-                 *   <  19 GB free -> step=2 */
+                 * crosses the WDDM paging cliff.
+                 * Native NDHWC FP16 cuts up2+up3+head peak VRAM ~3.6x (~5.5 GB
+                 * at step=6 vs ~20 GB in FP32 NCDHW), so step=6 fits comfortably
+                 * whenever >= 12 GB is free. */
                 uint64_t fb = 0, tb = 0;
                 if (lcat_cuda_mem_info(&fb, &tb) && fb > 0) {
                     const uint64_t gb = 1024ULL * 1024ULL * 1024ULL;
-                    if (fb >= 22ULL * gb) g_vae_stream_step = 6;
-                    else if (fb >= 19ULL * gb) g_vae_stream_step = 4;
-                    else g_vae_stream_step = 2;
+                    if (g_vae_nhwc_f16) {
+                        if (fb >= 12ULL * gb) g_vae_stream_step = 6;
+                        else if (fb >= 8ULL * gb) g_vae_stream_step = 4;
+                        else g_vae_stream_step = 2;
+                    } else {
+                        if (fb >= 22ULL * gb) g_vae_stream_step = 6;
+                        else if (fb >= 19ULL * gb) g_vae_stream_step = 4;
+                        else g_vae_stream_step = 2;
+                    }
                 } else {
                     g_vae_stream_step = 4;
                 }
             }
-        }
-        {
-            const char *sdev = getenv("LCAT_VAE_STREAM_DEV");
-            if (sdev && *sdev)
-                g_vae_stream_dev = !(!strcmp(sdev, "0") ||
-                                     !strcmp(sdev, "off"));
         }
         if (chunk && *chunk) g_vae_chunk = atoi(chunk);
     }
@@ -465,8 +491,10 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
     /* M8m: device-resident streaming chain uploads all weights once.  If the
      * upload fails, fall back to the existing host path (still correct): the
      * partially-uploaded device pointers are released by their owners. */
-    if (g_vae_gpu && g_vae_stream_dev && !decoder_upload_weights(d))
+    if (g_vae_gpu && g_vae_stream_dev && !decoder_upload_weights(d)) {
         g_vae_stream_dev = 0;   /* host path ignores the d_* fields */
+        g_vae_nhwc_f16 = 0;
+    }
     return d;
 }
 
@@ -979,10 +1007,13 @@ typedef struct {
     const vae_up *up;
     int h, w;                  /* input geometry */
     int step;
+    int nhwc_f16;              /* C-2: native NDHWC FP16 device buffers */
     size_t in_plane, out_plane;
     float *cur, *nxt, *hidden, *main, *main2;
     float *hidden_ext, *main_ext, *main2_ext, *out_ext, *sc_buf;
     float *patch, *patch2, *out_chunk;
+    float *f32_stage;          /* lazy NCDHW F32 staging for host I/O */
+    size_t f32_stage_elems;
     /* M9g t_up only: the time conv sees frames [1, t) of the whole clip, so a
      * t_up stage accumulates its resblock result here instead of handing out
      * one chunk at a time. */
@@ -1004,11 +1035,20 @@ static void up_dev_close(vae_up_dev *s) {
     lcat_cuda_vae_dev_free(s->sc_buf);
     lcat_cuda_vae_dev_free(s->patch); lcat_cuda_vae_dev_free(s->patch2);
     lcat_cuda_vae_dev_free(s->out_chunk);
+    lcat_cuda_vae_dev_free(s->f32_stage);
     lcat_cuda_vae_dev_free(s->d_whole); lcat_cuda_vae_dev_free(s->d_tc_in);
     lcat_cuda_vae_dev_free(s->d_tc_out); lcat_cuda_vae_dev_free(s->d_n2x);
     lcat_cuda_vae_dev_free(s->d_sp_out);
     free(s->dst);
     s->dst = NULL;
+}
+
+static int up_dev_ensure_f32_stage(vae_up_dev *s, size_t elems) {
+    if (s->f32_stage && s->f32_stage_elems >= elems) return 1;
+    lcat_cuda_vae_dev_free(s->f32_stage);
+    s->f32_stage = (float *)lcat_cuda_vae_dev_alloc(elems * sizeof(float));
+    s->f32_stage_elems = s->f32_stage ? elems : 0;
+    return s->f32_stage != NULL;
 }
 
 static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
@@ -1019,13 +1059,17 @@ static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
     s->h = h;
     s->w = w;
     s->step = step;
+    s->nhwc_f16 = g_vae_nhwc_f16 && up->res[0].a.d_weight_f16 != NULL;
     s->in_plane = (size_t)h * w;
     s->out_plane = (size_t)(up->up_flag ? 2 * h : h) *
                    (size_t)(up->up_flag ? 2 * w : w);
     s->t_mark = g_vae_prof ? vae_now_ms() : 0.0;
     int in_max = up->in;
-    for (int j = 0; j < VAE_RES_BLOCKS; ++j)
+    int any_sc = 0;
+    for (int j = 0; j < VAE_RES_BLOCKS; ++j) {
         if (up->res[j].in > in_max) in_max = up->res[j].in;
+        if (up->res[j].has_sc) any_sc = 1;
+    }
     if (want_host_out) {
         /* A t_up stage emits 2t-1 frames, not t. */
         size_t dst_elems = (size_t)up->out * (up->t_up ? 2 * t - 1 : t) *
@@ -1036,34 +1080,64 @@ static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
             return 0;
         }
     }
-    /* Ping-pong activations: cur = current n-frame slice, nxt = resblock
-     * result.  Both must hold res_out channels: the ping-pong swaps them after
-     * every resblock, so up1 (in 192 -> out 384) writes 384 channels into cur
-     * from its second resblock on.  up0/up2/up3 have in == res_out and were
-     * the only stages on this path, which is why the short buffer never
-     * showed up before. */
     const size_t ping_c = up->res_out > up->in ? (size_t)up->res_out
                                                : (size_t)up->in;
+    if (s->nhwc_f16) {
+        const size_t eb = sizeof(uint16_t);
+        const size_t ext_c = (size_t)in_max > (size_t)up->res_out
+                                 ? (size_t)in_max : (size_t)up->res_out;
+        s->cur = (float *)lcat_cuda_vae_dev_alloc(
+            ping_c * (size_t)step * s->in_plane * eb);
+        s->nxt = (float *)lcat_cuda_vae_dev_alloc(
+            ping_c * (size_t)step * s->in_plane * eb);
+        s->main = (float *)lcat_cuda_vae_dev_alloc(
+            (size_t)up->res_out * (size_t)step * s->in_plane * eb);
+        /* Single extended [2+step, H, W, C] buffer reused for both conv a and b. */
+        s->hidden_ext = (float *)lcat_cuda_vae_dev_alloc(
+            ext_c * (size_t)(2 + step) * s->in_plane * eb);
+        if (any_sc)
+            s->sc_buf = (float *)lcat_cuda_vae_dev_alloc(
+                (size_t)up->res_out * (size_t)step * s->in_plane * eb);
+        if (up->up_flag && !up->t_up) {
+            /* Batched n-frame spatial upsample in NDHWC FP16. */
+            s->patch = (float *)lcat_cuda_vae_dev_alloc(
+                (size_t)up->res_out * (size_t)step * s->out_plane * eb);
+            s->out_chunk = (float *)lcat_cuda_vae_dev_alloc(
+                (size_t)up->out * (size_t)step * s->out_plane * eb);
+        }
+        if (!s->cur || !s->nxt || !s->main || !s->hidden_ext ||
+            (any_sc && !s->sc_buf) ||
+            (up->up_flag && !up->t_up && (!s->patch || !s->out_chunk))) {
+            vae_fail(error, error_size, "VAE stream dev nhwc scratch OOM");
+            up_dev_close(s);
+            return 0;
+        }
+        for (int j = 0; j < VAE_RES_BLOCKS; ++j) {
+            for (int k = 0; k < 2; ++k) {
+                size_t cn = (size_t)(k ? up->res[j].out : up->res[j].in);
+                size_t bytes = cn * 2u * s->in_plane * eb;
+                s->d_cache[j][k] = (float *)lcat_cuda_vae_dev_alloc(bytes);
+                if (!s->d_cache[j][k] ||
+                    !lcat_cuda_vae_memset_zero_dev(s->d_cache[j][k], bytes)) {
+                    vae_fail(error, error_size, "VAE stream dev nhwc cache OOM");
+                    up_dev_close(s);
+                    return 0;
+                }
+            }
+        }
+        return 1;
+    }
+    /* Legacy FP32 NCDHW fallback path (when cuDNN is absent or LCAT_VAE_NHWC=0). */
     s->cur = (float *)lcat_cuda_vae_dev_alloc(
         ping_c * step * s->in_plane * sizeof(float));
     s->nxt = (float *)lcat_cuda_vae_dev_alloc(
         ping_c * step * s->in_plane * sizeof(float));
-    /* A stage's resblocks are not all the stage's input width: up1 goes
-     * 192 -> 384 on its first resblock and stays there, so the norm/silu
-     * scratch must be sized by the widest resblock input, not by up->in.
-     * Sizing it by up->in let the later resblocks write past the buffer and
-     * corrupted whatever cudaMalloc had placed after it. */
     s->hidden = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)in_max * step * s->in_plane * sizeof(float));
-    /* Compact [C,n,H,W] intermediates.  The extended causal-conv buffers
-     * below stride by (2+n) frames per channel, so their tails cannot be
-     * passed directly to norm/silu/cache-update kernels, which all assume
-     * channel stride n*H*W. */
     s->main = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)up->res_out * step * s->in_plane * sizeof(float));
     s->main2 = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)up->res_out * step * s->in_plane * sizeof(float));
-    /* Each causal conv sees [cache(2) | n new frames] channel-major. */
     s->hidden_ext = (float *)lcat_cuda_vae_dev_alloc(
         (size_t)in_max * (2 + step) * s->in_plane * sizeof(float));
     s->main_ext = (float *)lcat_cuda_vae_dev_alloc(
@@ -1118,8 +1192,91 @@ static int up_dev_open(vae_up_dev *s, const vae_up *up, int t, int h, int w,
  * [a, a+n) -> *out_src = compact [up->res_out][n][h*w], also on the device.
  * Split out of up_dev_chunk so the t_up path (M9g) can reuse it: a t_up stage
  * accumulates these chunks into one whole-clip buffer before its Resample. */
+static int up_dev_resblocks_nhwc(vae_up_dev *s, const void *d_in, int n,
+                                 void **out_src, char *error,
+                                 size_t error_size) {
+    const vae_up *up = s->up;
+    const int h = s->h, w = s->w;
+    const size_t in_plane = s->in_plane;
+    const size_t eb = sizeof(uint16_t);
+    int ok = 1;
+
+    if (d_in != (const void *)s->cur) {
+        size_t bytes = (size_t)up->in * (size_t)n * in_plane * eb;
+        if (!lcat_cuda_vae_memcpy_bytes_dev(s->cur, d_in, bytes))
+            return vae_fail(error, error_size, "stream_dev nhwc: chain copy");
+    }
+    void *src = s->cur;
+    void *dstc = s->nxt;
+    uint8_t *ext = (uint8_t *)s->hidden_ext;
+    for (int j = 0; j < VAE_RES_BLOCKS && ok; ++j) {
+        const vae_resblock *rb = &up->res[j];
+        const size_t fb_in = (size_t)rb->in * in_plane * eb;
+        const size_t fb_out = (size_t)rb->out * in_plane * eb;
+        /* Conv a: [cache(2) | silu(norm(src))] -> valid-frame pad_t=0 conv -> main[n]. */
+        if (!lcat_cuda_vae_memcpy_bytes_dev(ext, s->d_cache[j][0], 2u * fb_in)) {
+            vae_fail(error, error_size, "stream_dev nhwc: cache0 build"); ok = 0; break;
+        }
+        DEV_MARK(s, t_copy);
+        if (!lcat_cuda_vae_rms_norm_silu_ndhwc_f16(src, rb->d_g0, rb->in,
+                (size_t)n * in_plane, 1e-12f, ext + 2u * fb_in)) {
+            vae_fail(error, error_size, "stream_dev nhwc: norm0+silu"); ok = 0; break;
+        }
+        DEV_MARK(s, t_ew);
+        if (!lcat_cuda_vae_memcpy_bytes_dev(s->d_cache[j][0],
+                ext + (size_t)n * fb_in, 2u * fb_in)) {
+            vae_fail(error, error_size, "stream_dev nhwc: cache0 update"); ok = 0; break;
+        }
+        DEV_MARK(s, t_copy);
+        if (!lcat_cuda_vae_conv3d_ndhwc_f16(&rb->a.desc, 2 + n, h, w, 0,
+                ext, rb->a.d_weight_f16, rb->a.d_bias, NULL, s->main)) {
+            vae_fail(error, error_size, "stream_dev nhwc: conv a"); ok = 0; break;
+        }
+        DEV_MARK(s, t_conv);
+        /* Conv b: [cache(2) | silu(norm(main))] -> valid-frame pad_t=0 conv + bias + res -> dstc[n]. */
+        if (!lcat_cuda_vae_memcpy_bytes_dev(ext, s->d_cache[j][1], 2u * fb_out)) {
+            vae_fail(error, error_size, "stream_dev nhwc: cache1 build"); ok = 0; break;
+        }
+        DEV_MARK(s, t_copy);
+        if (!lcat_cuda_vae_rms_norm_silu_ndhwc_f16(s->main, rb->d_g1, rb->out,
+                (size_t)n * in_plane, 1e-12f, ext + 2u * fb_out)) {
+            vae_fail(error, error_size, "stream_dev nhwc: norm1+silu"); ok = 0; break;
+        }
+        DEV_MARK(s, t_ew);
+        if (!lcat_cuda_vae_memcpy_bytes_dev(s->d_cache[j][1],
+                ext + (size_t)n * fb_out, 2u * fb_out)) {
+            vae_fail(error, error_size, "stream_dev nhwc: cache1 update"); ok = 0; break;
+        }
+        DEV_MARK(s, t_copy);
+        const void *res_ptr = src;
+        if (rb->has_sc) {
+            if (!lcat_cuda_vae_conv3d_ndhwc_f16(&rb->sc.desc, n, h, w, 0,
+                    src, rb->sc.d_weight_f16, rb->sc.d_bias, NULL, s->sc_buf)) {
+                vae_fail(error, error_size, "stream_dev nhwc: sc conv"); ok = 0; break;
+            }
+            res_ptr = s->sc_buf;
+        }
+        if (!lcat_cuda_vae_conv3d_ndhwc_f16(&rb->b.desc, 2 + n, h, w, 0,
+                ext, rb->b.d_weight_f16, rb->b.d_bias, res_ptr, dstc)) {
+            vae_fail(error, error_size, "stream_dev nhwc: conv b"); ok = 0; break;
+        }
+        DEV_MARK(s, t_conv);
+        void *tmp = src; src = dstc; dstc = tmp;
+    }
+    if (!ok) return 0;
+    *out_src = src;
+    return 1;
+}
+
 static int up_dev_resblocks(vae_up_dev *s, const float *d_in, int n,
                             float **out_src, char *error, size_t error_size) {
+    if (s->nhwc_f16) {
+        void *src_v = NULL;
+        if (!up_dev_resblocks_nhwc(s, d_in, n, &src_v, error, error_size))
+            return 0;
+        *out_src = (float *)src_v;
+        return 1;
+    }
     const vae_up *up = s->up;
     const int h = s->h, w = s->w;
     const size_t in_plane = s->in_plane;
@@ -1242,19 +1399,30 @@ static int up_dev_chunk(vae_up_dev *s, const float *d_in, int n, int a, int t,
      * either one strided download into the host [C,t,H,W] destination or a
      * hand-off of the device buffer to the next stage. */
     if (up->up_flag) {
-        for (int k = 0; k < n && ok; ++k) {
-            if (!lcat_cuda_vae_nearest2x_dev(
-                    src + (size_t)k * in_plane, (size_t)n * in_plane,
-                    s->patch, up->res_out, h, w) ||
-                !lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 1, h2, w2,
-                    s->patch, up->spatial.d_weight, up->spatial.d_bias,
-                    s->patch2) ||
-                !lcat_cuda_vae_frames_copy_dev(s->patch2, s->out_chunk,
-                    up->out, 1, n, 0, k, 1, out_plane)) {
-                vae_fail(error, error_size, "stream_dev: output upsample"); ok = 0; break;
+        if (s->nhwc_f16) {
+            /* Batched n-frame nearest2x + spatial Conv3d in native NDHWC FP16. */
+            if (!lcat_cuda_vae_nearest2x_ndhwc_f16(src, s->patch, n, h, w,
+                                                   up->res_out) ||
+                !lcat_cuda_vae_conv3d_ndhwc_f16(&up->spatial.desc, n, h2, w2, 0,
+                    s->patch, up->spatial.d_weight_f16, up->spatial.d_bias,
+                    NULL, s->out_chunk))
+                return vae_fail(error, error_size,
+                                "stream_dev nhwc: output upsample");
+        } else {
+            for (int k = 0; k < n && ok; ++k) {
+                if (!lcat_cuda_vae_nearest2x_dev(
+                        src + (size_t)k * in_plane, (size_t)n * in_plane,
+                        s->patch, up->res_out, h, w) ||
+                    !lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 1, h2, w2,
+                        s->patch, up->spatial.d_weight, up->spatial.d_bias,
+                        s->patch2) ||
+                    !lcat_cuda_vae_frames_copy_dev(s->patch2, s->out_chunk,
+                        up->out, 1, n, 0, k, 1, out_plane)) {
+                    vae_fail(error, error_size, "stream_dev: output upsample"); ok = 0; break;
+                }
             }
+            if (!ok) return 0;
         }
-        if (!ok) return 0;
         /* The per-frame upsample is conv work, not transfer: keeping it in the
          * io bucket hid 96 single-frame 3x3 GEMMs behind the download time. */
         DEV_MARK(s, t_conv);
@@ -1264,6 +1432,15 @@ static int up_dev_chunk(vae_up_dev *s, const float *d_in, int n, int a, int t,
         if (sink) {
             if (!sink(sink_ctx, chunk, n, a, t, h2, w2))
                 return vae_fail(error, error_size, "stream_dev: sink");
+        } else if (s->nhwc_f16) {
+            size_t elems = (size_t)up->out * (size_t)n * out_plane;
+            if (!up_dev_ensure_f32_stage(s, elems) ||
+                !lcat_cuda_vae_ndhwc_f16_to_ncdhw(chunk, s->f32_stage,
+                                                  up->out, n, out_plane) ||
+                !lcat_cuda_vae_download_frames_strided(s->f32_stage, s->dst,
+                    up->out, t, a, n, out_plane))
+                return vae_fail(error, error_size,
+                                "stream_dev nhwc: output download");
         } else if (!lcat_cuda_vae_download_frames_strided(chunk, s->dst,
                        up->out, t, a, n, out_plane)) {
             return vae_fail(error, error_size, "stream_dev: output download");
@@ -1314,34 +1491,38 @@ static size_t tup_budget_bytes(void) {
     return (size_t)mb * 1024u * 1024u;
 }
 
-static int tup_alloc(vae_up_dev *s, int t, int h, int w, char *error,
-                     size_t error_size) {
+static int tup_alloc(vae_up_dev *s, int t, int h, int w, int max_nb,
+                     char *error, size_t error_size) {
     const vae_up *up = s->up;
     const size_t in_plane = (size_t)h * w;
     const size_t out_plane = s->out_plane;
+    const size_t eb = s->nhwc_f16 ? sizeof(uint16_t) : sizeof(float);
     /* Output frames per batch, sized so the nearest2x staging buffer stays
      * near 1.2 GB (it holds 2*nb frames of res_out channels). */
     int nb = 8;
-    const size_t per_frame = (size_t)up->res_out * out_plane * sizeof(float);
+    const size_t per_frame = (size_t)up->res_out * out_plane * eb;
     if (per_frame) {
         size_t m = ((size_t)1200 * 1024u * 1024u) / (per_frame * 2);
         if (m < 1) m = 1;
         if (m > 16) m = 16;
         nb = (int)m;
     }
+    if (max_nb > 0 && nb > max_nb) nb = max_nb;
     if (nb > t - 1) nb = t - 1;
     if (nb < 1) nb = 1;
     s->tup_nb = nb;
     s->d_whole = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->res_out * t * in_plane * sizeof(float));
+        (size_t)up->res_out * (size_t)t * in_plane * eb);
     s->d_tc_in = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->res_out * (nb + 2) * in_plane * sizeof(float));
+        (size_t)up->res_out * (size_t)(nb + 2) * in_plane * eb);
+    /* Native NDHWC FP16 runs time_conv with pad_t=0 and produces nb valid frames. */
     s->d_tc_out = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)2 * up->res_out * (nb + 2) * in_plane * sizeof(float));
+        (size_t)2 * (size_t)up->res_out * (size_t)(s->nhwc_f16 ? nb : nb + 2) *
+        in_plane * eb);
     s->d_n2x = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->res_out * 2 * nb * out_plane * sizeof(float));
+        (size_t)up->res_out * (size_t)(2 * nb) * out_plane * eb);
     s->d_sp_out = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)up->out * 2 * nb * out_plane * sizeof(float));
+        (size_t)up->out * (size_t)(2 * nb) * out_plane * eb);
     if (!s->d_whole || !s->d_tc_in || !s->d_tc_out || !s->d_n2x ||
         !s->d_sp_out) {
         vae_fail(error, error_size, "VAE stream dev t_up scratch OOM");
@@ -1356,6 +1537,14 @@ static int tup_emit(vae_up_dev *s, const float *d_frames, int nf, int a_out,
     if (sink) {
         if (!sink(sink_ctx, d_frames, nf, a_out, t_main, h2, w2))
             return vae_fail(error, error_size, "stream_dev: t_up sink");
+    } else if (s->nhwc_f16) {
+        size_t elems = (size_t)s->up->out * (size_t)nf * s->out_plane;
+        if (!up_dev_ensure_f32_stage(s, elems) ||
+            !lcat_cuda_vae_ndhwc_f16_to_ncdhw(d_frames, s->f32_stage,
+                                              s->up->out, nf, s->out_plane) ||
+            !lcat_cuda_vae_download_frames_strided(s->f32_stage, s->dst,
+                s->up->out, t_main, a_out, nf, s->out_plane))
+            return vae_fail(error, error_size, "stream_dev nhwc: t_up download");
     } else if (!lcat_cuda_vae_download_frames_strided(d_frames, s->dst,
                    s->up->out, t_main, a_out, nf, s->out_plane)) {
         return vae_fail(error, error_size, "stream_dev: t_up download");
@@ -1383,7 +1572,14 @@ static int upblock_run_stream_dev_tup(const vae_up *up, const float *act,
     vae_up_dev s;
     if (!up_dev_open(&s, up, t, h, w, step, sink == NULL, error, error_size))
         return 0;
-    if (!tup_alloc(&s, t, h, w, error, error_size)) {
+    /* When feeding a downstream streaming sink, 2*nb frames must fit within the
+     * sink's step budget (frame 0 emits 1 <= step; batches emit 2*nc <= step). */
+    int max_nb = sink ? (step / 2) : 0;
+    if (sink && max_nb < 1) {
+        up_dev_close(&s);
+        return 0;
+    }
+    if (!tup_alloc(&s, t, h, w, max_nb, error, error_size)) {
         up_dev_close(&s);
         return 0;
     }
@@ -1393,8 +1589,18 @@ static int upblock_run_stream_dev_tup(const vae_up *up, const float *act,
     for (int a = 0; a < t && ok; a += step) {
         int n = a + step < t ? step : t - a;
         float *src = NULL;
-        if (!lcat_cuda_vae_upload_frames_strided(act, s.cur, up->in, t, a, n,
-                                                 s.in_plane)) {
+        if (s.nhwc_f16) {
+            size_t in_elems = (size_t)up->in * (size_t)n * s.in_plane;
+            if (!up_dev_ensure_f32_stage(&s, in_elems) ||
+                !lcat_cuda_vae_upload_frames_strided(act, s.f32_stage, up->in,
+                                                     t, a, n, s.in_plane) ||
+                !lcat_cuda_vae_ncdhw_to_ndhwc_f16(s.f32_stage, s.cur,
+                                                  up->in, n, s.in_plane)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up chunk upload");
+                ok = 0; break;
+            }
+        } else if (!lcat_cuda_vae_upload_frames_strided(act, s.cur, up->in,
+                                                        t, a, n, s.in_plane)) {
             vae_fail(error, error_size, "stream_dev: t_up chunk upload");
             ok = 0; break;
         }
@@ -1402,8 +1608,16 @@ static int upblock_run_stream_dev_tup(const vae_up *up, const float *act,
         if (!up_dev_resblocks(&s, s.cur, n, &src, error, error_size)) {
             ok = 0; break;
         }
-        if (!lcat_cuda_vae_frames_copy_dev(src, s.d_whole, up->res_out, n, t,
-                                           0, a, n, in_plane)) {
+        if (s.nhwc_f16) {
+            const size_t fb = (size_t)up->res_out * in_plane * sizeof(uint16_t);
+            if (!lcat_cuda_vae_memcpy_bytes_dev(
+                    (uint8_t *)s.d_whole + (size_t)a * fb, src,
+                    (size_t)n * fb)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up accumulate");
+                ok = 0; break;
+            }
+        } else if (!lcat_cuda_vae_frames_copy_dev(src, s.d_whole, up->res_out,
+                                                  n, t, 0, a, n, in_plane)) {
             vae_fail(error, error_size, "stream_dev: t_up accumulate");
             ok = 0; break;
         }
@@ -1412,13 +1626,24 @@ static int upblock_run_stream_dev_tup(const vae_up *up, const float *act,
 
     /* Phase B, output frame 0: straight upsample of resblock frame 0. */
     if (ok) {
-        if (!lcat_cuda_vae_nearest2x_dev(s.d_whole, (size_t)t * in_plane,
-                                         s.d_n2x, up->res_out, h, w) ||
-            !lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 1, h2, w2,
-                s.d_n2x, up->spatial.d_weight, up->spatial.d_bias,
-                s.d_sp_out)) {
-            vae_fail(error, error_size, "stream_dev: t_up frame0");
-            ok = 0;
+        if (s.nhwc_f16) {
+            if (!lcat_cuda_vae_nearest2x_ndhwc_f16(s.d_whole, s.d_n2x,
+                                                   1, h, w, up->res_out) ||
+                !lcat_cuda_vae_conv3d_ndhwc_f16(&up->spatial.desc, 1, h2, w2, 0,
+                    s.d_n2x, up->spatial.d_weight_f16, up->spatial.d_bias,
+                    NULL, s.d_sp_out)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up frame0");
+                ok = 0;
+            }
+        } else {
+            if (!lcat_cuda_vae_nearest2x_dev(s.d_whole, (size_t)t * in_plane,
+                                             s.d_n2x, up->res_out, h, w) ||
+                !lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 1, h2, w2,
+                    s.d_n2x, up->spatial.d_weight, up->spatial.d_bias,
+                    s.d_sp_out)) {
+                vae_fail(error, error_size, "stream_dev: t_up frame0");
+                ok = 0;
+            }
         }
         DEV_MARK(&s, t_conv);
         if (ok) {
@@ -1434,61 +1659,86 @@ static int upblock_run_stream_dev_tup(const vae_up *up, const float *act,
         const int nc = t - 1 - c < nb ? t - 1 - c : nb;
         const int need = nc + 2;
         const int src0 = c - 1;
-        /* The time conv only sees frames [1, t) of the clip: the host path
-         * copies act[1..t) into slice and zero-pads 2 frames at the front, so
-         * whole[0] never enters it.  P is that padded view -- P[0] = 0,
-         * P[i] = whole[i] for i >= 1 -- and a batch of y frames [c, c+nc)
-         * needs P[c-1 .. c+nc+1).  Copying from lo = max(src0, 1) is what
-         * zeroes both P[-1] and P[0]. */
         const int lo = src0 < 1 ? 1 : src0;
         const int hi = src0 + need > t ? t : src0 + need;
-        /* Everything outside the copied window stays zero, which is exactly
-         * the padding the host path gets from slice's zero front. */
-        if (!lcat_cuda_vae_zero_dev(s.d_tc_in,
-                                    (size_t)up->res_out * need * in_plane)) {
-            vae_fail(error, error_size, "stream_dev: t_up tconv clear");
-            ok = 0; break;
-        }
-        if (hi > lo &&
-            !lcat_cuda_vae_frames_copy_dev(s.d_whole, s.d_tc_in, up->res_out,
-                t, need, lo, lo - src0, hi - lo, in_plane)) {
-            vae_fail(error, error_size, "stream_dev: t_up tconv input");
-            ok = 0; break;
-        }
-        DEV_MARK(&s, t_copy);
-        if (!lcat_cuda_vae_conv3d_dev(&up->time_conv.desc, need, h, w,
-                s.d_tc_in, up->time_conv.d_weight, up->time_conv.d_bias,
-                s.d_tc_out)) {
-            vae_fail(error, error_size, "stream_dev: t_up tconv");
-            ok = 0; break;
-        }
-        DEV_MARK(&s, t_conv);
-        /* Sub-frame jj -> half b = jj&1, y index k = jj>>1, whose conv output
-         * sits at frame 2+k of that half. */
-        for (int jj = 0; jj < 2 * nc && ok; ++jj) {
-            const int k = jj >> 1, b = jj & 1;
-            /* Channel-major: the batched spatial conv below reads
-             * [C][2*nc][plane], so frame jj goes to channel c's slot jj. */
-            if (!lcat_cuda_vae_nearest2x_dev_strided(
-                    s.d_tc_out + ((size_t)b * up->res_out * need + 2 + k) *
-                                 in_plane,
-                    (size_t)need * in_plane,
-                    s.d_n2x + (size_t)jj * out_plane,
-                    (size_t)(2 * nc) * out_plane,
-                    up->res_out, h, w)) {
-                vae_fail(error, error_size, "stream_dev: t_up nearest2x");
-                ok = 0;
+        if (s.nhwc_f16) {
+            const size_t fb = (size_t)up->res_out * in_plane * sizeof(uint16_t);
+            if (!lcat_cuda_vae_memset_zero_dev(s.d_tc_in, (size_t)need * fb)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up tconv clear");
+                ok = 0; break;
             }
+            if (hi > lo &&
+                !lcat_cuda_vae_memcpy_bytes_dev(
+                    (uint8_t *)s.d_tc_in + (size_t)(lo - src0) * fb,
+                    (const uint8_t *)s.d_whole + (size_t)lo * fb,
+                    (size_t)(hi - lo) * fb)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up tconv input");
+                ok = 0; break;
+            }
+            DEV_MARK(&s, t_copy);
+            if (!lcat_cuda_vae_conv3d_ndhwc_f16(&up->time_conv.desc, need, h, w,
+                    0, s.d_tc_in, up->time_conv.d_weight_f16,
+                    up->time_conv.d_bias, NULL, s.d_tc_out)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up tconv");
+                ok = 0; break;
+            }
+            DEV_MARK(&s, t_conv);
+            if (!lcat_cuda_vae_time_deinterleave_n2x_ndhwc_f16(
+                    s.d_tc_out, s.d_n2x, nc, h, w, up->res_out)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up deinterleave");
+                ok = 0; break;
+            }
+            DEV_MARK(&s, t_ew);
+            if (!lcat_cuda_vae_conv3d_ndhwc_f16(&up->spatial.desc, 2 * nc,
+                    h2, w2, 0, s.d_n2x, up->spatial.d_weight_f16,
+                    up->spatial.d_bias, NULL, s.d_sp_out)) {
+                vae_fail(error, error_size, "stream_dev nhwc: t_up spatial");
+                ok = 0; break;
+            }
+            DEV_MARK(&s, t_conv);
+        } else {
+            if (!lcat_cuda_vae_zero_dev(s.d_tc_in,
+                                        (size_t)up->res_out * need * in_plane)) {
+                vae_fail(error, error_size, "stream_dev: t_up tconv clear");
+                ok = 0; break;
+            }
+            if (hi > lo &&
+                !lcat_cuda_vae_frames_copy_dev(s.d_whole, s.d_tc_in, up->res_out,
+                    t, need, lo, lo - src0, hi - lo, in_plane)) {
+                vae_fail(error, error_size, "stream_dev: t_up tconv input");
+                ok = 0; break;
+            }
+            DEV_MARK(&s, t_copy);
+            if (!lcat_cuda_vae_conv3d_dev(&up->time_conv.desc, need, h, w,
+                    s.d_tc_in, up->time_conv.d_weight, up->time_conv.d_bias,
+                    s.d_tc_out)) {
+                vae_fail(error, error_size, "stream_dev: t_up tconv");
+                ok = 0; break;
+            }
+            DEV_MARK(&s, t_conv);
+            for (int jj = 0; jj < 2 * nc && ok; ++jj) {
+                const int k = jj >> 1, b = jj & 1;
+                if (!lcat_cuda_vae_nearest2x_dev_strided(
+                        s.d_tc_out + ((size_t)b * up->res_out * need + 2 + k) *
+                                     in_plane,
+                        (size_t)need * in_plane,
+                        s.d_n2x + (size_t)jj * out_plane,
+                        (size_t)(2 * nc) * out_plane,
+                        up->res_out, h, w)) {
+                    vae_fail(error, error_size, "stream_dev: t_up nearest2x");
+                    ok = 0;
+                }
+            }
+            if (!ok) break;
+            DEV_MARK(&s, t_ew);
+            if (!lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 2 * nc, h2, w2,
+                    s.d_n2x, up->spatial.d_weight, up->spatial.d_bias,
+                    s.d_sp_out)) {
+                vae_fail(error, error_size, "stream_dev: t_up spatial");
+                ok = 0; break;
+            }
+            DEV_MARK(&s, t_conv);
         }
-        if (!ok) break;
-        DEV_MARK(&s, t_ew);
-        if (!lcat_cuda_vae_conv3d_dev(&up->spatial.desc, 2 * nc, h2, w2,
-                s.d_n2x, up->spatial.d_weight, up->spatial.d_bias,
-                s.d_sp_out)) {
-            vae_fail(error, error_size, "stream_dev: t_up spatial");
-            ok = 0; break;
-        }
-        DEV_MARK(&s, t_conv);
         if (!tup_emit(&s, s.d_sp_out, 2 * nc, 2 * c + 1, t_main, h2, w2,
                       sink, sink_ctx, error, error_size)) {
             ok = 0; break;
@@ -1530,8 +1780,19 @@ static int upblock_run_stream_dev(const vae_up *up, const float *act,
     for (int a = 0; a < t && ok; a += step) {
         int n = a + step < t ? step : t - a;
         /* cur = act[a .. a+n), gathered straight from the host tensor. */
-        if (!lcat_cuda_vae_upload_frames_strided(act, s.cur, up->in, t, a, n,
-                                                 s.in_plane)) {
+        if (s.nhwc_f16) {
+            size_t in_elems = (size_t)up->in * (size_t)n * s.in_plane;
+            if (!up_dev_ensure_f32_stage(&s, in_elems) ||
+                !lcat_cuda_vae_upload_frames_strided(act, s.f32_stage, up->in,
+                                                     t, a, n, s.in_plane) ||
+                !lcat_cuda_vae_ncdhw_to_ndhwc_f16(s.f32_stage, s.cur,
+                                                  up->in, n, s.in_plane)) {
+                vae_fail(error, error_size, "stream_dev nhwc: chunk upload");
+                ok = 0;
+                break;
+            }
+        } else if (!lcat_cuda_vae_upload_frames_strided(act, s.cur, up->in, t,
+                                                        a, n, s.in_plane)) {
             vae_fail(error, error_size, "stream_dev: chunk upload");
             ok = 0;
             break;
@@ -1699,6 +1960,7 @@ next:
 typedef struct {
     const lcat_wan21_vae_decoder *d;
     int h, w;
+    int nhwc_f16;
     size_t plane;
     float *normed, *ext, *rgb_ext, *rgb_tail, *cache;
     float *out;          /* host RGB [3][t][plane] */
@@ -1726,8 +1988,27 @@ static int head_dev_open(vae_head_dev *s, const lcat_wan21_vae_decoder *d,
     s->h = h;
     s->w = w;
     s->t = t;
+    s->nhwc_f16 = g_vae_nhwc_f16 && d->head.d_weight_f16 != NULL;
     s->plane = (size_t)h * w;
     s->out = out;
+    if (s->nhwc_f16) {
+        const size_t eb = sizeof(uint16_t);
+        const size_t cache_bytes = (size_t)96 * 2u * s->plane * eb;
+        s->ext = (float *)lcat_cuda_vae_dev_alloc(
+            (size_t)96 * (size_t)(2 + step) * s->plane * eb);
+        s->rgb_ext = (float *)lcat_cuda_vae_dev_alloc(
+            (size_t)3 * (size_t)step * s->plane * eb);
+        s->rgb_tail = (float *)lcat_cuda_vae_dev_alloc(
+            (size_t)3 * (size_t)step * s->plane * sizeof(float));
+        s->cache = (float *)lcat_cuda_vae_dev_alloc(cache_bytes);
+        if (!s->ext || !s->rgb_ext || !s->rgb_tail || !s->cache ||
+            !lcat_cuda_vae_memset_zero_dev(s->cache, cache_bytes)) {
+            vae_fail(error, error_size, "vae_decode head dev nhwc OOM");
+            head_dev_close(s);
+            return 0;
+        }
+        return 1;
+    }
     const size_t cur_elems = (size_t)96 * step * s->plane;
     s->normed = (float *)lcat_cuda_vae_dev_alloc(cur_elems * sizeof(float));
     s->ext = (float *)lcat_cuda_vae_dev_alloc(
@@ -1747,14 +2028,30 @@ static int head_dev_open(vae_head_dev *s, const lcat_wan21_vae_decoder *d,
     return 1;
 }
 
-/* d_in is [96][n][plane] on the device for the global frames [a, a+n). */
+/* d_in is [96][n][plane] (or [n][h][w][96] FP16 when nhwc_f16) on device. */
 static int head_dev_chunk(vae_head_dev *s, const float *d_in, int n, int a,
                           int t, int h, int w) {
     const lcat_wan21_vae_decoder *d = s->d;
     const size_t plane = s->plane;
+    if (h != s->h || w != s->w) return 0;
+    if (s->nhwc_f16) {
+        const size_t fb = (size_t)96 * plane * sizeof(uint16_t);
+        uint8_t *ext = (uint8_t *)s->ext;
+        return
+            lcat_cuda_vae_memcpy_bytes_dev(ext, s->cache, 2u * fb) &&
+            lcat_cuda_vae_rms_norm_silu_ndhwc_f16(d_in, d->d_head_gamma, 96,
+                (size_t)n * plane, 1e-12f, ext + 2u * fb) &&
+            lcat_cuda_vae_memcpy_bytes_dev(s->cache, ext + (size_t)n * fb,
+                2u * fb) &&
+            lcat_cuda_vae_conv3d_ndhwc_f16(&d->head.desc, 2 + n, h, w, 0,
+                ext, d->head.d_weight_f16, d->head.d_bias, NULL, s->rgb_ext) &&
+            lcat_cuda_vae_ndhwc_f16_to_ncdhw(s->rgb_ext, s->rgb_tail,
+                3, n, plane) &&
+            lcat_cuda_vae_download_frames_strided(s->rgb_tail, s->out,
+                3, t, a, n, plane);
+    }
     const int keep = n < 2 ? n : 2;
     const int skip = n - keep;
-    if (h != s->h || w != s->w) return 0;
     return
         lcat_cuda_vae_rms_norm_dev(d_in, d->d_head_gamma, 96, n, h, w,
                                    1e-12f, s->normed) &&
@@ -1780,17 +2077,29 @@ static int head_run_stream_dev(const lcat_wan21_vae_decoder *d,
     if (!head_dev_open(&s, d, t, h, w, out, error, error_size)) return 0;
     const int step = g_vae_stream_step;
     float *cur = (float *)lcat_cuda_vae_dev_alloc(
-        (size_t)96 * step * s.plane * sizeof(float));
-    int ok = cur != NULL;
+        (size_t)96 * (size_t)step * s.plane * sizeof(float));
+    void *cur_f16 = s.nhwc_f16 ? lcat_cuda_vae_dev_alloc(
+        (size_t)96 * (size_t)step * s.plane * sizeof(uint16_t)) : NULL;
+    int ok = cur != NULL && (!s.nhwc_f16 || cur_f16 != NULL);
     for (int a = 0; a < t && ok; a += step) {
         int n = a + step < t ? step : t - a;
         if (!lcat_cuda_vae_upload_frames_strided(act, cur, 96, t, a, n,
-                                                 s.plane) ||
-            !head_dev_chunk(&s, cur, n, a, t, h, w)) {
+                                                 s.plane)) {
+            vae_fail(error, error_size, "vae_decode head dev upload");
+            ok = 0;
+        } else if (s.nhwc_f16) {
+            if (!lcat_cuda_vae_ncdhw_to_ndhwc_f16(cur, cur_f16, 96, n,
+                                                  s.plane) ||
+                !head_dev_chunk(&s, (const float *)cur_f16, n, a, t, h, w)) {
+                vae_fail(error, error_size, "vae_decode head dev nhwc chunk");
+                ok = 0;
+            }
+        } else if (!head_dev_chunk(&s, cur, n, a, t, h, w)) {
             vae_fail(error, error_size, "vae_decode head dev chunk");
             ok = 0;
         }
     }
+    lcat_cuda_vae_dev_free(cur_f16);
     lcat_cuda_vae_dev_free(cur);
     head_dev_close(&s);
     return ok;
@@ -1990,6 +2299,81 @@ static int head_run_chunked(const lcat_wan21_vae_decoder *d, const float *act,
     return ok;
 }
 
+/* C-2: run conv2 -> conv1 -> middle[0] -> attn -> middle[1] entirely on GPU
+ * using the already-resident weights, avoiding ~10 host<->GPU bounces and CPU
+ * silu/add (~2.0 s saved per 93-frame 480x832 decode). */
+static float *mid_stem_dev(const lcat_wan21_vae_decoder *d,
+                           const float *scaled_z, int frames, int height,
+                           int width, double *prof) {
+    if (!g_vae_gpu || !g_vae_stream_dev || !d->conv2.d_weight ||
+        !d->conv1.d_weight || !d->middle[0].a.d_weight ||
+        !d->attn.qkv.d_weight || !d->middle[1].a.d_weight)
+        return NULL;
+    const size_t plane = (size_t)frames * (size_t)height * (size_t)width;
+    const size_t n16 = (size_t)LCAT_VAE_Z_DIM * plane;
+    const size_t n384 = (size_t)384 * plane;
+    const size_t nqkv = (size_t)1152 * plane;
+
+    float *d_a = (float *)lcat_cuda_vae_dev_alloc(n16 * sizeof(float));
+    float *d_b = (float *)lcat_cuda_vae_dev_alloc(n16 * sizeof(float));
+    float *d_x = (float *)lcat_cuda_vae_dev_alloc(n384 * sizeof(float));
+    float *d_y = (float *)lcat_cuda_vae_dev_alloc(n384 * sizeof(float));
+    float *d_tmp = (float *)lcat_cuda_vae_dev_alloc(n384 * sizeof(float));
+    float *d_qkv = (float *)lcat_cuda_vae_dev_alloc(nqkv * sizeof(float));
+    float *host_out = (float *)malloc(n384 * sizeof(float));
+    int ok = d_a && d_b && d_x && d_y && d_tmp && d_qkv && host_out;
+    if (ok) ok = lcat_cuda_vae_upload(scaled_z, n16 * sizeof(float), d_a);
+    if (ok) {
+        ok = lcat_cuda_vae_conv3d_dev(&d->conv2.desc, frames, height, width,
+                                      d_a, d->conv2.d_weight, d->conv2.d_bias, d_b);
+        vae_prof_mark("conv2", prof);
+    }
+    if (ok) {
+        ok = lcat_cuda_vae_conv3d_dev(&d->conv1.desc, frames, height, width,
+                                      d_b, d->conv1.d_weight, d->conv1.d_bias, d_x);
+        vae_prof_mark("conv1", prof);
+    }
+    for (int i = 0; ok && i < 2; ++i) {
+        const vae_resblock *rb = &d->middle[i];
+        ok = lcat_cuda_vae_rms_norm_dev(d_x, rb->d_g0, 384, frames, height,
+                                        width, 1e-12f, d_tmp) &&
+             lcat_cuda_vae_silu_dev(d_tmp, n384) &&
+             lcat_cuda_vae_conv3d_dev(&rb->a.desc, frames, height, width,
+                                      d_tmp, rb->a.d_weight, rb->a.d_bias, d_y) &&
+             lcat_cuda_vae_rms_norm_dev(d_y, rb->d_g1, 384, frames, height,
+                                        width, 1e-12f, d_tmp) &&
+             lcat_cuda_vae_silu_dev(d_tmp, n384) &&
+             lcat_cuda_vae_conv3d_dev(&rb->b.desc, frames, height, width,
+                                      d_tmp, rb->b.d_weight, rb->b.d_bias, d_y) &&
+             lcat_cuda_vae_add_dev(d_y, d_x, n384);
+        { float *sw = d_x; d_x = d_y; d_y = sw; }
+        vae_prof_mark(i == 0 ? "mid0" : "mid2", prof);
+        if (ok && i == 0) {
+            ok = lcat_cuda_vae_rms_norm_dev(d_x, d->attn.d_g0, 384, frames,
+                                            height, width, 1e-12f, d_y) &&
+                 lcat_cuda_vae_conv3d_dev(&d->attn.qkv.desc, frames, height,
+                                          width, d_y, d->attn.qkv.d_weight,
+                                          d->attn.qkv.d_bias, d_qkv) &&
+                 lcat_cuda_vae_attention_dev(d_qkv, 384, frames,
+                                             height * width, d_y) &&
+                 lcat_cuda_vae_conv3d_dev(&d->attn.proj.desc, frames, height,
+                                          width, d_y, d->attn.proj.d_weight,
+                                          d->attn.proj.d_bias, d_tmp) &&
+                 lcat_cuda_vae_add_dev(d_x, d_tmp, n384);
+            vae_prof_mark("attn", prof);
+        }
+    }
+    if (ok) ok = lcat_cuda_vae_download(d_x, host_out, n384 * sizeof(float));
+    lcat_cuda_vae_dev_free(d_qkv);
+    lcat_cuda_vae_dev_free(d_tmp);
+    lcat_cuda_vae_dev_free(d_y);
+    lcat_cuda_vae_dev_free(d_x);
+    lcat_cuda_vae_dev_free(d_b);
+    lcat_cuda_vae_dev_free(d_a);
+    if (!ok) { free(host_out); return NULL; }
+    return host_out;
+}
+
 int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
                           const float *z, int frames, int height, int width,
                           float *out, char *error, size_t error_size) {
@@ -2011,8 +2395,18 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
 
     dump_stage(dump, "00_scaled", act, LCAT_VAE_Z_DIM * plane);
     vae_prof_mark("scale", &prof);
-    float *next = (float *)malloc(LCAT_VAE_Z_DIM * plane * sizeof(float));
-    int ok = next != NULL;
+    float *next = NULL;
+    int ok = 1;
+    if (!dump || !*dump) {
+        float *mid_out = mid_stem_dev(d, act, frames, height, width, &prof);
+        if (mid_out) {
+            free(act);
+            act = mid_out;
+            goto after_middle;
+        }
+    }
+    next = (float *)malloc(LCAT_VAE_Z_DIM * plane * sizeof(float));
+    ok = next != NULL;
     if (ok) {
         ok = conv_run(&d->conv2, act, frames, height, width, next,
                       error, error_size);
@@ -2047,6 +2441,7 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
             vae_prof_mark("attn", &prof);
         }
     }
+after_middle:
 
     int t = frames, h = height, w = width;
     int fused_head = 0;
@@ -2061,10 +2456,68 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
          * used -- not on upblock_run_stream, which would silently switch it
          * to a whole-clip run and change the numerics. */
         int host_stream_stage = stream_stage && !d->ups[i].t_up;
+        /* C-2: chain up1 -> up2 -> up3 -> head entirely in native NDHWC FP16
+         * on device. Eliminates the 7.1 GB [192,93,240,416] host download +
+         * re-upload between up1 and up2 (~5.8 s saved per 93-frame decode). */
+        if (ok && stream_stage && g_vae_stream_dev && g_vae_gpu &&
+            g_vae_nhwc_f16 && g_vae_chain_up23 && g_vae_stream_up_stage < 0 &&
+            g_vae_stream_step >= 2 && (!dump || !*dump) && t >= 2 &&
+            i == VAE_UP_BLOCKS - 3 && d->ups[i].t_up &&
+            !d->ups[i + 1].t_up && !d->ups[i + 2].up_flag &&
+            !d->ups[i + 2].t_up) {
+            int t1 = 2 * t - 1;
+            int h2 = d->ups[i].up_flag ? 2 * h : h;
+            int w2 = d->ups[i].up_flag ? 2 * w : w;
+            int h3 = d->ups[i + 1].up_flag ? 2 * h2 : h2;
+            int w3 = d->ups[i + 1].up_flag ? 2 * w2 : w2;
+            float *ho = (float *)malloc((size_t)3 * t1 * h3 * w3 * sizeof(float));
+            vae_head_dev hs;
+            vae_up_dev s2, s3;
+            memset(&hs, 0, sizeof(hs));
+            memset(&s2, 0, sizeof(s2));
+            memset(&s3, 0, sizeof(s3));
+            int head_open = 0, up2_open = 0, up3_open = 0, chained = 0;
+            if (ho && head_dev_open(&hs, d, t1, h3, w3, ho, error, error_size)) {
+                head_open = 1;
+                if (up_dev_open(&s3, &d->ups[i + 2], t1, h3, w3,
+                                g_vae_stream_step, 0, error, error_size)) {
+                    up3_open = 1;
+                    if (up_dev_open(&s2, &d->ups[i + 1], t1, h2, w2,
+                                    g_vae_stream_step, 0, error, error_size)) {
+                        up2_open = 1;
+                        head_chain_ctx hc;
+                        hc.head = &hs; hc.error = error; hc.error_size = error_size;
+                        up23_chain_ctx c23;
+                        c23.next = &s3; c23.next_sink = head_chain_sink;
+                        c23.next_ctx = &hc; c23.error = error;
+                        c23.error_size = error_size; c23.ok = 1;
+                        up23_chain_ctx c12;
+                        c12.next = &s2; c12.next_sink = up23_chain_sink;
+                        c12.next_ctx = &c23; c12.error = error;
+                        c12.error_size = error_size; c12.ok = 1;
+                        if (upblock_run_stream_dev(&d->ups[i], act, t, h, w,
+                                                   g_vae_stream_step,
+                                                   up23_chain_sink, &c12, NULL,
+                                                   error, error_size) &&
+                            c12.ok && c23.ok) {
+                            fused_head = 1;
+                            head_out = ho; ho = NULL;
+                            t = t1; h = h3; w = w3;
+                            chained = 1;
+                        }
+                    }
+                }
+            }
+            if (up2_open) up_dev_close(&s2);
+            if (up3_open) up_dev_close(&s3);
+            if (head_open) head_dev_close(&hs);
+            free(ho);
+            if (!chained && error && error_size) error[0] = 0;
+        }
         /* M9o: chain up2 -> up3 -> head entirely on device.  up2 emits a
          * 14.3 GB [96,93,480,832] activation; materialising that in pageable
          * host RAM only to upload it again was 111 s of the two decodes. */
-        if (ok && stream_stage && g_vae_stream_dev && g_vae_gpu &&
+        if (ok && !fused_head && stream_stage && g_vae_stream_dev && g_vae_gpu &&
             g_vae_chain_up23 && i == VAE_UP_BLOCKS - 2 &&
             !d->ups[i + 1].up_flag && !d->ups[i + 1].t_up) {
             int h2 = d->ups[i].up_flag ? 2 * h : h;

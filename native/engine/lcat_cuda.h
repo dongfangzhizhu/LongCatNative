@@ -481,6 +481,35 @@ int   lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
                                     int channels, int src_frames, int dst_frames,
                                     int src_off, int dst_off, int n,
                                     size_t plane);
+/* C-2 native NDHWC FP16 VAE streaming primitives (zero per-layer transpose,
+ * valid-frame pad_t=0 causal conv, fused RMSNorm+SiLU and bias+residual). */
+int   lcat_cuda_vae_nhwc_f16_available(void);
+int   lcat_cuda_vae_filter_to_kdhwc_f16(const float *d_w, void *d_w_f16,
+                                        int c_out, int c_in, int kvol);
+int   lcat_cuda_vae_ncdhw_to_ndhwc_f16(const float *d_src, void *d_dst,
+                                       int c, int t, size_t plane);
+int   lcat_cuda_vae_ndhwc_f16_to_ncdhw(const void *d_src, float *d_dst,
+                                       int c, int t, size_t plane);
+int   lcat_cuda_vae_conv3d_ndhwc_f16(const lcat_conv3d_desc *desc,
+                                     int in_t, int in_h, int in_w, int pad_t,
+                                     const void *d_x_f16,
+                                     const void *d_w_kdhwc_f16,
+                                     const float *d_b_f32,
+                                     const void *d_res_f16,
+                                     void *d_out_f16);
+int   lcat_cuda_vae_rms_norm_silu_ndhwc_f16(const void *d_x_f16,
+                                            const float *d_gamma_f32,
+                                            int channels, size_t n_pix,
+                                            float eps, void *d_out_f16);
+int   lcat_cuda_vae_nearest2x_ndhwc_f16(const void *d_src_f16, void *d_dst_f16,
+                                        int t, int h, int w, int c);
+int   lcat_cuda_vae_time_deinterleave_n2x_ndhwc_f16(const void *d_tc_out_f16,
+                                                    void *d_n2x_f16,
+                                                    int nc, int h, int w,
+                                                    int res_out);
+int   lcat_cuda_vae_memcpy_bytes_dev(void *d_dst, const void *d_src,
+                                     size_t bytes);
+int   lcat_cuda_vae_memset_zero_dev(void *d_dst, size_t bytes);
 
 #ifdef __cplusplus
 }

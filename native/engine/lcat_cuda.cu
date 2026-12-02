@@ -4048,6 +4048,459 @@ static int vae_conv3d_cudnn_dev(const lcat_conv3d_desc *desc,
     return set_cuda_error("cudnn conv3d", cudaGetLastError());
 }
 
+/* ------------------------------------------------------------------------ */
+/* C-2: Native NDHWC FP16 VAE streaming kernels & cuDNN 9 direct wrapper     */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_vae_ndhwc_bias_res_f16_h2_kernel(
+    __half2 *__restrict__ out, const float *__restrict__ bias,
+    const __half2 *__restrict__ res, int hC, size_t total_h2) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total_h2;
+         i += (size_t)gridDim.x * blockDim.x) {
+        int hc = (int)(i % (size_t)hC);
+        float2 v = __half22float2(out[i]);
+        if (bias) {
+            v.x += __ldg(bias + (hc << 1));
+            v.y += __ldg(bias + (hc << 1) + 1);
+        }
+        if (res) {
+            float2 r = __half22float2(res[i]);
+            v.x += r.x;
+            v.y += r.y;
+        }
+        out[i] = __floats2half2_rn(v.x, v.y);
+    }
+}
+
+__global__ void lcat_vae_ndhwc_bias_res_f16_scalar_kernel(
+    __half *__restrict__ out, const float *__restrict__ bias,
+    const __half *__restrict__ res, int c_out, size_t total) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        int c = (int)(i % (size_t)c_out);
+        float v = __half2float(out[i]);
+        if (bias) v += __ldg(bias + c);
+        if (res) v += __half2float(res[i]);
+        out[i] = __float2half_rn(v);
+    }
+}
+
+/* Fused NDHWC FP16 RMSNorm + SiLU: 1 warp (32 lanes) per pixel.
+ * All C channels of a pixel are contiguous in memory, and for C <= 384
+ * (all Wan2.1 VAE layers: 96, 192, 384) the entire pixel stays in registers
+ * (<= 6 half2 loads per lane), requiring only 1 HBM read and 1 HBM write. */
+__global__ void lcat_vae_rms_norm_silu_ndhwc_f16_kernel(
+    const __half *__restrict__ x, const float *__restrict__ gamma,
+    int channels, size_t n_pix, float eps, __half *__restrict__ out) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps_per_blk = blockDim.x >> 5;
+    const size_t stride = (size_t)gridDim.x * (size_t)warps_per_blk;
+    const float sqrt_c = sqrtf((float)channels);
+
+    if ((channels & 1) == 0 && channels <= 384) {
+        const int hC = channels >> 1;
+        for (size_t p = (size_t)blockIdx.x * (size_t)warps_per_blk + (size_t)warp_id;
+             p < n_pix; p += stride) {
+            const __half2 *xp = (const __half2 *)(x + p * (size_t)channels);
+            __half2 *op = (__half2 *)(out + p * (size_t)channels);
+            float rx[6], ry[6];
+            float ss = 0.0f;
+            int k = 0;
+            for (int idx = lane; idx < hC; idx += 32, ++k) {
+                float2 v = __half22float2(xp[idx]);
+                rx[k] = v.x;
+                ry[k] = v.y;
+                ss += v.x * v.x + v.y * v.y;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                ss += __shfl_xor_sync(0xffffffffu, ss, off);
+            float norm = sqrtf(ss);
+            if (norm < eps) norm = eps;
+            float sc = sqrt_c / norm;
+            k = 0;
+            for (int idx = lane; idx < hC; idx += 32, ++k) {
+                float y0 = rx[k] * sc * __ldg(gamma + (idx << 1));
+                float y1 = ry[k] * sc * __ldg(gamma + (idx << 1) + 1);
+                y0 = y0 / (1.0f + __expf(-y0));
+                y1 = y1 / (1.0f + __expf(-y1));
+                op[idx] = __floats2half2_rn(y0, y1);
+            }
+        }
+    } else {
+        for (size_t p = (size_t)blockIdx.x * (size_t)warps_per_blk + (size_t)warp_id;
+             p < n_pix; p += stride) {
+            const __half *xp = x + p * (size_t)channels;
+            __half *op = out + p * (size_t)channels;
+            float ss = 0.0f;
+            for (int c = lane; c < channels; c += 32) {
+                float v = __half2float(xp[c]);
+                ss += v * v;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                ss += __shfl_xor_sync(0xffffffffu, ss, off);
+            float norm = sqrtf(ss);
+            if (norm < eps) norm = eps;
+            float sc = sqrt_c / norm;
+            for (int c = lane; c < channels; c += 32) {
+                float y = __half2float(xp[c]) * sc * __ldg(gamma + c);
+                y = y / (1.0f + __expf(-y));
+                op[c] = __float2half_rn(y);
+            }
+        }
+    }
+}
+
+__global__ void lcat_vae_nearest2x_ndhwc_f16_v8_kernel(
+    const uint4 *__restrict__ src, uint4 *__restrict__ dst,
+    int t, int h, int w, int c8) {
+    const size_t total = (size_t)t * (size_t)h * (size_t)w * (size_t)c8;
+    const int h2 = h << 1, w2 = w << 1;
+    const size_t row_stride = (size_t)w2 * (size_t)c8;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const int ch8 = (int)(idx % (size_t)c8);
+        size_t q = idx / (size_t)c8;
+        const int x = (int)(q % (size_t)w); q /= (size_t)w;
+        const int y = (int)(q % (size_t)h);
+        const int f = (int)(q / (size_t)h);
+        const uint4 v = src[idx];
+        const size_t r0 = (((size_t)f * (size_t)h2 + (size_t)(y << 1)) * (size_t)w2
+                           + (size_t)(x << 1)) * (size_t)c8 + (size_t)ch8;
+        const size_t r1 = r0 + row_stride;
+        dst[r0] = v;
+        dst[r0 + (size_t)c8] = v;
+        dst[r1] = v;
+        dst[r1 + (size_t)c8] = v;
+    }
+}
+
+__global__ void lcat_vae_nearest2x_ndhwc_f16_scalar_kernel(
+    const __half *__restrict__ src, __half *__restrict__ dst,
+    int t, int h, int w, int c) {
+    const size_t total = (size_t)t * (size_t)h * (size_t)w * (size_t)c;
+    const int h2 = h << 1, w2 = w << 1;
+    const size_t row_stride = (size_t)w2 * (size_t)c;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const int ch = (int)(idx % (size_t)c);
+        size_t q = idx / (size_t)c;
+        const int x = (int)(q % (size_t)w); q /= (size_t)w;
+        const int y = (int)(q % (size_t)h);
+        const int f = (int)(q / (size_t)h);
+        const __half v = src[idx];
+        const size_t r0 = (((size_t)f * (size_t)h2 + (size_t)(y << 1)) * (size_t)w2
+                           + (size_t)(x << 1)) * (size_t)c + (size_t)ch;
+        const size_t r1 = r0 + row_stride;
+        dst[r0] = v;
+        dst[r0 + (size_t)c] = v;
+        dst[r1] = v;
+        dst[r1 + (size_t)c] = v;
+    }
+}
+
+__global__ void lcat_vae_time_deinterleave_n2x_ndhwc_f16_v8_kernel(
+    const uint4 *__restrict__ tc_out, uint4 *__restrict__ dst,
+    int nc, int h, int w, int c8) {
+    const size_t total = (size_t)nc * (size_t)h * (size_t)w * 2u * (size_t)c8;
+    const int h2 = h << 1, w2 = w << 1;
+    const size_t row_stride = (size_t)w2 * (size_t)c8;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const int ch8 = (int)(idx % (size_t)c8);
+        size_t q = idx / (size_t)c8;
+        const int b = (int)(q & 1u); q >>= 1;
+        const int x = (int)(q % (size_t)w); q /= (size_t)w;
+        const int y = (int)(q % (size_t)h);
+        const int k = (int)(q / (size_t)h);
+        const size_t src_i = ((((size_t)k * (size_t)h + (size_t)y) * (size_t)w + (size_t)x)
+                              * 2u + (size_t)b) * (size_t)c8 + (size_t)ch8;
+        const uint4 v = tc_out[src_i];
+        const int f_out = (k << 1) + b;
+        const size_t r0 = (((size_t)f_out * (size_t)h2 + (size_t)(y << 1)) * (size_t)w2
+                           + (size_t)(x << 1)) * (size_t)c8 + (size_t)ch8;
+        const size_t r1 = r0 + row_stride;
+        dst[r0] = v;
+        dst[r0 + (size_t)c8] = v;
+        dst[r1] = v;
+        dst[r1 + (size_t)c8] = v;
+    }
+}
+
+__global__ void lcat_vae_time_deinterleave_n2x_ndhwc_f16_scalar_kernel(
+    const __half *__restrict__ tc_out, __half *__restrict__ dst,
+    int nc, int h, int w, int res_out) {
+    const size_t total = (size_t)nc * (size_t)h * (size_t)w * 2u * (size_t)res_out;
+    const int h2 = h << 1, w2 = w << 1;
+    const size_t row_stride = (size_t)w2 * (size_t)res_out;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const int ch = (int)(idx % (size_t)res_out);
+        size_t q = idx / (size_t)res_out;
+        const int b = (int)(q & 1u); q >>= 1;
+        const int x = (int)(q % (size_t)w); q /= (size_t)w;
+        const int y = (int)(q % (size_t)h);
+        const int k = (int)(q / (size_t)h);
+        const size_t src_i = ((((size_t)k * (size_t)h + (size_t)y) * (size_t)w + (size_t)x)
+                              * 2u + (size_t)b) * (size_t)res_out + (size_t)ch;
+        const __half v = tc_out[src_i];
+        const int f_out = (k << 1) + b;
+        const size_t r0 = (((size_t)f_out * (size_t)h2 + (size_t)(y << 1)) * (size_t)w2
+                           + (size_t)(x << 1)) * (size_t)res_out + (size_t)ch;
+        const size_t r1 = r0 + row_stride;
+        dst[r0] = v;
+        dst[r0 + (size_t)res_out] = v;
+        dst[r1] = v;
+        dst[r1 + (size_t)res_out] = v;
+    }
+}
+
+int lcat_cuda_vae_nhwc_f16_available(void) {
+    const char *ce = getenv("LCAT_VAE_CUDNN");
+    if (ce && (!strcmp(ce, "0") || !strcmp(ce, "off"))) return 0;
+    const char *ne = getenv("LCAT_VAE_NHWC");
+    if (ne && (!strcmp(ne, "0") || !strcmp(ne, "off"))) return 0;
+    const char *pe = getenv("LCAT_VAE_CUDNN_PREC");
+    if (pe && (!strcmp(pe, "f32") || !strcmp(pe, "fp32"))) return 0;
+    return lcat_cudnn_init();
+}
+
+int lcat_cuda_vae_filter_to_kdhwc_f16(const float *d_w, void *d_w_f16,
+                                      int c_out, int c_in, int kvol) {
+    if (!d_w || !d_w_f16 || c_out < 1 || c_in < 1 || kvol < 1)
+        return set_error_msg("vae_filter_to_kdhwc_f16: bad args");
+    const size_t total = (size_t)c_out * (size_t)c_in * (size_t)kvol;
+    int blk = (int)((total + 255u) / 256u);
+    if (blk > 65535) blk = 65535;
+    lcat_vae_filter_kdhwc_kernel<__half><<<blk, 256>>>(
+        d_w, (__half *)d_w_f16, c_out, c_in, kvol);
+    return set_cuda_error("vae_filter_to_kdhwc_f16", cudaGetLastError());
+}
+
+int lcat_cuda_vae_ncdhw_to_ndhwc_f16(const float *d_src, void *d_dst,
+                                     int c, int t, size_t plane) {
+    if (!d_src || !d_dst || c < 1 || t < 1 || !plane)
+        return set_error_msg("vae_ncdhw_to_ndhwc_f16: bad args");
+    const size_t S = (size_t)t * plane;
+    dim3 grid((unsigned)((S + 31u) / 32u), (unsigned)((c + 31) / 32));
+    dim3 blk(32, 8);
+    lcat_vae_prepad_ndhwc_tiled_kernel<__half><<<grid, blk>>>(
+        d_src, (__half *)d_dst, c, t, 0, plane);
+    return set_cuda_error("vae_ncdhw_to_ndhwc_f16", cudaGetLastError());
+}
+
+int lcat_cuda_vae_ndhwc_f16_to_ncdhw(const void *d_src, float *d_dst,
+                                     int c, int t, size_t plane) {
+    if (!d_src || !d_dst || c < 1 || t < 1 || !plane)
+        return set_error_msg("vae_ndhwc_f16_to_ncdhw: bad args");
+    const size_t S = (size_t)t * plane;
+    dim3 grid((unsigned)((S + 31u) / 32u), (unsigned)((c + 31) / 32));
+    dim3 blk(32, 8);
+    lcat_vae_ndhwc_to_ncdhw_bias_tiled_kernel<__half><<<grid, blk>>>(
+        (const __half *)d_src, NULL, d_dst, c, S);
+    return set_cuda_error("vae_ndhwc_f16_to_ncdhw", cudaGetLastError());
+}
+
+int lcat_cuda_vae_conv3d_ndhwc_f16(const lcat_conv3d_desc *desc,
+                                   int in_t, int in_h, int in_w, int pad_t,
+                                   const void *d_x_f16,
+                                   const void *d_w_kdhwc_f16,
+                                   const float *d_b_f32,
+                                   const void *d_res_f16,
+                                   void *d_out_f16) {
+    if (!desc || !d_x_f16 || !d_w_kdhwc_f16 || !d_out_f16 ||
+        in_t < 1 || in_h < 1 || in_w < 1 || pad_t < 0)
+        return set_error_msg("vae_conv3d_ndhwc_f16: bad args");
+    if (!lcat_cudnn_init()) return 0;
+
+    const int c_in = desc->in_channels, c_out = desc->out_channels;
+    const int pad_s = desc->pad_spatial;
+    const int in_t2 = in_t + pad_t;
+    const int out_t = (in_t2 - desc->kernel_t) / desc->stride_t + 1;
+    const int out_h = (in_h + 2 * pad_s - desc->kernel_h) / desc->stride_h + 1;
+    const int out_w = (in_w + 2 * pad_s - desc->kernel_w) / desc->stride_w + 1;
+    if (out_t < 1 || out_h < 1 || out_w < 1)
+        return set_error_msg("vae_conv3d_ndhwc_f16: invalid output shape");
+
+    const size_t plane_in = (size_t)in_h * (size_t)in_w;
+    const size_t plane_out = (size_t)out_h * (size_t)out_w;
+    const size_t pre_elems = (size_t)c_in * (size_t)in_t2 * plane_in;
+    const size_t out_elems = (size_t)c_out * (size_t)out_t * plane_out;
+
+    vae_conv_scratch *sc = &g_vae_sc;
+    const void *x_ptr = d_x_f16;
+    if (pad_t > 0) {
+        if (!attn_sc_reserve((void **)&sc->d_pre, &sc->pre_cap,
+                             pre_elems * sizeof(uint16_t),
+                             "cudaMalloc(cudnn nhwc prepad)"))
+            return 0;
+        const size_t pad_bytes = (size_t)pad_t * plane_in * (size_t)c_in * sizeof(uint16_t);
+        const size_t body_bytes = (size_t)in_t * plane_in * (size_t)c_in * sizeof(uint16_t);
+        if (!set_cuda_error("cudaMemsetAsync(nhwc prepad)",
+                            cudaMemsetAsync(sc->d_pre, 0, pad_bytes, 0)) ||
+            !set_cuda_error("cudaMemcpyAsync(nhwc prepad)",
+                            cudaMemcpyAsync((uint8_t *)sc->d_pre + pad_bytes, d_x_f16,
+                                            body_bytes, cudaMemcpyDeviceToDevice, 0)))
+            return 0;
+        x_ptr = sc->d_pre;
+    }
+
+    int algo = LCDNN_FWD_IMPLICIT_PRECOMP_GEMM;
+    const char *ae = getenv("LCAT_VAE_CUDNN_ALGO");
+    if (ae) algo = atoi(ae);
+
+    void *xd = g_cdnn.xd, *wd = g_cdnn.wd, *yd = g_cdnn.yd, *cd = g_cdnn.cd;
+    int st = 0;
+#define LCDNN_NHWC_TRY(tag, expr)                                              \
+    do {                                                                       \
+        st = (expr);                                                           \
+        if (st != 0) {                                                         \
+            set_error_msg("cudnn nhwc %s: %s", tag,                            \
+                          g_cdnn.get_error_string                              \
+                              ? g_cdnn.get_error_string(st) : "?");            \
+            return 0;                                                          \
+        }                                                                      \
+    } while (0)
+
+    const int dims_x[5] = {1, c_in, in_t2, in_h, in_w};
+    const int dims_y[5] = {1, c_out, out_t, out_h, out_w};
+    const int dims_w[5] = {c_out, c_in, desc->kernel_t,
+                           desc->kernel_h, desc->kernel_w};
+    const int stride_x[5] = {(int)pre_elems, 1, (int)(plane_in * (size_t)c_in),
+                             in_w * c_in, c_in};
+    const int stride_y[5] = {(int)out_elems, 1, (int)(plane_out * (size_t)c_out),
+                             out_w * c_out, c_out};
+    const int pads[3] = {0, pad_s, pad_s};
+    const int strides[3] = {desc->stride_t, desc->stride_h, desc->stride_w};
+    const int dilations[3] = {1, 1, 1};
+
+    LCDNN_NHWC_TRY("set x", g_cdnn.set_tensor_nd(xd, LCDNN_DATA_HALF, 5,
+                                                 dims_x, stride_x));
+    LCDNN_NHWC_TRY("set w", g_cdnn.set_filter_nd(wd, LCDNN_DATA_HALF,
+                                                 LCDNN_TENSOR_NHWC, 5, dims_w));
+    LCDNN_NHWC_TRY("set y", g_cdnn.set_tensor_nd(yd, LCDNN_DATA_HALF, 5,
+                                                 dims_y, stride_y));
+    LCDNN_NHWC_TRY("set conv", g_cdnn.set_conv_nd(cd, 3, pads, strides,
+                                                  dilations,
+                                                  LCDNN_CROSS_CORRELATION,
+                                                  LCDNN_DATA_FLOAT));
+    LCDNN_NHWC_TRY("set math", g_cdnn.set_conv_math(cd, LCDNN_TENSOR_OP_MATH));
+
+    size_t ws = 0;
+    st = g_cdnn.get_ws_size(g_cdnn.handle, xd, wd, cd, yd, algo, &ws);
+    if ((st != 0 || ws > (size_t)512 * 1024 * 1024) &&
+        algo != LCDNN_FWD_IMPLICIT_GEMM) {
+        algo = LCDNN_FWD_IMPLICIT_GEMM;
+        ws = 0;
+        st = g_cdnn.get_ws_size(g_cdnn.handle, xd, wd, cd, yd, algo, &ws);
+    }
+    LCDNN_NHWC_TRY("workspace query", st);
+    if (ws > 0 && !attn_sc_reserve((void **)&sc->d_ws, &sc->ws_cap, ws,
+                                   "cudaMalloc(cudnn nhwc workspace)"))
+        return 0;
+    const float alpha = 1.0f, beta = 0.0f;
+    LCDNN_NHWC_TRY("convolution forward",
+                   g_cdnn.conv_fwd(g_cdnn.handle, &alpha, xd, x_ptr,
+                                   wd, d_w_kdhwc_f16, cd, algo,
+                                   ws ? sc->d_ws : NULL, ws,
+                                   &beta, yd, d_out_f16));
+#undef LCDNN_NHWC_TRY
+
+    if (d_b_f32 || d_res_f16) {
+        if ((c_out & 1) == 0) {
+            const size_t total_h2 = out_elems >> 1;
+            int blk = (int)((total_h2 + 255u) / 256u);
+            if (blk > 65535) blk = 65535;
+            lcat_vae_ndhwc_bias_res_f16_h2_kernel<<<blk, 256>>>(
+                (__half2 *)d_out_f16, d_b_f32, (const __half2 *)d_res_f16,
+                c_out >> 1, total_h2);
+        } else {
+            int blk = (int)((out_elems + 255u) / 256u);
+            if (blk > 65535) blk = 65535;
+            lcat_vae_ndhwc_bias_res_f16_scalar_kernel<<<blk, 256>>>(
+                (__half *)d_out_f16, d_b_f32, (const __half *)d_res_f16,
+                c_out, out_elems);
+        }
+    }
+    return set_cuda_error("vae_conv3d_ndhwc_f16", cudaGetLastError());
+}
+
+int lcat_cuda_vae_rms_norm_silu_ndhwc_f16(const void *d_x_f16,
+                                          const float *d_gamma_f32,
+                                          int channels, size_t n_pix,
+                                          float eps, void *d_out_f16) {
+    if (!d_x_f16 || !d_gamma_f32 || !d_out_f16 || channels < 1 || !n_pix ||
+        eps <= 0.0f)
+        return set_error_msg("vae_rms_norm_silu_ndhwc_f16: bad args");
+    const int warps_per_blk = 8;
+    int blk = (int)((n_pix + (size_t)warps_per_blk - 1u) / (size_t)warps_per_blk);
+    if (blk > 65535) blk = 65535;
+    lcat_vae_rms_norm_silu_ndhwc_f16_kernel<<<blk, warps_per_blk * 32>>>(
+        (const __half *)d_x_f16, d_gamma_f32, channels, n_pix, eps,
+        (__half *)d_out_f16);
+    return set_cuda_error("vae_rms_norm_silu_ndhwc_f16", cudaGetLastError());
+}
+
+int lcat_cuda_vae_nearest2x_ndhwc_f16(const void *d_src_f16, void *d_dst_f16,
+                                      int t, int h, int w, int c) {
+    if (!d_src_f16 || !d_dst_f16 || t < 1 || h < 1 || w < 1 || c < 1)
+        return set_error_msg("vae_nearest2x_ndhwc_f16: bad args");
+    if ((c & 7) == 0) {
+        const int c8 = c >> 3;
+        const size_t total = (size_t)t * (size_t)h * (size_t)w * (size_t)c8;
+        int blk = (int)((total + 255u) / 256u);
+        if (blk > 65535) blk = 65535;
+        lcat_vae_nearest2x_ndhwc_f16_v8_kernel<<<blk, 256>>>(
+            (const uint4 *)d_src_f16, (uint4 *)d_dst_f16, t, h, w, c8);
+    } else {
+        const size_t total = (size_t)t * (size_t)h * (size_t)w * (size_t)c;
+        int blk = (int)((total + 255u) / 256u);
+        if (blk > 65535) blk = 65535;
+        lcat_vae_nearest2x_ndhwc_f16_scalar_kernel<<<blk, 256>>>(
+            (const __half *)d_src_f16, (__half *)d_dst_f16, t, h, w, c);
+    }
+    return set_cuda_error("vae_nearest2x_ndhwc_f16", cudaGetLastError());
+}
+
+int lcat_cuda_vae_time_deinterleave_n2x_ndhwc_f16(const void *d_tc_out_f16,
+                                                  void *d_n2x_f16,
+                                                  int nc, int h, int w,
+                                                  int res_out) {
+    if (!d_tc_out_f16 || !d_n2x_f16 || nc < 1 || h < 1 || w < 1 || res_out < 1)
+        return set_error_msg("vae_time_deinterleave_n2x_ndhwc_f16: bad args");
+    if ((res_out & 7) == 0) {
+        const int c8 = res_out >> 3;
+        const size_t total = (size_t)nc * (size_t)h * (size_t)w * 2u * (size_t)c8;
+        int blk = (int)((total + 255u) / 256u);
+        if (blk > 65535) blk = 65535;
+        lcat_vae_time_deinterleave_n2x_ndhwc_f16_v8_kernel<<<blk, 256>>>(
+            (const uint4 *)d_tc_out_f16, (uint4 *)d_n2x_f16, nc, h, w, c8);
+    } else {
+        const size_t total = (size_t)nc * (size_t)h * (size_t)w * 2u * (size_t)res_out;
+        int blk = (int)((total + 255u) / 256u);
+        if (blk > 65535) blk = 65535;
+        lcat_vae_time_deinterleave_n2x_ndhwc_f16_scalar_kernel<<<blk, 256>>>(
+            (const __half *)d_tc_out_f16, (__half *)d_n2x_f16, nc, h, w, res_out);
+    }
+    return set_cuda_error("vae_time_deinterleave_n2x_ndhwc_f16", cudaGetLastError());
+}
+
+int lcat_cuda_vae_memcpy_bytes_dev(void *d_dst, const void *d_src,
+                                   size_t bytes) {
+    if (!d_dst || !d_src || !bytes)
+        return set_error_msg("vae_memcpy_bytes_dev: bad args");
+    return set_cuda_error("cudaMemcpyAsync(vae bytes d2d)",
+        cudaMemcpyAsync(d_dst, d_src, bytes, cudaMemcpyDeviceToDevice, 0));
+}
+
+int lcat_cuda_vae_memset_zero_dev(void *d_dst, size_t bytes) {
+    if (!d_dst || !bytes)
+        return set_error_msg("vae_memset_zero_dev: bad args");
+    return set_cuda_error("cudaMemsetAsync(vae bytes zero)",
+        cudaMemsetAsync(d_dst, 0, bytes, 0));
+}
+
 __global__ void lcat_vae_add_bias_inplace_kernel(
     float *__restrict__ out, const float *__restrict__ bias,
     int out_c, long n_total) {

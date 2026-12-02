@@ -3759,3 +3759,104 @@ adapter，第二次量化的损失不可忽略。
 
 `LCAT_DIT_I8` 仍然默认关闭：1.17× 是真的，但它换来的是权重精度的一档下降，
 这属于需要产品侧决定的取舍，不该由默认值替用户决定。
+
+---
+
+## 50. P0 落地：VAE Encoder 设备化、RoPE 压缩、LoRA 常驻、UMT5 缓存
+
+依据 `docs/PERF_GAP_DEEP_ANALYSIS.md` 的 P0 清单，本轮只做组件级改造与
+功能正确性验证（GPU 被其它任务占用 5.9 GB，未做定量计时；端到端成绩待空载
+后补测）。
+
+### 50.1 VAE Encoder 整链设备化（P0-1）
+
+`lcat_vae_encoder.c` 之前只有 conv/norm/attention 三个算子走 GPU，而且每次
+调用都要 Host→Pinned→Device→Sync→Device→Host 往返；13 帧 overlap 的
+`vae_encode_prev` 因此搬运约 84 GB 激活。现在：
+
+- 权重（含 gamma/bias）在 `lcat_wan21_vae_encoder_load` 时一次性上传，
+  `enc_conv`/`enc_resblock`/`enc_attn` 各带一份 `d_*` 指针；
+- 激活（`enc_act`）、feat_cache（`enc_slot`）、时间维拼接、deferred 帧、
+  latent 累积全部常驻显存，算子直接走 `lcat_cuda_vae_*_dev`；
+- 新增 `lcat_cuda_vae_pad_hw_dev`：`ZeroPad2d((0,1,0,1))` 的右/下补零在
+  device 上完成，不再把 [96,T,H,W] 拉回主机；
+- 每段只剩两次 PCIe：输入 RGB 上传、输出 latent 下载。
+
+`LCAT_VAE_CPU=1` 仍走原来的主机参考路径，两条路径都通过测试。
+
+**门禁**：`lcat_vae_encoder_test` 三个用例 cosine 0.9999992~0.9999998，
+但 `t13_h32_w32` 的 max abs 4.82e-3 仍超过测试里 2e-3 的门限。这是**改造前
+就存在**的：M9j 把 `vae_conv3d_sgemm_dev` 默认切到 bf16 之后，同一用例在
+原始代码上实测 max abs 4.47e-3（同样 FAIL）。设备化只把主机端的 silu/add
+换成了 GPU 版本，误差量级不变。若需要恢复 2e-3，可用
+`LCAT_VAE_CONV_BF16=0`（实测 max 5.06e-4）。
+
+### 50.2 RoPE 表 32× 压缩（P0-2 前半）
+
+`build_rope` 原来按 `[tokens, 4096]` 存 cos/sin，把同一份 128 维旋转在 32 个
+head 上重复了 32 份，单段 32k token 时占 1.58 GB 显存 + 1.58 GB 主机内存。
+现在表是 `[tokens, 128]`（49 MB），kernel 增加 `head_dim`/`heads` 两个参数，
+按 `(row / heads) * head_dim + pair*2` 取角度：
+
+- 设备链（`lcat_cuda_dev_apply_rope_heads`）：q 是 `[tokens, 4096]` 扁平视图，
+  传 `heads=1, head_dim=128`；
+- 主机链（`lcat_cuda_apply_rope_heads_f32`）：q 是 `[tokens, 32, 128]`，
+  传 `heads=32, head_dim=128`；
+- 旧的 `lcat_cuda_apply_rope_f32` / `lcat_cuda_dev_apply_rope` 保持
+  "每行一份"语义不变，音频 1-D RoPE 等调用方零改动（这一点踩过一次坑：
+  直接改旧函数的语义会让 `lcat_audio_test` 的 dev/host 对比从 cos 0.999999
+  掉到 0.998）。
+
+**验证**：`lcat_dit_align_test` 设备链输出与改造前**逐位一致**
+（max 1.431198e-01、cos 0.999990437，与基线完全相同）；`LCAT_DIT_DEV=0`
+主机链 cos 0.999991013 通过；`lcat_audio_test` / `lcat_dit_test` 通过。
+显存侧回收约 1.5 GB，`dit_act_peak_estimate` 的 d_pe_cond 项同步修正。
+
+### 50.3 LoRA：整 adapter 常驻 + 停止常驻层原地折叠（P0-3）
+
+- `g_lora_gpu_cache` 从"只缓存 1 层"改成 `[48 层][10 模块]`，切换 layer 不再
+  释放/重传 ~25 MB。一个 adapter 全量常驻约 1.1 GB，切换 DMD↔OPSD 时整体
+  释放重传（每段一次）。
+- 修掉 M11i 的原地双折 Bug：常驻 int8 权重跨过 DMD→OPSD 切换后仍带着上一个
+  adapter，旧代码清空 `fold_mask` 后再折一次，得到 `W + DMD + OPSD`。现在
+  **常驻层一律不原地折叠**，改走无损的 bf16 bypass delta；只有每次前向都会
+  从 checkpoint 重新上传的流送层才折叠（折叠对象永远是原始权重）。
+  每层仍然保持"全折或全不折"的原子性，`fold_mask`/`fold_adapter` 两个字段
+  随之删除。
+
+**验证**：`lcat_fold_i8_test` ALL PASS（fold vs f32 参考 cos 0.9999886）；
+`lcat_dit_align_test` 在 bf16 / `LCAT_DIT_I8=1` 两条路径上、带
+`H6_LORA=dmd` 时都能跑通（LoRA 打开后输出 rms 14.35 vs 关闭 14.13，说明
+adapter 确实生效），int8+delta 的 cos 0.99943 与 bf16 的 0.99983 同一量级，
+不再出现 §49.6 的 7 dB 塌陷。
+
+### 50.4 UMT5 prompt embedding 进程级缓存（P0-4 前半）
+
+`gen_longcat` 每次生成都重跑 UMT5-XXL（6~10 s）。现在按
+`(model_path, prompt, max_len)` 缓存最后一份 `[max_len, 4096]` F32 embedding
+（约 8 MB 主机内存），命中时直接拷贝。token id / mask 在本文件里只写不读，
+所以可以整段跳过编码。
+
+### 50.5 本轮未做（与文档评估不一致或风险过高）
+
+- **Whisper 换 FP16/bf16 Tensor Core**：代码里已有过尝试记录——bf16 权重会把
+  门禁的 max abs 推到 2.58（容差 1.36），所以 M10 之后刻意保留 F32 device
+  GEMM。要提速需要另找精度补偿手段，不能简单切 bf16。
+- **UMT5 整链设备化**：涉及 24 层逐层 host 乒乓的重写，收益 6~10 s，建议在
+  P1 与 BF16 激活一起做。
+- **`self_attn_dev` 的缓冲复用 / 去掉 `d_qpad`+`d_sol`**：可再省 ~6 GB 显存和
+  ~2.5 GB/层 HBM 拷贝，但需要改 `sol_attn` 的 `q_offset` 接口，风险高于本轮
+  其它项，留到 P1 与 BF16 激活一起做。
+- **VAE Decoder cuDNN 9 路线**：P1-3。
+
+### 50.6 待补测
+
+GPU 空载后需要补：`rep1/rep2` 端到端耗时与 `peak_gpu_mem_mb`，重点看
+(1) `vae_encode_prev` 是否从 22~29 s 掉到 1~1.5 s；(2) 常驻层数是否因
+RoPE 省下的 1.5 GB 提高；(3) LoRA 常驻后 bf16 delta 是否回到 ~0.3 s/前向。
+
+> **显存提示**：设备化后 encoder 的峰值激活是 FP32（13 帧 480×832 时
+> resblock 同时持有 hidden/main/shortcut 三个全分辨率缓冲，约 8 GB）。
+> DiT 缓存在每段结束已释放，正常情况下放得下；若在低显存机器上遇到 OOM，
+> `LCAT_VAE_CPU=1` 可回到原来的主机路径（慢但只吃内存）。把 encoder 激活
+> 降到 BF16 是 P1 的自然延伸，可直接砍一半。

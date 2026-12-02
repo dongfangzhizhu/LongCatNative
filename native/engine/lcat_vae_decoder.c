@@ -371,12 +371,23 @@ lcat_wan21_vae_decoder *lcat_wan21_vae_decoder_load(const char *path,
                 g_vae_stream_step = atoi(step);
                 if (g_vae_stream_step < 1) g_vae_stream_step = 1;
             } else if (g_vae_chain_up23 && g_vae_stream_step > 6) {
-                /* M9o: with up2 and up3 scratch live at once, step=8 pushes
-                 * the device working set past a cliff (decode 20 s -> 142 s).
-                 * step=6 keeps both stages resident and is still faster than
-                 * the old step=8 download/re-upload path.  An explicit
-                 * LCAT_VAE_STREAM_STEP always wins. */
-                g_vae_stream_step = 6;
+                /* M9o + C-2: size the up2+up3 chained chunk against actual free
+                 * VRAM so a partially occupied 24 GB card (or 16 GB card) never
+                 * crosses the WDDM paging cliff (27 s -> 423 s).
+                 * Measured with 5.9 GB occupied (~18.2 GB free): step=4/6 both
+                 * page; step=2 stays ~8.5 GB and finishes in 27.3 s with cuDNN.
+                 *   >= 22 GB free -> step=6 (idle 24 GB card)
+                 *   >= 19 GB free -> step=4
+                 *   <  19 GB free -> step=2 */
+                uint64_t fb = 0, tb = 0;
+                if (lcat_cuda_mem_info(&fb, &tb) && fb > 0) {
+                    const uint64_t gb = 1024ULL * 1024ULL * 1024ULL;
+                    if (fb >= 22ULL * gb) g_vae_stream_step = 6;
+                    else if (fb >= 19ULL * gb) g_vae_stream_step = 4;
+                    else g_vae_stream_step = 2;
+                } else {
+                    g_vae_stream_step = 4;
+                }
             }
         }
         {

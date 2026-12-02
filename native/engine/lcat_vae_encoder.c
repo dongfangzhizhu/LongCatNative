@@ -65,11 +65,16 @@ typedef struct {
     lcat_conv3d_desc desc;
     float *weight;
     float *bias;
+    /* P0-1: device mirror of the weights, uploaded once at load so the
+     * device-resident forward never re-uploads a filter. */
+    float *d_weight;
+    float *d_bias;
 } enc_conv;
 
 typedef struct {
     int in, out;
     float *g0, *g1;
+    float *d_g0, *d_g1;
     enc_conv a, b, sc;
     int has_sc;
 } enc_resblock;
@@ -77,6 +82,7 @@ typedef struct {
 typedef struct {
     int dim;
     float *gamma;
+    float *d_gamma;
     enc_conv qkv, proj;
 } enc_attn;
 
@@ -90,6 +96,7 @@ typedef struct {
     float *tlast;       /* [C,1,H,W] */
     float *deferred;    /* [C,1,H,W] or NULL */
     int c, h, w;
+    int dev;            /* P0-1: the cache lives in VRAM when set */
 } enc_slot;
 
 struct lcat_wan21_vae_encoder {
@@ -103,6 +110,7 @@ struct lcat_wan21_vae_encoder {
     enc_resblock middle[2];     /* middle.0, middle.2 */
     enc_attn attn;              /* middle.1 */
     float *head_gamma;          /* 384 */
+    float *d_head_gamma;
     enc_conv head;              /* 384 -> 32, causal k3 */
     enc_conv mu_conv;           /* VAE-level conv1: 32 -> 32, causal k1 */
     float mean[ENC_Z_DIM];
@@ -225,16 +233,49 @@ static int read_resblock(const lcat_st_header *h, const char *prefix,
 static void conv_free(enc_conv *c) {
     free(c->weight);
     free(c->bias);
+    if (c->d_weight) lcat_cuda_vae_dev_free(c->d_weight);
+    if (c->d_bias) lcat_cuda_vae_dev_free(c->d_bias);
     memset(c, 0, sizeof(*c));
 }
 
 static void resblock_free(enc_resblock *rb) {
     free(rb->g0);
     free(rb->g1);
+    if (rb->d_g0) lcat_cuda_vae_dev_free(rb->d_g0);
+    if (rb->d_g1) lcat_cuda_vae_dev_free(rb->d_g1);
     conv_free(&rb->a);
     conv_free(&rb->b);
     conv_free(&rb->sc);
     memset(rb, 0, sizeof(*rb));
+}
+
+/* P0-1: mirror a loaded filter (and its bias) to the device once. */
+static int conv_upload(enc_conv *c, char *error, size_t error_size) {
+    const size_t wn = (size_t)c->desc.out_channels * (size_t)c->desc.in_channels *
+                      (size_t)c->desc.kernel_t * (size_t)c->desc.kernel_h *
+                      (size_t)c->desc.kernel_w;
+    c->d_weight = (float *)lcat_cuda_vae_dev_alloc(wn * sizeof(float));
+    c->d_bias = (float *)lcat_cuda_vae_dev_alloc((size_t)c->desc.out_channels *
+                                                 sizeof(float));
+    if (!c->d_weight || !c->d_bias)
+        return enc_fail(error, error_size, "VAE encoder: device weight OOM");
+    if (!lcat_cuda_vae_upload(c->weight, wn * sizeof(float), c->d_weight) ||
+        !lcat_cuda_vae_upload(c->bias, (size_t)c->desc.out_channels *
+                                       sizeof(float), c->d_bias))
+        return enc_fail(error, error_size, "VAE encoder: weight upload: %s",
+                        lcat_cuda_last_error());
+    return 1;
+}
+
+static int vector_upload(float **dev, const float *host, int n,
+                         char *error, size_t error_size) {
+    *dev = (float *)lcat_cuda_vae_dev_alloc((size_t)n * sizeof(float));
+    if (!*dev)
+        return enc_fail(error, error_size, "VAE encoder: device norm OOM");
+    if (!lcat_cuda_vae_upload(host, (size_t)n * sizeof(float), *dev))
+        return enc_fail(error, error_size, "VAE encoder: norm upload: %s",
+                        lcat_cuda_last_error());
+    return 1;
 }
 
 void lcat_wan21_vae_encoder_free(lcat_wan21_vae_encoder *e) {
@@ -248,9 +289,11 @@ void lcat_wan21_vae_encoder_free(lcat_wan21_vae_encoder *e) {
     conv_free(&e->down3d_b_time);
     for (int i = 0; i < 2; ++i) resblock_free(&e->middle[i]);
     free(e->attn.gamma);
+    if (e->attn.d_gamma) lcat_cuda_vae_dev_free(e->attn.d_gamma);
     conv_free(&e->attn.qkv);
     conv_free(&e->attn.proj);
     free(e->head_gamma);
+    if (e->d_head_gamma) lcat_cuda_vae_dev_free(e->d_head_gamma);
     conv_free(&e->head);
     conv_free(&e->mu_conv);
     free(e);
@@ -341,6 +384,47 @@ lcat_wan21_vae_encoder *lcat_wan21_vae_encoder_load(const char *path,
     e->down3d_b_time.desc.pad_front = 0;
     e->down3d_b_time.desc.pad_spatial = 0;
     e->down3d_b_time.desc.stride_t = 2;
+
+    /* P0-1: upload every filter once.  The forward then keeps the whole
+     * activation chain on the device, so a 13-frame pass costs two PCIe
+     * transfers (RGB in, latent out) instead of ~84 GB of per-op staging. */
+    if (g_enc_gpu) {
+        int up = 1;
+        up = up && conv_upload(&e->conv1, error, error_size);
+        for (int i = 0; up && i < 8; ++i) {
+            enc_resblock *rb = &e->res[i];
+            up = up && conv_upload(&rb->a, error, error_size);
+            up = up && conv_upload(&rb->b, error, error_size);
+            if (rb->has_sc) up = up && conv_upload(&rb->sc, error, error_size);
+            up = up && vector_upload(&rb->d_g0, rb->g0, rb->in, error, error_size);
+            up = up && vector_upload(&rb->d_g1, rb->g1, rb->out, error, error_size);
+        }
+        up = up && conv_upload(&e->down2d, error, error_size);
+        up = up && conv_upload(&e->down3d_a, error, error_size);
+        up = up && conv_upload(&e->down3d_a_time, error, error_size);
+        up = up && conv_upload(&e->down3d_b, error, error_size);
+        up = up && conv_upload(&e->down3d_b_time, error, error_size);
+        for (int i = 0; up && i < 2; ++i) {
+            enc_resblock *rb = &e->middle[i];
+            up = up && conv_upload(&rb->a, error, error_size);
+            up = up && conv_upload(&rb->b, error, error_size);
+            if (rb->has_sc) up = up && conv_upload(&rb->sc, error, error_size);
+            up = up && vector_upload(&rb->d_g0, rb->g0, rb->in, error, error_size);
+            up = up && vector_upload(&rb->d_g1, rb->g1, rb->out, error, error_size);
+        }
+        up = up && vector_upload(&e->attn.d_gamma, e->attn.gamma, 384,
+                                 error, error_size);
+        up = up && conv_upload(&e->attn.qkv, error, error_size);
+        up = up && conv_upload(&e->attn.proj, error, error_size);
+        up = up && vector_upload(&e->d_head_gamma, e->head_gamma, 384,
+                                 error, error_size);
+        up = up && conv_upload(&e->head, error, error_size);
+        up = up && conv_upload(&e->mu_conv, error, error_size);
+        if (!up) {
+            lcat_wan21_vae_encoder_free(e);
+            return NULL;
+        }
+    }
     return e;
 }
 
@@ -372,6 +456,25 @@ static int enc_conv3d(const lcat_conv3d_desc *d, int t, int h, int w,
                                error, error_size);
 }
 
+/* P0-1 dispatch: 'dev' selects the device-resident kernel and the device
+ * weight mirror; otherwise the host reference path runs unchanged. */
+static int conv_run(const lcat_conv3d_desc *d, const enc_conv *c,
+                    const float *x, int t, int h, int w, float *out, int dev,
+                    char *error, size_t error_size) {
+    if (dev) {
+        double t0 = g_enc_prof ? enc_now_ms() : 0.0;
+        int ok = lcat_cuda_vae_conv3d_dev(d, t, h, w, x, c->d_weight,
+                                          c->d_bias, out) ? 1 : 0;
+        if (g_enc_prof) { g_enc_conv_ms += enc_now_ms() - t0; g_enc_conv_calls++; }
+        if (!ok)
+            return enc_fail(error, error_size, "vae encode conv3d (dev): %s",
+                            lcat_cuda_last_error());
+        return 1;
+    }
+    return enc_conv3d(d, t, h, w, x, c->weight, c->bias, out,
+                      error, error_size);
+}
+
 static int enc_norm_run(const float *x, const float *gamma, int channels,
                         int t, int h, int w, float *out,
                         char *error, size_t error_size) {
@@ -395,6 +498,37 @@ static int enc_norm_run(const float *x, const float *gamma, int channels,
     }
     return lcat_vae_rms_norm_f32(x, gamma, channels, t, h, w, 1e-12f, out,
                                  error, error_size);
+}
+
+static int norm_run(const float *x, const float *gamma, const float *d_gamma,
+                    int channels, int t, int h, int w, float *out, int dev,
+                    char *error, size_t error_size) {
+    if (dev) {
+        double t0 = g_enc_prof ? enc_now_ms() : 0.0;
+        int ok = lcat_cuda_vae_rms_norm_dev(x, d_gamma, channels, t, h, w,
+                                            1e-12f, out) ? 1 : 0;
+        if (g_enc_prof) g_enc_norm_ms += enc_now_ms() - t0;
+        if (!ok)
+            return enc_fail(error, error_size, "vae encode rms_norm (dev): %s",
+                            lcat_cuda_last_error());
+        return 1;
+    }
+    return enc_norm_run(x, gamma, channels, t, h, w, out, error, error_size);
+}
+
+/* Channel-major [C,T,H,W] frame copy: host memcpy or the device kernel. */
+static int frames_copy(float *dst, int dst_frames, int dst_off,
+                       const float *src, int src_frames, int src_off,
+                       int n, int channels, size_t plane, int dev) {
+    if (dev)
+        return lcat_cuda_vae_frames_copy_dev(src, dst, channels, src_frames,
+                                             dst_frames, src_off, dst_off, n,
+                                             plane);
+    for (int ch = 0; ch < channels; ++ch)
+        memcpy(dst + ((size_t)ch * (size_t)dst_frames + (size_t)dst_off) * plane,
+               src + ((size_t)ch * (size_t)src_frames + (size_t)src_off) * plane,
+               (size_t)n * plane * sizeof(float));
+    return 1;
 }
 
 /* M9k: these two ran single-threaded over multi-GB activations and together
@@ -432,20 +566,38 @@ static void add_inplace(float *x, const float *y, size_t n) {
     if (g_enc_prof) g_enc_ew_ms += enc_now_ms() - t0;
 }
 
+static void silu_run(float *x, size_t n, int dev) {
+    if (dev) { lcat_cuda_vae_silu_dev(x, n); return; }
+    silu_inplace(x, n);
+}
+
+static void add_run(float *x, const float *y, size_t n, int dev) {
+    if (dev) { lcat_cuda_vae_add_dev(x, y, n); return; }
+    add_inplace(x, y, n);
+}
+
 typedef struct {
     float *data;
     int c, t, h, w;
+    int dev;   /* P0-1: data lives in VRAM when set */
 } enc_act;
 
 static int act_alloc(enc_act *a, int c, int t, int h, int w) {
     size_t n = (size_t)c * (size_t)t * (size_t)h * (size_t)w;
-    a->data = (float *)malloc(n * sizeof(float));
     a->c = c; a->t = t; a->h = h; a->w = w;
+    a->dev = g_enc_gpu ? 1 : 0;
+    if (a->dev)
+        a->data = (float *)lcat_cuda_vae_dev_alloc(n * sizeof(float));
+    else
+        a->data = (float *)malloc(n * sizeof(float));
     return a->data != NULL;
 }
 
 static void act_free(enc_act *a) {
-    free(a->data);
+    if (a->data) {
+        if (a->dev) lcat_cuda_vae_dev_free(a->data);
+        else free(a->data);
+    }
     memset(a, 0, sizeof(*a));
 }
 
@@ -455,18 +607,33 @@ static int slot_ensure_frames(enc_slot *s, int c, int h, int w,
                               char *error, size_t error_size) {
     size_t n = (size_t)c * 2 * (size_t)h * (size_t)w;
     if (s->frames && s->c == c && s->h == h && s->w == w) return 1;
-    free(s->frames);
-    s->frames = (float *)calloc(n, sizeof(float));
+    if (s->frames) {
+        if (s->dev) lcat_cuda_vae_dev_free(s->frames);
+        else free(s->frames);
+        s->frames = NULL;
+    }
+    s->dev = g_enc_gpu ? 1 : 0;
     s->c = c; s->h = h; s->w = w;
+    if (s->dev) {
+        s->frames = (float *)lcat_cuda_vae_dev_alloc(n * sizeof(float));
+        if (s->frames) lcat_cuda_vae_zero_dev(s->frames, n);
+    } else {
+        s->frames = (float *)calloc(n, sizeof(float));
+    }
     if (!s->frames)
         return enc_fail(error, error_size, "VAE encoder feat_cache OOM");
     return 1;
 }
 
-static int slot_ensure_plane(float **buf, size_t n, char *error,
+static int slot_ensure_plane(float **buf, size_t n, int dev, char *error,
                              size_t error_size) {
     if (*buf) return 1;
-    *buf = (float *)calloc(n, sizeof(float));
+    if (dev) {
+        *buf = (float *)lcat_cuda_vae_dev_alloc(n * sizeof(float));
+        if (*buf) lcat_cuda_vae_zero_dev(*buf, n);
+    } else {
+        *buf = (float *)calloc(n, sizeof(float));
+    }
     if (!*buf) return enc_fail(error, error_size, "VAE encoder feat_cache OOM");
     return 1;
 }
@@ -490,34 +657,50 @@ static int conv_cached(const enc_conv *c, const float *x, int t, int h, int w,
                         "VAE encoder: cached conv must be kt=3 st=1");
     }
     if (!slot_ensure_frames(slot, ci, h, w, error, error_size)) return 0;
-    ext = (float *)malloc((size_t)ci * (size_t)te * plane * sizeof(float));
-    if (!ext) return enc_fail(error, error_size, "VAE encoder conv OOM");
-    for (int ch = 0; ch < ci; ++ch) {
-        float *dst = ext + (size_t)ch * (size_t)te * plane;
-        memcpy(dst, slot->frames + (size_t)ch * 2 * plane,
-               2 * plane * sizeof(float));
-        memcpy(dst + 2 * plane, x + (size_t)ch * (size_t)t * plane,
-               (size_t)t * plane * sizeof(float));
+    if (slot->dev) {
+        ext = (float *)lcat_cuda_vae_dev_alloc((size_t)ci * (size_t)te *
+                                               plane * sizeof(float));
+        if (!ext) return enc_fail(error, error_size, "VAE encoder conv OOM");
+        if (!frames_copy(ext, te, 0, slot->frames, 2, 0, 2, ci, plane, 1) ||
+            !frames_copy(ext, te, 2, x, t, 0, t, ci, plane, 1)) {
+            lcat_cuda_vae_dev_free(ext);
+            return enc_fail(error, error_size, "VAE encoder conv cache copy: %s",
+                            lcat_cuda_last_error());
+        }
+    } else {
+        ext = (float *)malloc((size_t)ci * (size_t)te * plane * sizeof(float));
+        if (!ext) return enc_fail(error, error_size, "VAE encoder conv OOM");
+        for (int ch = 0; ch < ci; ++ch) {
+            float *dst = ext + (size_t)ch * (size_t)te * plane;
+            memcpy(dst, slot->frames + (size_t)ch * 2 * plane,
+                   2 * plane * sizeof(float));
+            memcpy(dst + 2 * plane, x + (size_t)ch * (size_t)t * plane,
+                   (size_t)t * plane * sizeof(float));
+        }
     }
     d = c->desc;
     d.pad_front = 0;   /* the cache supplies the padding */
     {
-        int ok = enc_conv3d(&d, te, h, w, ext, c->weight, c->bias, out,
-                            error, error_size);
-        free(ext);
+        int ok = conv_run(&d, c, ext, te, h, w, out, slot->dev,
+                          error, error_size);
+        if (slot->dev) lcat_cuda_vae_dev_free(ext);
+        else free(ext);
         if (!ok) return 0;
     }
-    for (int ch = 0; ch < ci; ++ch) {
-        float *dst = slot->frames + (size_t)ch * 2 * plane;
-        if (t >= 2) {
-            memcpy(dst, x + (size_t)ch * (size_t)t * plane +
-                        (size_t)(t - 2) * plane,
-                   2 * plane * sizeof(float));
-        } else {
-            memset(dst, 0, plane * sizeof(float));
-            memcpy(dst + plane, x + (size_t)ch * (size_t)t * plane,
-                   plane * sizeof(float));
-        }
+    if (t >= 2) {
+        if (!frames_copy(slot->frames, 2, 0, x, t, t - 2, 2, ci, plane,
+                         slot->dev))
+            return enc_fail(error, error_size, "VAE encoder cache update: %s",
+                            lcat_cuda_last_error());
+    } else {
+        if (slot->dev)
+            lcat_cuda_vae_zero_dev(slot->frames, (size_t)ci * 2 * plane);
+        else
+            memset(slot->frames, 0, (size_t)ci * 2 * plane * sizeof(float));
+        if (!frames_copy(slot->frames, 2, 1, x, t, t - 1, 1, ci, plane,
+                         slot->dev))
+            return enc_fail(error, error_size, "VAE encoder cache update: %s",
+                            lcat_cuda_last_error());
     }
     return 1;
 }
@@ -525,57 +708,84 @@ static int conv_cached(const enc_conv *c, const float *x, int t, int h, int w,
 /* nn.ZeroPad2d((0,1,0,1)) then Conv2d(k=3, stride=2): pad one zero column and
  * row on the right/bottom only, then a 3x3 stride-2 convolution. */
 static int conv_down2d(const enc_conv *c, const float *x, int t, int h, int w,
-                       float *out, char *error, size_t error_size) {
+                       float *out, int dev, char *error, size_t error_size) {
     const int ci = c->desc.in_channels;
     const int hp = h + 1, wp = w + 1;
     const size_t plane = (size_t)hp * (size_t)wp;
-    float *pad = (float *)calloc((size_t)ci * (size_t)t * plane, sizeof(float));
     lcat_conv3d_desc d;
     int ok;
-    if (!pad) return enc_fail(error, error_size, "VAE encoder downsample OOM");
-    for (int ch = 0; ch < ci; ++ch) {
-        for (int f = 0; f < t; ++f) {
-            const float *src = x + ((size_t)ch * (size_t)t + (size_t)f) *
-                                   (size_t)h * (size_t)w;
-            float *dst = pad + ((size_t)ch * (size_t)t + (size_t)f) * plane;
-            for (int y = 0; y < h; ++y)
-                memcpy(dst + (size_t)y * (size_t)wp, src + (size_t)y * (size_t)w,
-                       (size_t)w * sizeof(float));
-        }
-    }
     d = c->desc;
     d.pad_front = 0;
     d.pad_spatial = 0;
-    ok = enc_conv3d(&d, t, hp, wp, pad, c->weight, c->bias, out,
-                    error, error_size);
-    free(pad);
-    return ok;
+    if (dev) {
+        float *pad = (float *)lcat_cuda_vae_dev_alloc((size_t)ci * (size_t)t *
+                                                      plane * sizeof(float));
+        if (!pad)
+            return enc_fail(error, error_size, "VAE encoder downsample OOM");
+        if (!lcat_cuda_vae_pad_hw_dev(x, pad, ci, t, h, w, hp, wp)) {
+            lcat_cuda_vae_dev_free(pad);
+            return enc_fail(error, error_size, "VAE encoder downsample pad: %s",
+                            lcat_cuda_last_error());
+        }
+        ok = conv_run(&d, c, pad, t, hp, wp, out, 1, error, error_size);
+        lcat_cuda_vae_dev_free(pad);
+        return ok;
+    }
+    {
+        float *pad = (float *)calloc((size_t)ci * (size_t)t * plane,
+                                     sizeof(float));
+        if (!pad)
+            return enc_fail(error, error_size, "VAE encoder downsample OOM");
+        for (int ch = 0; ch < ci; ++ch) {
+            for (int f = 0; f < t; ++f) {
+                const float *src = x + ((size_t)ch * (size_t)t + (size_t)f) *
+                                       (size_t)h * (size_t)w;
+                float *dst = pad + ((size_t)ch * (size_t)t + (size_t)f) * plane;
+                for (int y = 0; y < h; ++y)
+                    memcpy(dst + (size_t)y * (size_t)wp,
+                           src + (size_t)y * (size_t)w,
+                           (size_t)w * sizeof(float));
+            }
+        }
+        ok = conv_run(&d, c, pad, t, hp, wp, out, 0, error, error_size);
+        free(pad);
+        return ok;
+    }
 }
 
 static int attn_run(const enc_attn *attn, enc_act *x,
                     char *error, size_t error_size) {
     const int c = attn->dim;
     const int t = x->t, h = x->h, w = x->w;
+    const int dev = x->dev;
     const size_t tokens = (size_t)h * (size_t)w;
     const size_t elems = (size_t)c * (size_t)t * tokens;
-    float *normed = (float *)malloc(elems * sizeof(float));
-    float *qkv = (float *)malloc(3 * elems * sizeof(float));
-    float *proj_in = (float *)malloc(elems * sizeof(float));
-    float *proj_out = (float *)malloc(elems * sizeof(float));
+    float *normed, *qkv, *proj_in, *proj_out;
     int ok = 0;
+    if (dev) {
+        normed = (float *)lcat_cuda_vae_dev_alloc(elems * sizeof(float));
+        qkv = (float *)lcat_cuda_vae_dev_alloc(3 * elems * sizeof(float));
+        proj_in = (float *)lcat_cuda_vae_dev_alloc(elems * sizeof(float));
+        proj_out = (float *)lcat_cuda_vae_dev_alloc(elems * sizeof(float));
+    } else {
+        normed = (float *)malloc(elems * sizeof(float));
+        qkv = (float *)malloc(3 * elems * sizeof(float));
+        proj_in = (float *)malloc(elems * sizeof(float));
+        proj_out = (float *)malloc(elems * sizeof(float));
+    }
     if (!normed || !qkv || !proj_in || !proj_out) {
         enc_fail(error, error_size, "VAE encoder attention OOM");
         goto done;
     }
-    if (!enc_norm_run(x->data, attn->gamma, c, t, h, w, normed,
-                      error, error_size))
+    if (!norm_run(x->data, attn->gamma, attn->d_gamma, c, t, h, w, normed,
+                  dev, error, error_size))
         goto done;
-    if (!enc_conv3d(&attn->qkv.desc, t, h, w, normed, attn->qkv.weight,
-                    attn->qkv.bias, qkv, error, error_size))
+    if (!conv_run(&attn->qkv.desc, &attn->qkv, normed, t, h, w, qkv, dev,
+                  error, error_size))
         goto done;
-    if (g_enc_gpu) {
-        if (!lcat_cuda_vae_attention_f32(qkv, c, t, (int)tokens, proj_in)) {
-            enc_fail(error, error_size, "vae encode attention (cuda): %s",
+    if (dev) {
+        if (!lcat_cuda_vae_attention_dev(qkv, c, t, (int)tokens, proj_in)) {
+            enc_fail(error, error_size, "vae encode attention (dev): %s",
                      lcat_cuda_last_error());
             goto done;
         }
@@ -636,13 +846,20 @@ static int attn_run(const enc_attn *attn, enc_act *x,
         }
         free(q); free(k); free(v); free(probs);
     }
-    if (!enc_conv3d(&attn->proj.desc, t, h, w, proj_in, attn->proj.weight,
-                    attn->proj.bias, proj_out, error, error_size))
+    if (!conv_run(&attn->proj.desc, &attn->proj, proj_in, t, h, w, proj_out,
+                  dev, error, error_size))
         goto done;
-    add_inplace(x->data, proj_out, elems);
+    add_run(x->data, proj_out, elems, dev);
     ok = 1;
 done:
-    free(normed); free(qkv); free(proj_in); free(proj_out);
+    if (dev) {
+        if (normed) lcat_cuda_vae_dev_free(normed);
+        if (qkv) lcat_cuda_vae_dev_free(qkv);
+        if (proj_in) lcat_cuda_vae_dev_free(proj_in);
+        if (proj_out) lcat_cuda_vae_dev_free(proj_out);
+    } else {
+        free(normed); free(qkv); free(proj_in); free(proj_out);
+    }
     return ok;
 }
 
@@ -664,27 +881,33 @@ static int resblock_run(const enc_resblock *rb, const enc_act *x,
         goto done;
     }
     if (rb->has_sc) {
-        if (!enc_conv3d(&rb->sc.desc, t, h, w, x->data, rb->sc.weight,
-                        rb->sc.bias, shortcut.data, error, error_size))
+        if (!conv_run(&rb->sc.desc, &rb->sc, x->data, t, h, w, shortcut.data,
+                      x->dev, error, error_size))
             goto done;
+    } else if (x->dev) {
+        if (!lcat_cuda_vae_copy_dev(shortcut.data, x->data, out_elems)) {
+            enc_fail(error, error_size, "VAE encoder shortcut copy: %s",
+                     lcat_cuda_last_error());
+            goto done;
+        }
     } else {
         memcpy(shortcut.data, x->data, out_elems * sizeof(float));
     }
-    if (!enc_norm_run(x->data, rb->g0, rb->in, t, h, w, hidden.data,
-                      error, error_size))
+    if (!norm_run(x->data, rb->g0, rb->d_g0, rb->in, t, h, w, hidden.data,
+                  x->dev, error, error_size))
         goto done;
-    silu_inplace(hidden.data, in_elems);
+    silu_run(hidden.data, in_elems, x->dev);
     if (!conv_cached(&rb->a, hidden.data, t, h, w, &slots[(*idx)++],
                      main.data, error, error_size))
         goto done;
-    if (!enc_norm_run(main.data, rb->g1, rb->out, t, h, w, main.data,
-                      error, error_size))
+    if (!norm_run(main.data, rb->g1, rb->d_g1, rb->out, t, h, w, main.data,
+                  x->dev, error, error_size))
         goto done;
-    silu_inplace(main.data, out_elems);
+    silu_run(main.data, out_elems, x->dev);
     if (!conv_cached(&rb->b, main.data, t, h, w, &slots[(*idx)++],
                      out->data, error, error_size))
         goto done;
-    add_inplace(out->data, shortcut.data, out_elems);
+    add_run(out->data, shortcut.data, out_elems, x->dev);
     ok = 1;
 done:
     act_free(&hidden); act_free(&main); act_free(&shortcut);
@@ -706,40 +929,48 @@ static int down3d_run(const enc_conv *spatial, const enc_conv *time_conv,
     float *ext = NULL;
     int ok = 0;
     *deferred = 0;
+    const int dev = x->dev;
+    /* A downsample slot only ever allocates tlast/deferred, never frames, so
+     * the device tag has to be set here or slot_free would hand a VRAM pointer
+     * to the host allocator. */
+    slot->dev = dev;
     if (!act_alloc(&sp, c, t, h2, w2)) {
         enc_fail(error, error_size, "VAE encoder downsample OOM");
         return 0;
     }
-    if (!conv_down2d(spatial, x->data, t, x->h, x->w, sp.data,
+    if (!conv_down2d(spatial, x->data, t, x->h, x->w, sp.data, dev,
                      error, error_size))
         goto done;
     if (!slot->tlast) {
-        if (!slot_ensure_plane(&slot->tlast, (size_t)c * plane,
+        if (!slot_ensure_plane(&slot->tlast, (size_t)c * plane, dev,
                                error, error_size))
             goto done;
         /* First chunk: store and pass the spatially downsampled frames
          * through unchanged, exactly like the reference's feat_cache[idx]=x. */
-        for (int ch = 0; ch < c; ++ch)
-            memcpy(slot->tlast + (size_t)ch * plane,
-                   sp.data + (size_t)ch * (size_t)t * plane +
-                       (size_t)(t - 1) * plane,
-                   plane * sizeof(float));
+        if (!frames_copy(slot->tlast, 1, 0, sp.data, t, t - 1, 1, c, plane, dev))
+            goto done;
         *out = sp;
         memset(&sp, 0, sizeof(sp));
         return 1;
     }
     {
         const int te = t + 1;
-        ext = (float *)malloc((size_t)c * (size_t)te * plane * sizeof(float));
+        if (dev) {
+            ext = (float *)lcat_cuda_vae_dev_alloc((size_t)c * (size_t)te *
+                                                   plane * sizeof(float));
+        } else {
+            ext = (float *)malloc((size_t)c * (size_t)te * plane *
+                                  sizeof(float));
+        }
         if (!ext) {
             enc_fail(error, error_size, "VAE encoder time_conv OOM");
             goto done;
         }
-        for (int ch = 0; ch < c; ++ch) {
-            float *dst = ext + (size_t)ch * (size_t)te * plane;
-            memcpy(dst, slot->tlast + (size_t)ch * plane, plane * sizeof(float));
-            memcpy(dst + plane, sp.data + (size_t)ch * (size_t)t * plane,
-                   (size_t)t * plane * sizeof(float));
+        if (!frames_copy(ext, te, 0, slot->tlast, 1, 0, 1, c, plane, dev) ||
+            !frames_copy(ext, te, 1, sp.data, t, 0, t, c, plane, dev)) {
+            enc_fail(error, error_size, "VAE encoder time_conv copy: %s",
+                     lcat_cuda_last_error());
+            goto done;
         }
     }
     {
@@ -753,42 +984,41 @@ static int down3d_run(const enc_conv *spatial, const enc_conv *time_conv,
             enc_fail(error, error_size, "VAE encoder time_conv OOM");
             goto done;
         }
-        if (!enc_conv3d(&time_conv->desc, t + 1, h2, w2, ext, time_conv->weight,
-                        time_conv->bias, out->data, error, error_size))
+        if (!conv_run(&time_conv->desc, time_conv, ext, t + 1, h2, w2,
+                      out->data, dev, error, error_size))
             goto done;
     }
     /* cache_x = x[:, :, -1:] of the spatially downsampled frames */
-    for (int ch = 0; ch < c; ++ch)
-        memcpy(slot->tlast + (size_t)ch * plane,
-               sp.data + (size_t)ch * (size_t)t * plane +
-                   (size_t)(t - 1) * plane,
-               plane * sizeof(float));
+    if (!frames_copy(slot->tlast, 1, 0, sp.data, t, t - 1, 1, c, plane, dev))
+        goto done;
     if (slot->deferred) {
         enc_act joined = {0};
         if (!act_alloc(&joined, c, out->t + 1, out->h, out->w)) {
             enc_fail(error, error_size, "VAE encoder deferred OOM");
             goto done;
         }
-        for (int ch = 0; ch < c; ++ch) {
-            float *dst = joined.data + (size_t)ch * (size_t)joined.t * plane;
-            memcpy(dst, slot->deferred + (size_t)ch * plane,
-                   plane * sizeof(float));
-            memcpy(dst + plane, out->data + (size_t)ch * (size_t)out->t * plane,
-                   (size_t)out->t * plane * sizeof(float));
+        if (!frames_copy(joined.data, joined.t, 0, slot->deferred, 1, 0, 1,
+                         c, plane, dev) ||
+            !frames_copy(joined.data, joined.t, 1, out->data, out->t, 0,
+                         out->t, c, plane, dev)) {
+            enc_fail(error, error_size, "VAE encoder deferred copy: %s",
+                     lcat_cuda_last_error());
+            act_free(&joined);
+            goto done;
         }
-        free(slot->deferred);
+        if (dev) lcat_cuda_vae_dev_free(slot->deferred);
+        else free(slot->deferred);
         slot->deferred = NULL;
         act_free(out);
         *out = joined;
     }
     if (out->t == 1 && !final) {
-        if (!slot_ensure_plane(&slot->deferred, (size_t)c * plane,
+        if (!slot_ensure_plane(&slot->deferred, (size_t)c * plane, dev,
                                error, error_size))
             goto done;
-        for (int ch = 0; ch < c; ++ch)
-            memcpy(slot->deferred + (size_t)ch * plane,
-                   out->data + (size_t)ch * (size_t)out->t * plane,
-                   plane * sizeof(float));
+        if (!frames_copy(slot->deferred, 1, 0, out->data, out->t, 0, 1,
+                         c, plane, dev))
+            goto done;
         act_free(out);
         *deferred = 1;
         ok = 1;
@@ -796,7 +1026,10 @@ static int down3d_run(const enc_conv *spatial, const enc_conv *time_conv,
     }
     ok = 1;
 done:
-    free(ext);
+    if (ext) {
+        if (dev) lcat_cuda_vae_dev_free(ext);
+        else free(ext);
+    }
     act_free(&sp);
     return ok;
 }
@@ -836,7 +1069,7 @@ static int enc_pass(lcat_wan21_vae_encoder *e, const float *x, int t,
         enc_act next = {0};
         if (!act_alloc(&next, e->down2d.desc.out_channels, t, h2, w2))
             goto oom;
-        if (!conv_down2d(&e->down2d, cur.data, t, h, w, next.data,
+        if (!conv_down2d(&e->down2d, cur.data, t, h, w, next.data, cur.dev,
                          error, error_size)) {
             act_free(&next);
             goto fail;
@@ -925,12 +1158,12 @@ static int enc_pass(lcat_wan21_vae_encoder *e, const float *x, int t,
         const size_t elems = (size_t)384 * (size_t)t * (size_t)h * (size_t)w;
         enc_act normed = {0}, out32 = {0};
         if (!act_alloc(&normed, 384, t, h, w)) goto oom;
-        if (!enc_norm_run(cur.data, e->head_gamma, 384, t, h, w, normed.data,
-                          error, error_size)) {
+        if (!norm_run(cur.data, e->head_gamma, e->d_head_gamma, 384, t, h, w,
+                      normed.data, cur.dev, error, error_size)) {
             act_free(&normed);
             goto fail;
         }
-        silu_inplace(normed.data, elems);
+        silu_run(normed.data, elems, cur.dev);
         if (!act_alloc(&out32, 32, t, h, w)) {
             act_free(&normed);
             goto oom;
@@ -967,9 +1200,15 @@ void lcat_wan21_vae_encode_shape(int t, int h, int w,
 }
 
 static void slot_free(enc_slot *s) {
-    free(s->frames);
-    free(s->tlast);
-    free(s->deferred);
+    if (s->dev) {
+        if (s->frames) lcat_cuda_vae_dev_free(s->frames);
+        if (s->tlast) lcat_cuda_vae_dev_free(s->tlast);
+        if (s->deferred) lcat_cuda_vae_dev_free(s->deferred);
+    } else {
+        free(s->frames);
+        free(s->tlast);
+        free(s->deferred);
+    }
     memset(s, 0, sizeof(*s));
 }
 
@@ -979,7 +1218,8 @@ int lcat_wan21_vae_encode(lcat_wan21_vae_encoder *e,
     enc_slot slots[ENC_CACHE_SLOTS];
     float *acc = NULL;
     int acc_t = 0, acc_c = 0, acc_h = 0, acc_w = 0;
-    float *chunk = NULL;
+    int acc_dev = 0;
+    float *chunk = NULL, *d_chunk = NULL;
     int used, iter, ok = 0;
 
     if (error && error_size) error[0] = 0;
@@ -1003,8 +1243,10 @@ int lcat_wan21_vae_encode(lcat_wan21_vae_encoder *e,
         enc_act produced = {0};
         int deferred = 0;
         int rc;
-        chunk = (float *)malloc((size_t)ENC_IN_CHANNELS * (size_t)n *
-                                (size_t)h * (size_t)w * sizeof(float));
+        const size_t chunk_bytes = (size_t)ENC_IN_CHANNELS * (size_t)n *
+                                   (size_t)h * (size_t)w * sizeof(float);
+        const float *chunk_in;
+        chunk = (float *)malloc(chunk_bytes);
         if (!chunk) {
             enc_fail(error, error_size, "VAE encoder chunk OOM");
             goto cleanup;
@@ -1016,10 +1258,22 @@ int lcat_wan21_vae_encode(lcat_wan21_vae_encoder *e,
                            (size_t)h * (size_t)w,
                    (size_t)n * (size_t)h * (size_t)w * sizeof(float));
         }
-        rc = enc_pass(e, chunk, n, h, w, i == iter - 1, slots, &produced,
+        chunk_in = chunk;
+        if (g_enc_gpu) {
+            d_chunk = (float *)lcat_cuda_vae_dev_alloc(chunk_bytes);
+            if (!d_chunk ||
+                !lcat_cuda_vae_upload(chunk, chunk_bytes, d_chunk)) {
+                enc_fail(error, error_size, "VAE encoder chunk upload: %s",
+                         lcat_cuda_last_error());
+                goto cleanup;
+            }
+            chunk_in = d_chunk;
+        }
+        rc = enc_pass(e, chunk_in, n, h, w, i == iter - 1, slots, &produced,
                       &deferred, error, error_size);
         free(chunk);
         chunk = NULL;
+        if (d_chunk) { lcat_cuda_vae_dev_free(d_chunk); d_chunk = NULL; }
         if (rc < 0) goto cleanup;
         if (rc == 0 || deferred) {
             if (produced.data) act_free(&produced);
@@ -1027,29 +1281,38 @@ int lcat_wan21_vae_encode(lcat_wan21_vae_encoder *e,
         }
         if (acc_t == 0) {
             acc = produced.data;
+            acc_dev = produced.dev;
             acc_t = produced.t;
             acc_c = produced.c;
             acc_h = produced.h;
             acc_w = produced.w;
+            produced.data = NULL;   /* ownership moved to acc */
         } else {
-            float *grown = (float *)malloc(
-                (size_t)acc_c * (size_t)(acc_t + produced.t) *
-                (size_t)acc_h * (size_t)acc_w * sizeof(float));
             const size_t plane = (size_t)acc_h * (size_t)acc_w;
+            const size_t total_t = (size_t)acc_t + (size_t)produced.t;
+            const size_t grown_bytes = (size_t)acc_c * total_t * plane *
+                                       sizeof(float);
+            float *grown = acc_dev
+                ? (float *)lcat_cuda_vae_dev_alloc(grown_bytes)
+                : (float *)malloc(grown_bytes);
             if (!grown) {
                 act_free(&produced);
                 enc_fail(error, error_size, "VAE encoder accumulate OOM");
                 goto cleanup;
             }
-            for (int c = 0; c < acc_c; ++c) {
-                float *dst = grown + (size_t)c * (size_t)(acc_t + produced.t) * plane;
-                memcpy(dst, acc + (size_t)c * (size_t)acc_t * plane,
-                       (size_t)acc_t * plane * sizeof(float));
-                memcpy(dst + (size_t)acc_t * plane,
-                       produced.data + (size_t)c * (size_t)produced.t * plane,
-                       (size_t)produced.t * plane * sizeof(float));
+            if (!frames_copy(grown, (int)total_t, 0, acc, acc_t, 0, acc_t,
+                             acc_c, plane, acc_dev) ||
+                !frames_copy(grown, (int)total_t, acc_t, produced.data,
+                             produced.t, 0, produced.t, acc_c, plane, acc_dev)) {
+                enc_fail(error, error_size, "VAE encoder accumulate: %s",
+                         lcat_cuda_last_error());
+                if (acc_dev) lcat_cuda_vae_dev_free(grown);
+                else free(grown);
+                act_free(&produced);
+                goto cleanup;
             }
-            free(acc);
+            if (acc_dev) lcat_cuda_vae_dev_free(acc);
+            else free(acc);
             acc = grown;
             acc_t += produced.t;
             act_free(&produced);
@@ -1063,27 +1326,43 @@ int lcat_wan21_vae_encode(lcat_wan21_vae_encoder *e,
     /* VAE-level conv1 (causal k1 32 -> 32) then chunk(2, dim=1) -> mu. */
     {
         const size_t plane = (size_t)acc_h * (size_t)acc_w;
-        float *mu = (float *)malloc((size_t)32 * (size_t)acc_t * plane *
-                                    sizeof(float));
+        const size_t mu_elems = (size_t)32 * (size_t)acc_t * plane;
+        const size_t mu_bytes = mu_elems * sizeof(float);
+        float *mu = acc_dev
+            ? (float *)lcat_cuda_vae_dev_alloc(mu_bytes)
+            : (float *)malloc(mu_bytes);
+        float *mu_host = mu;
         if (!mu) {
             enc_fail(error, error_size, "VAE encoder mu OOM");
             goto cleanup;
         }
-        if (!enc_conv3d(&e->mu_conv.desc, acc_t, acc_h, acc_w, acc,
-                        e->mu_conv.weight, e->mu_conv.bias, mu,
-                        error, error_size)) {
-            free(mu);
+        if (!conv_run(&e->mu_conv.desc, &e->mu_conv, acc, acc_t, acc_h, acc_w,
+                      mu, acc_dev, error, error_size)) {
+            if (acc_dev) lcat_cuda_vae_dev_free(mu);
+            else free(mu);
             goto cleanup;
+        }
+        if (acc_dev) {
+            mu_host = (float *)malloc(mu_bytes);
+            if (!mu_host ||
+                !lcat_cuda_vae_download(mu, mu_host, mu_bytes)) {
+                enc_fail(error, error_size, "VAE encoder mu download: %s",
+                         lcat_cuda_last_error());
+                free(mu_host);
+                lcat_cuda_vae_dev_free(mu);
+                goto cleanup;
+            }
+            lcat_cuda_vae_dev_free(mu);
         }
         for (int c = 0; c < ENC_Z_DIM; ++c) {
             const float inv = 1.0f / e->std[c];
             const float shift = e->mean[c];
-            const float *src = mu + (size_t)c * (size_t)acc_t * plane;
+            const float *src = mu_host + (size_t)c * (size_t)acc_t * plane;
             float *dst = out + (size_t)c * (size_t)acc_t * plane;
             for (size_t i = 0; i < (size_t)acc_t * plane; ++i)
                 dst[i] = (src[i] - shift) * inv;
         }
-        free(mu);
+        free(mu_host);
     }
     ok = 1;
 cleanup:
@@ -1098,7 +1377,9 @@ cleanup:
         fflush(stderr);
     }
     for (int i = 0; i < ENC_CACHE_SLOTS; ++i) slot_free(&slots[i]);
-    free(acc);
+    if (acc_dev) { if (acc) lcat_cuda_vae_dev_free(acc); }
+    else free(acc);
     free(chunk);
+    if (d_chunk) lcat_cuda_vae_dev_free(d_chunk);
     return ok;
 }

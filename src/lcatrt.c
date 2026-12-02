@@ -494,6 +494,75 @@ static int k5_resolve_speakers(gen_job *job, cJSON *req, k5_speakers *sp) {
     return LCATRT_OK;
 }
 
+/* P0-4: process-level cache of the UMT5-XXL prompt embedding.
+ *
+ * The encoder costs 6-10 s per generate() and the prompt is constant across
+ * repeated runs of the same job, so the embedding ([max_len, 4096] F32, ~8 MB)
+ * is worth keeping.  Keyed on (model path, prompt, max_len); the token ids and
+ * mask the encoder also fills are write-only in this file, so a hit can skip
+ * the whole call. */
+typedef struct {
+    int valid;
+    int max_len;
+    char *model;
+    char *prompt;
+    float *data;
+} lcat_text_cache;
+static lcat_text_cache g_text_cache;
+
+static char *text_cache_dup(const char *s) {
+    size_t n = s ? strlen(s) + 1 : 1;
+    char *p = (char *)malloc(n);
+    if (!p) return NULL;
+    if (s) memcpy(p, s, n); else p[0] = 0;
+    return p;
+}
+
+static int text_cache_get(const char *model, const char *prompt, int max_len,
+                          lcat_f32_tensor *out) {
+    if (!g_text_cache.valid || g_text_cache.max_len != max_len ||
+        !g_text_cache.model || !g_text_cache.prompt ||
+        strcmp(g_text_cache.model, model ? model : "") ||
+        strcmp(g_text_cache.prompt, prompt ? prompt : ""))
+        return 0;
+    {
+        const size_t n = (size_t)max_len * 4096;
+        float *copy = (float *)malloc(n * sizeof(float));
+        if (!copy) return 0;
+        memcpy(copy, g_text_cache.data, n * sizeof(float));
+        memset(out, 0, sizeof(*out));
+        out->ndim = 3;
+        out->shape[0] = 1;
+        out->shape[1] = max_len;
+        out->shape[2] = 4096;
+        out->data = copy;
+    }
+    return 1;
+}
+
+static void text_cache_put(const char *model, const char *prompt, int max_len,
+                           const lcat_f32_tensor *t) {
+    const size_t n = (size_t)max_len * 4096;
+    float *copy;
+    char *m, *p;
+    if (!t || !t->data || t->ndim != 3 || t->shape[1] != max_len ||
+        t->shape[2] != 4096)
+        return;
+    copy = (float *)malloc(n * sizeof(float));
+    m = text_cache_dup(model);
+    p = text_cache_dup(prompt);
+    if (!copy || !m || !p) { free(copy); free(m); free(p); return; }
+    memcpy(copy, t->data, n * sizeof(float));
+    free(g_text_cache.data);
+    free(g_text_cache.model);
+    free(g_text_cache.prompt);
+    g_text_cache.data = copy;
+    g_text_cache.model = m;
+    g_text_cache.prompt = p;
+    g_text_cache.max_len = max_len;
+    g_text_cache.valid = 1;
+}
+
 static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
                        int width, int height,
                        const char *audio_override, const char *out_override,
@@ -703,10 +772,14 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     ids = (int32_t *)calloc((size_t)max_len, sizeof(int32_t));
     mask = (uint8_t *)calloc((size_t)max_len, 1);
     if (!ids || !mask) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
-    if (!lcat_umt5_encode_text(h->models.text_encoder.path, prompt,
-                               ids, mask, max_len, &ctx3,
-                               job->error, sizeof(job->error))) {
-        status = LCATRT_ERR_GENERATE; goto cleanup;
+    if (!text_cache_get(h->models.text_encoder.path, prompt, (int)max_len,
+                        &ctx3)) {
+        if (!lcat_umt5_encode_text(h->models.text_encoder.path, prompt,
+                                   ids, mask, max_len, &ctx3,
+                                   job->error, sizeof(job->error))) {
+            status = LCATRT_ERR_GENERATE; goto cleanup;
+        }
+        text_cache_put(h->models.text_encoder.path, prompt, (int)max_len, &ctx3);
     }
     if (ctx3.ndim != 3 || ctx3.shape[0] != 1 ||
         ctx3.shape[1] != (int64_t)max_len || ctx3.shape[2] != 4096) {

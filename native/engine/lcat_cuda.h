@@ -181,6 +181,12 @@ int lcat_cuda_dev_lora_fold_bf16(void *w_bf16, int64_t in_dim, int64_t out_dim,
 int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
                              const float *sin, int64_t rows, int64_t dim,
                              int has_k);
+/* P0-2: same, but the tables hold one head's rotation per token
+ * ([rows/heads, head_dim]) instead of a head-duplicated [rows, dim] copy.
+ * dim must equal heads * head_dim. */
+int lcat_cuda_dev_apply_rope_heads(float *q, float *k, const float *cos,
+                                   const float *sin, int64_t rows, int64_t dim,
+                                   int64_t head_dim, int64_t heads, int has_k);
 int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
                             int heads, int dim, int seq, int kv_seq, int causal,
                             float *out);
@@ -318,6 +324,11 @@ int lcat_cuda_silu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
  * q and k are [n, heads, dim] and are modified in place. */
 int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
                              const float *cos, const float *sin);
+/* P0-2: same, but cos/sin hold one head's rotation per token
+ * ([rows/heads, head_dim]) instead of a head-duplicated [rows, dim] table. */
+int lcat_cuda_apply_rope_heads_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                                   const float *cos, const float *sin,
+                                   int64_t head_dim, int64_t heads);
 /* out = max(x, 0), used by MultiTalkAudioProjModel. */
 int lcat_cuda_relu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
 /* Apply per-token 1-D RoPE to q and k [n, heads, dim] using `pos` [n] floats:
@@ -415,6 +426,12 @@ int   lcat_cuda_vae_silu_dev(float *d_x, size_t n);
 int   lcat_cuda_vae_add_dev(float *d_x, const float *d_y, size_t n);
 int   lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n);
 int   lcat_cuda_vae_zero_dev(float *d_x, size_t n);
+/* Zero-pad a channel-major [C,T,h,w] volume into a caller-owned [C,T,hp,wp]
+ * device buffer (right/bottom pad only).  The Wan encoder's ZeroPad2d((0,1,0,1))
+ * + stride-2 downsample needs it, and doing it on the device keeps the
+ * activation resident instead of bouncing it through the host. */
+int   lcat_cuda_vae_pad_hw_dev(const float *d_src, float *d_dst,
+                               int c, int t, int h, int w, int hp, int wp);
 /* M8m: channel-major frame shuffle shared by the device streaming decoder:
  * dst[ch*dst_frames + dst_off + f] = src[ch*src_frames + src_off + f]. */
 int   lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,

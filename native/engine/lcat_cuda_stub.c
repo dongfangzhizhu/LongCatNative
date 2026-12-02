@@ -138,6 +138,12 @@ int lcat_cuda_dev_apply_rope(float *q, float *k, const float *c, const float *s,
                              int64_t r, int64_t d, int hk) {
     (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hk; return 0;
 }
+int lcat_cuda_dev_apply_rope_heads(float *q, float *k, const float *c,
+                                   const float *s, int64_t r, int64_t d,
+                                   int64_t hd, int64_t h, int hk) {
+    (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hd; (void)h;
+    (void)hk; return 0;
+}
 int lcat_cuda_dev_attention(const float *q, const float *k, const float *v,
                             int h, int d, int s, int ks, int c, float *o) {
     (void)q; (void)k; (void)v; (void)h; (void)d; (void)s; (void)ks; (void)c;
@@ -281,6 +287,11 @@ int lcat_cuda_silu_mul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                            lcat_f32_tensor *out) {
     (void)a; (void)b; (void)out; return 0;
 }
+int lcat_cuda_apply_rope_heads_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                                   const float *c, const float *s,
+                                   int64_t hd, int64_t h) {
+    (void)q; (void)k; (void)c; (void)s; (void)hd; (void)h; return 0;
+}
 int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
                              const float *cos, const float *sin) {
     (void)q; (void)k; (void)cos; (void)sin; return 0;
@@ -417,6 +428,11 @@ int lcat_cuda_vae_copy_dev(float *d_dst, const float *d_src, size_t n) {
     (void)d_dst; (void)d_src; (void)n; return 0;
 }
 int lcat_cuda_vae_zero_dev(float *d_x, size_t n) { (void)d_x; (void)n; return 0; }
+int lcat_cuda_vae_pad_hw_dev(const float *d_src, float *d_dst,
+                             int c, int t, int h, int w, int hp, int wp) {
+    (void)d_src; (void)d_dst; (void)c; (void)t; (void)h; (void)w;
+    (void)hp; (void)wp; return 0;
+}
 int lcat_cuda_vae_frames_copy_dev(const float *d_src, float *d_dst,
                                   int channels, int src_frames, int dst_frames,
                                   int src_off, int dst_off, int n,

@@ -174,45 +174,60 @@ int lcat_lora_init(lcat_lora_ctx *ctx, const char *dmd_path,
     return 1;
 }
 
-/* 1-layer GPU cache of raw BF16 LoRA weights (~26 MB VRAM). Avoids CPU
- * BF16->F32 conversion, CPU transpose, and repeated per-FFN-chunk uploads. */
+/* P0-3: whole-adapter GPU cache of raw BF16 LoRA weights (~1.1 GB for all 48
+ * layers).  It used to hold a single layer, so every layer change freed and
+ * re-uploaded ~25 MB synchronously: 1.2 GB of pageable PCIe traffic per
+ * forward, which made the lossless bypass delta 14x more expensive than the
+ * arithmetic it performs.  Uploading once per (ctx, adapter) removes that
+ * entirely and lets the int8 path drop its lossy in-place fold.
+ *
+ * f32 widened copies back the int8 fold, which works in the [n,k] orientation
+ * the ConvRot payload uses and so cannot reuse the bf16 [in,out] fold GEMM.
+ * They are filled only when something actually folds into an int8 weight. */
 typedef struct {
     const lcat_lora_ctx *ctx;
     int active;
-    int layer;
-    void *down_dev[LCAT_LORA_MODULE_COUNT];
-    void *up_dev[LCAT_LORA_MODULE_COUNT];
-    /* M11i: f32 widened copies for the int8 fold, which works in the [n,k]
-     * orientation the ConvRot payload uses and so cannot reuse the bf16
-     * [in,out] fold GEMM.  Only filled when something actually folds into an
-     * int8 weight. */
-    float *down_f32[LCAT_LORA_MODULE_COUNT];
-    float *up_f32[LCAT_LORA_MODULE_COUNT];
-} lora_layer_gpu_cache;
-static lora_layer_gpu_cache g_lora_gpu_cache = { NULL, -1, -1, {0}, {0} };
+    void *down_dev[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+    void *up_dev[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+    float *down_f32[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+    float *up_f32[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+} lora_all_gpu_cache;
+static lora_all_gpu_cache g_lora_gpu_cache;
 
 static void lora_gpu_cache_clear(void) {
-    for (int i = 0; i < LCAT_LORA_MODULE_COUNT; ++i) {
-        if (g_lora_gpu_cache.down_dev[i]) {
-            lcat_cuda_dev_free((float *)g_lora_gpu_cache.down_dev[i]);
-            g_lora_gpu_cache.down_dev[i] = NULL;
-        }
-        if (g_lora_gpu_cache.up_dev[i]) {
-            lcat_cuda_dev_free((float *)g_lora_gpu_cache.up_dev[i]);
-            g_lora_gpu_cache.up_dev[i] = NULL;
-        }
-        if (g_lora_gpu_cache.down_f32[i]) {
-            lcat_cuda_dev_free(g_lora_gpu_cache.down_f32[i]);
-            g_lora_gpu_cache.down_f32[i] = NULL;
-        }
-        if (g_lora_gpu_cache.up_f32[i]) {
-            lcat_cuda_dev_free(g_lora_gpu_cache.up_f32[i]);
-            g_lora_gpu_cache.up_f32[i] = NULL;
+    for (int l = 0; l < LCAT_LORA_LAYERS; ++l) {
+        for (int i = 0; i < LCAT_LORA_MODULE_COUNT; ++i) {
+            if (g_lora_gpu_cache.down_dev[l][i]) {
+                lcat_cuda_dev_free((float *)g_lora_gpu_cache.down_dev[l][i]);
+                g_lora_gpu_cache.down_dev[l][i] = NULL;
+            }
+            if (g_lora_gpu_cache.up_dev[l][i]) {
+                lcat_cuda_dev_free((float *)g_lora_gpu_cache.up_dev[l][i]);
+                g_lora_gpu_cache.up_dev[l][i] = NULL;
+            }
+            if (g_lora_gpu_cache.down_f32[l][i]) {
+                lcat_cuda_dev_free(g_lora_gpu_cache.down_f32[l][i]);
+                g_lora_gpu_cache.down_f32[l][i] = NULL;
+            }
+            if (g_lora_gpu_cache.up_f32[l][i]) {
+                lcat_cuda_dev_free(g_lora_gpu_cache.up_f32[l][i]);
+                g_lora_gpu_cache.up_f32[l][i] = NULL;
+            }
         }
     }
     g_lora_gpu_cache.ctx = NULL;
     g_lora_gpu_cache.active = -1;
-    g_lora_gpu_cache.layer = -1;
+}
+
+/* Bind the cache to the current (ctx, adapter).  Switching adapters drops the
+ * whole set; within one adapter every layer stays resident. */
+static void lora_cache_use(const lcat_lora_ctx *ctx) {
+    if (g_lora_gpu_cache.ctx != ctx ||
+        g_lora_gpu_cache.active != ctx->active) {
+        lora_gpu_cache_clear();
+        g_lora_gpu_cache.ctx = ctx;
+        g_lora_gpu_cache.active = ctx->active;
+    }
 }
 
 /* M9e: direct accounting of the bypass deltas, so "how much does the LoRA
@@ -441,15 +456,8 @@ static int lora_delta_dev_impl(const lcat_lora_ctx *ctx, int layer,
         const lcat_st_tensor *td = lcat_st_find(&a->header, dn);
         const lcat_st_tensor *tu = lcat_st_find(&a->header, un);
         if (td && tu && td->dtype == LCAT_T_DTYPE_BF16 && tu->dtype == LCAT_T_DTYPE_BF16) {
-            if (g_lora_gpu_cache.ctx != ctx ||
-                g_lora_gpu_cache.active != ctx->active ||
-                g_lora_gpu_cache.layer != layer) {
-                lora_gpu_cache_clear();
-                g_lora_gpu_cache.ctx = ctx;
-                g_lora_gpu_cache.active = ctx->active;
-                g_lora_gpu_cache.layer = layer;
-            }
-            if (!g_lora_gpu_cache.down_dev[module] || !g_lora_gpu_cache.up_dev[module]) {
+            lora_cache_use(ctx);
+            if (!g_lora_gpu_cache.down_dev[layer][module] || !g_lora_gpu_cache.up_dev[layer][module]) {
                 const void *dp = NULL, *up_p = NULL;
                 size_t dbytes = 0, ubytes = 0;
                 uint8_t *d_alloc = NULL, *u_alloc = NULL;
@@ -476,13 +484,13 @@ static int lora_delta_dev_impl(const lcat_lora_ctx *ctx, int layer,
                           lcat_cuda_last_error());
                     return 0;
                 }
-                g_lora_gpu_cache.down_dev[module] = d_dn;
-                g_lora_gpu_cache.up_dev[module] = d_up;
+                g_lora_gpu_cache.down_dev[layer][module] = d_dn;
+                g_lora_gpu_cache.up_dev[layer][module] = d_up;
             }
             if (!lcat_cuda_dev_lora_bf16_add(x_dev, rows, (int64_t)m->in_dim,
-                                             g_lora_gpu_cache.down_dev[module],
+                                             g_lora_gpu_cache.down_dev[layer][module],
                                              (int64_t)m->rank,
-                                             g_lora_gpu_cache.up_dev[module],
+                                             g_lora_gpu_cache.up_dev[layer][module],
                                              (int64_t)m->out_dim, scale, out_dev)) {
                 failf(error, error_size, "lora_delta_dev: bf16 GEMM: %s",
                       lcat_cuda_last_error());
@@ -619,14 +627,8 @@ static int lora_fold_impl(const lcat_lora_ctx *ctx, int layer,
         failf(error, error_size, "lora_fold: %s is not bf16", m->name);
         return 0;
     }
-    if (g_lora_gpu_cache.ctx != ctx || g_lora_gpu_cache.active != ctx->active ||
-        g_lora_gpu_cache.layer != layer) {
-        lora_gpu_cache_clear();
-        g_lora_gpu_cache.ctx = ctx;
-        g_lora_gpu_cache.active = ctx->active;
-        g_lora_gpu_cache.layer = layer;
-    }
-    if (!g_lora_gpu_cache.down_dev[module] || !g_lora_gpu_cache.up_dev[module]) {
+    lora_cache_use(ctx);
+    if (!g_lora_gpu_cache.down_dev[layer][module] || !g_lora_gpu_cache.up_dev[layer][module]) {
         const void *dp = NULL, *up_p = NULL;
         size_t dbytes = 0, ubytes = 0;
         uint8_t *d_alloc = NULL, *u_alloc = NULL;
@@ -653,14 +655,14 @@ static int lora_fold_impl(const lcat_lora_ctx *ctx, int layer,
                   lcat_cuda_last_error());
             return 0;
         }
-        g_lora_gpu_cache.down_dev[module] = d_dn;
-        g_lora_gpu_cache.up_dev[module] = d_up;
+        g_lora_gpu_cache.down_dev[layer][module] = d_dn;
+        g_lora_gpu_cache.up_dev[layer][module] = d_up;
     }
     if (!lcat_cuda_dev_lora_fold_bf16(w_bf16, (int64_t)m->in_dim,
                                       (int64_t)m->out_dim,
-                                      g_lora_gpu_cache.down_dev[module],
+                                      g_lora_gpu_cache.down_dev[layer][module],
                                       (int64_t)m->rank,
-                                      g_lora_gpu_cache.up_dev[module], scale)) {
+                                      g_lora_gpu_cache.up_dev[layer][module], scale)) {
         failf(error, error_size, "lora_fold: GEMM: %s", lcat_cuda_last_error());
         return 0;
     }
@@ -731,14 +733,8 @@ int lcat_lora_fold_into_i8(const lcat_lora_ctx *ctx, int layer,
         return 0;
     }
 
-    if (g_lora_gpu_cache.ctx != ctx || g_lora_gpu_cache.active != ctx->active ||
-        g_lora_gpu_cache.layer != layer) {
-        lora_gpu_cache_clear();
-        g_lora_gpu_cache.ctx = ctx;
-        g_lora_gpu_cache.active = ctx->active;
-        g_lora_gpu_cache.layer = layer;
-    }
-    if (!g_lora_gpu_cache.down_f32[module] || !g_lora_gpu_cache.up_f32[module]) {
+    lora_cache_use(ctx);
+    if (!g_lora_gpu_cache.down_f32[layer][module] || !g_lora_gpu_cache.up_f32[layer][module]) {
         const void *dp = NULL, *up_p = NULL;
         size_t dbytes = 0, ubytes = 0;
         uint8_t *d_alloc = NULL, *u_alloc = NULL;
@@ -775,14 +771,14 @@ int lcat_lora_fold_into_i8(const lcat_lora_ctx *ctx, int layer,
                   lcat_cuda_last_error());
             return 0;
         }
-        g_lora_gpu_cache.down_f32[module] = f_d;
-        g_lora_gpu_cache.up_f32[module] = f_u;
+        g_lora_gpu_cache.down_f32[layer][module] = f_d;
+        g_lora_gpu_cache.up_f32[layer][module] = f_u;
     }
 
     g_lora_fold_calls++;
     if (!lcat_cuda_convrot_fold_i8(w_i8, w_scale, n, k,
-                                   g_lora_gpu_cache.up_f32[module],
-                                   g_lora_gpu_cache.down_f32[module],
+                                   g_lora_gpu_cache.up_f32[layer][module],
+                                   g_lora_gpu_cache.down_f32[layer][module],
                                    (int64_t)m->rank, alpha)) {
         failf(error, error_size, "lora_fold_i8: %s: %s", m->name,
               lcat_cuda_last_error());

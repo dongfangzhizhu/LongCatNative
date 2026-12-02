@@ -283,7 +283,7 @@ static size_t dit_act_peak_estimate(int64_t rows, int64_t cond_kv,
      * free VRAM the residency budget may hand to I8 weights, and on segment 1
      * (cond 7800) that is ~1 GB. */
     size_t condc = (size_t)cond_kv * D * f32 * 6         /* workspace */
-                 + (size_t)cond_kv * D * f32 * 2         /* d_pe_cond */
+                 + (size_t)cond_kv * LCAT_DIT_HEAD_DIM * f32 * 2 /* d_pe_cond */
                  + (size_t)cond_kv * D * 2;              /* bf16 scratch */
     size_t peak = self_ > ffnc ? self_ : ffnc;
     if (cross > peak) peak = cross;
@@ -520,13 +520,6 @@ typedef struct {
      * dequant entirely. */
     void *qi[LCAT_DIT_DEVW_COUNT];
     float *qsc[LCAT_DIT_DEVW_COUNT];
-    /* M11i: which resident layers already carry the folded bypass LoRA.
-     * A resident payload lives for the whole job, so folding it twice would
-     * double-apply the adapter; the streaming scratch is re-uploaded every
-     * layer and therefore must be re-folded every time, so it is never
-     * recorded here. */
-    unsigned short fold_mask[64];
-    int fold_adapter;
     lcat_dev_resident resident;
     /* M8t: host-side bf16 cache of blocks.N.modulation.1.weight, already in the
      * GEMM's [512, 6*dim] layout.  The matrix is 50 MB of F32 per block and the
@@ -1150,11 +1143,16 @@ static int dit_self_attention(const lcat_f32_tensor *q, const lcat_f32_tensor *k
     return ok;
 }
 
-/* Build per-token 3D RoPE cos/sin from (t,h,w) positions, axes (44,42,42). */
+/* Build per-token 3D RoPE cos/sin from (t,h,w) positions, axes (44,42,42).
+ *
+ * P0-2: the table is per token, not per (token, head).  Every head sees the
+ * same 128-dim rotation, so storing 32 copies was 1.53 GB of pure waste on a
+ * 32k-token segment; the kernel now indexes head 0 for all of them. */
 static int build_rope(const int32_t *positions, int n, int heads,
                       float **cos_out, float **sin_out) {
     const int axes[3] = {44, 42, 42};
-    size_t count = (size_t)n * (size_t)heads * LCAT_DIT_HEAD_DIM;
+    (void)heads;
+    size_t count = (size_t)n * LCAT_DIT_HEAD_DIM;
     float *cos = (float *)malloc(count * sizeof(float));
     float *sin = (float *)malloc(count * sizeof(float));
     if (!cos || !sin) { free(cos); free(sin); *cos_out = *sin_out = NULL; return 0; }
@@ -1175,11 +1173,10 @@ static int build_rope(const int32_t *positions, int n, int heads,
                 off += 2;  /* interleaved pair: even lane holds cos/sin */
             }
         }
-        for (int h = 0; h < heads; ++h) {
-            size_t off_row = ((size_t)tok * heads + h) * LCAT_DIT_HEAD_DIM;
-            memcpy(cos + off_row, cos_values, sizeof(cos_values));
-            memcpy(sin + off_row, sin_values, sizeof(sin_values));
-        }
+        memcpy(cos + (size_t)tok * LCAT_DIT_HEAD_DIM, cos_values,
+               sizeof(cos_values));
+        memcpy(sin + (size_t)tok * LCAT_DIT_HEAD_DIM, sin_values,
+               sizeof(sin_values));
     }
     *cos_out = cos; *sin_out = sin;
     return 1;
@@ -2025,8 +2022,9 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
         if (ok)
             ok = lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
                  lcat_cuda_dev_rmsnorm(d_k, d_knw, rows * H, HD, d_k) &&
-                 lcat_cuda_dev_apply_rope(d_q, d_k, d_pe_cond,
-                                          d_pe_cond + rows * D, rows, D, 1);
+                 lcat_cuda_dev_apply_rope_heads(d_q, d_k, d_pe_cond,
+                                                d_pe_cond + rows * LCAT_DIT_HEAD_DIM,
+                                                rows, D, LCAT_DIT_HEAD_DIM, 1, 1);
         if (!ok) { failf(error, size, "cond dev qkv: %s", lcat_cuda_last_error()); goto done; }
         /* forward_cond: reference frames and condition frames attend separately */
         {
@@ -2199,7 +2197,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         goto done;
     }
     d_cos = d_pe_noise;
-    d_sin = d_pe_noise + rows * D;
+    d_sin = d_pe_noise + rows * LCAT_DIT_HEAD_DIM;
     if ((own_x && !lcat_cuda_dev_upload(d_x, x_noise->data, (size_t)rows * D)) ||
         !lcat_cuda_dev_upload(d_gate, m_noise[2], (size_t)D) ||
         !lcat_cuda_dev_upload(d_m0, m_noise[0], (size_t)D) ||
@@ -2247,7 +2245,8 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     if (ok)
         ok = lcat_cuda_dev_rmsnorm(d_q, d_qnw, rows * H, HD, d_q) &&
              lcat_cuda_dev_rmsnorm(d_k, d_knw, rows * H, HD, d_k) &&
-             lcat_cuda_dev_apply_rope(d_q, d_k, d_cos, d_sin, rows, D, 1);
+             lcat_cuda_dev_apply_rope_heads(d_q, d_k, d_cos, d_sin, rows, D,
+                                            LCAT_DIT_HEAD_DIM, 1, 1);
     if (g_dit_fine) {
         lcat_cuda_dev_sync();
         g_dit_rms_ms += dit_now_ms() - t_proj0;
@@ -2511,45 +2510,42 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                         const int resident_layer =
                             wpool->resident.ready && layer >= 0 &&
                             layer < wpool->resident.count;
-                        const int adapter = lora->active;
-                        if (wpool->fold_adapter != adapter) {
-                            memset(wpool->fold_mask, 0, sizeof(wpool->fold_mask));
-                            wpool->fold_adapter = adapter;
-                        }
+                        /* P0-3: never fold into a resident payload.  It
+                         * outlives the DMD -> OPSD switch, so an in-place
+                         * fold stays applied and the second adapter stacks on
+                         * top of the first (the 7 dB regression of M11i).
+                         * Resident layers keep the lossless bypass delta
+                         * instead; the streaming scratch is re-uploaded from
+                         * the checkpoint before every fold, so folding it is
+                         * safe and free.  The all-or-nothing rule below still
+                         * holds: a layer either folds every module or none. */
                         int want = 0, i8_folded = 0, i8_fail = 0;
-                        for (int i = 0; i < fn; ++i)
-                            if (fold_map[i] >= 0 && devw.i8[i] && devw.sc[i])
-                                want++;
-                        for (int i = 0; i < fn; ++i) {
-                            if (fold_map[i] < 0 || !devw.i8[i] || !devw.sc[i])
-                                continue;
-                            if (resident_layer &&
-                                ((wpool->fold_mask[layer] >> i) & 1)) {
-                                i8_folded++;   /* already folded by an earlier forward */
-                                continue;
-                            }
-                            if (!lcat_lora_fold_into_i8(
-                                    lora, layer,
-                                    (lcat_lora_module_id)fold_map[i],
-                                    devw.i8[i], devw.sc[i], 0, 0,
-                                    werr, sizeof(werr))) {
-                                failf(error, size, "L%d lora fold i8: %s",
-                                      layer, werr);
-                                i8_fail++;
-                            } else {
-                                i8_folded++;
+                        if (!resident_layer) {
+                            for (int i = 0; i < fn; ++i)
+                                if (fold_map[i] >= 0 && devw.i8[i] && devw.sc[i])
+                                    want++;
+                            for (int i = 0; i < fn; ++i) {
+                                if (fold_map[i] < 0 || !devw.i8[i] || !devw.sc[i])
+                                    continue;
+                                if (!lcat_lora_fold_into_i8(
+                                        lora, layer,
+                                        (lcat_lora_module_id)fold_map[i],
+                                        devw.i8[i], devw.sc[i], 0, 0,
+                                        werr, sizeof(werr))) {
+                                    failf(error, size, "L%d lora fold i8: %s",
+                                          layer, werr);
+                                    i8_fail++;
+                                } else {
+                                    i8_folded++;
+                                }
                             }
                         }
                         /* All-or-nothing, same reasoning as the bf16 branch:
                          * dropping the deltas after a partial fold would leave
                          * some modules with the adapter applied twice and the
                          * rest not at all. */
-                        if (!i8_fail && want > 0 && i8_folded == want) {
-                            if (resident_layer && i8_folded)
-                                wpool->fold_mask[layer] =
-                                    (unsigned short)((1u << fn) - 1u);
+                        if (!i8_fail && want > 0 && i8_folded == want)
                             dev_lora = NULL;
-                        }
                         if (g_dit_prof) {
                             fprintf(stderr, "dit-lorafold-i8 layer %d (%d/%d)\n",
                                     layer, i8_folded, want);
@@ -2732,9 +2728,11 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         dump_dit("c_qnorm", &qn_out);
         dump_dit("c_knorm", &kn_out);
         dump_dit("c_v", &v);
-        /* pe_cond holds [cos(n,dim), sin(n,dim)] back to back. */
-        CALL(lcat_cuda_apply_rope_f32(&qn_out, &kn_out,
-              pe_cond, pe_cond + cond_len * LCAT_DIT_DIM), "rope cond");
+        /* pe_cond holds [cos(n,head_dim), sin(n,head_dim)] back to back;
+         * every head shares the same rotation. */
+        CALL(lcat_cuda_apply_rope_heads_f32(&qn_out, &kn_out,
+              pe_cond, pe_cond + cond_len * LCAT_DIT_HEAD_DIM,
+              LCAT_DIT_HEAD_DIM, LCAT_DIT_HEADS), "rope cond");
         dump_dit("c_qrope", &qn_out);
         dump_dit("c_krope", &kn_out);
 
@@ -2853,8 +2851,9 @@ cond_stream_done:
         dump_dit("n_qnorm", &qn_out);
         dump_dit("n_knorm", &kn_out);
         dump_dit("n_v", &v);
-        CALL(lcat_cuda_apply_rope_f32(&qn_out, &kn_out,
-              pe_noise, pe_noise + noise_len * LCAT_DIT_DIM), "rope noise");
+        CALL(lcat_cuda_apply_rope_heads_f32(&qn_out, &kn_out,
+              pe_noise, pe_noise + noise_len * LCAT_DIT_HEAD_DIM,
+              LCAT_DIT_HEAD_DIM, LCAT_DIT_HEADS), "rope noise");
         dump_dit("n_qrope", &qn_out);
         dump_dit("n_krope", &kn_out);
 
@@ -3759,9 +3758,12 @@ int lcat_dit_forward(const char *model_path,
         if (!build_rope(pos_cond, cond_len, LCAT_DIT_HEADS, &c, &s) ||
             !c || !s) { failf(error, error_size, "rope cond failed"); free(c); free(s); goto cleanup; }
         /* apply_rope takes two separate cos/sin arrays, each [n,dim] */
-        pe_cond = (float *)malloc((size_t)cond_len * 2 * LCAT_DIT_DIM * sizeof(float));
-        memcpy(pe_cond, c, (size_t)cond_len * LCAT_DIT_DIM * sizeof(float));
-        memcpy(pe_cond + cond_len * LCAT_DIT_DIM, s, (size_t)cond_len * LCAT_DIT_DIM * sizeof(float));
+        pe_cond = (float *)malloc((size_t)cond_len * 2 * LCAT_DIT_HEAD_DIM *
+                                  sizeof(float));
+        memcpy(pe_cond, c,
+               (size_t)cond_len * LCAT_DIT_HEAD_DIM * sizeof(float));
+        memcpy(pe_cond + (size_t)cond_len * LCAT_DIT_HEAD_DIM, s,
+               (size_t)cond_len * LCAT_DIT_HEAD_DIM * sizeof(float));
         free(c); free(s);
     }
     if (!rope_hit) {
@@ -3780,29 +3782,34 @@ int lcat_dit_forward(const char *model_path,
             float *c = NULL, *s = NULL;
             if (!build_rope(pos_noise, noise_len, LCAT_DIT_HEADS, &c, &s) ||
                 !c || !s) { failf(error, error_size, "rope noise failed"); free(c); free(s); goto cleanup; }
-            pe_noise = (float *)malloc((size_t)noise_len * 2 * LCAT_DIT_DIM * sizeof(float));
-            memcpy(pe_noise, c, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
-            memcpy(pe_noise + noise_len * LCAT_DIT_DIM, s, (size_t)noise_len * LCAT_DIT_DIM * sizeof(float));
+            pe_noise = (float *)malloc((size_t)noise_len * 2 *
+                                       LCAT_DIT_HEAD_DIM * sizeof(float));
+            memcpy(pe_noise, c,
+                   (size_t)noise_len * LCAT_DIT_HEAD_DIM * sizeof(float));
+            memcpy(pe_noise + (size_t)noise_len * LCAT_DIT_HEAD_DIM, s,
+                   (size_t)noise_len * LCAT_DIT_HEAD_DIM * sizeof(float));
             free(c); free(s);
         }
         /* M8e: upload the RoPE table to the device once per forward instead of
          * twice per layer (48 layers x ~1 GB at 32k tokens).  Failure is benign:
          * d_pe_noise stays NULL, self_attn_dev reports it and the host path
          * (still holding pe_noise) takes over. */
-        d_pe_noise = lcat_cuda_dev_alloc((size_t)noise_len * 2 * LCAT_DIT_DIM);
+        d_pe_noise = lcat_cuda_dev_alloc((size_t)noise_len * 2 *
+                                         LCAT_DIT_HEAD_DIM);
         if (!d_pe_noise ||
             !lcat_cuda_dev_upload(d_pe_noise, pe_noise,
-                                  (size_t)noise_len * 2 * LCAT_DIT_DIM)) {
+                                  (size_t)noise_len * 2 * LCAT_DIT_HEAD_DIM)) {
             lcat_cuda_dev_free(d_pe_noise);
             d_pe_noise = NULL;
         }
         /* M2-2: same table for the cond stream, which now runs on the device
          * too.  Uploaded once per forward because the cond chain runs 48 times. */
         if (dit_dev_enabled() && cond_len > 0 && pe_cond) {
-            d_pe_cond = lcat_cuda_dev_alloc((size_t)cond_len * 2 * LCAT_DIT_DIM);
+            d_pe_cond = lcat_cuda_dev_alloc((size_t)cond_len * 2 *
+                                            LCAT_DIT_HEAD_DIM);
             if (!d_pe_cond ||
                 !lcat_cuda_dev_upload(d_pe_cond, pe_cond,
-                                      (size_t)cond_len * 2 * LCAT_DIT_DIM)) {
+                                      (size_t)cond_len * 2 * LCAT_DIT_HEAD_DIM)) {
                 lcat_cuda_dev_free(d_pe_cond);
                 d_pe_cond = NULL;
             }

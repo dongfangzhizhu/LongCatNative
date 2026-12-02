@@ -2522,15 +2522,23 @@ fail:
     return 0;
 }
 
+/* dim is the row width of q/k (head_dim for a [tokens, heads, head_dim] view,
+ * heads*head_dim for a flat [tokens, D] one), while the cos/sin tables hold
+ * one head's worth per token.  heads is the number of q rows that share one
+ * table row: 32 for the 3-D view (rows are token/head pairs), 1 for the flat
+ * one (a row is a whole token).  head_dim is one head's width. */
 __global__ void lcat_apply_rope_kernel(float *q, float *k, const float *cos,
-                                       const float *sin, int pairs, int dim, int has_k) {
+                                       const float *sin, int pairs, int dim,
+                                       int head_dim, int heads, int has_k) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     int pair_index = i % (dim / 2);
     int row = i / (dim / 2);
     int64_t base = (int64_t)row * dim + pair_index * 2;
-    float c = cos[(int64_t)row * dim + pair_index * 2];
-    float s = sin[(int64_t)row * dim + pair_index * 2];
+    int64_t cbase = (int64_t)(row / heads) * head_dim +
+                    (int64_t)(pair_index % (head_dim / 2)) * 2;
+    float c = cos[cbase];
+    float s = sin[cbase];
     float q0 = q[base], q1 = q[base + 1];
     q[base] = q0 * c - q1 * s;
     q[base + 1] = q0 * s + q1 * c;
@@ -2541,12 +2549,18 @@ __global__ void lcat_apply_rope_kernel(float *q, float *k, const float *cos,
     }
 }
 
-int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
-                             const float *cos, const float *sin) {
+/* Host entry shared by both table conventions.  head_dim is one head's width;
+ * heads is the number of q rows that share a table row (see the kernel). */
+static int rope_host_apply(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                           const float *cos, const float *sin,
+                           int64_t head_dim, int64_t heads) {
     if (!q || !q->data || !cos || !sin || q->ndim < 2) return 0;
     int64_t dim = q->shape[q->ndim - 1], rows = 1;
     for (int i = 0; i < q->ndim - 1; ++i) rows *= q->shape[i];
     if (dim < 2 || (dim & 1) || rows <= 0 || dim > INT_MAX) return 0;
+    if (head_dim < 2 || (head_dim & 1) || dim % head_dim || heads < 1 ||
+        rows % heads)
+        return 0;
     int64_t n = rows * dim, pairs = n / 2;
     if (pairs > INT_MAX) return 0;
     int has_k = k && k->data ? 1 : 0;
@@ -2559,10 +2573,13 @@ int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
     int threads = 256, blocks = (int)((pairs + threads - 1) / threads);
     if (!upload_array(q->data, (size_t)n, &d_q)) return 0;
     if (has_k && !upload_array(k->data, (size_t)n, &d_k)) goto fail;
-    if (!upload_array(cos, (size_t)n, &d_c)) goto fail;
-    if (!upload_array(sin, (size_t)n, &d_s)) goto fail;
+    {
+        const size_t table = (size_t)(rows / heads) * (size_t)head_dim;
+        if (!upload_array(cos, table, &d_c)) goto fail;
+        if (!upload_array(sin, table, &d_s)) goto fail;
+    }
     lcat_apply_rope_kernel<<<blocks, threads>>>(d_q, has_k ? d_k : d_q,
-        d_c, d_s, (int)pairs, (int)dim, has_k);
+        d_c, d_s, (int)pairs, (int)dim, (int)head_dim, (int)heads, has_k);
     if (!finish_kernel()) goto fail;
     {
         cudaError_t err = cudaMemcpy(q->data, d_q, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
@@ -2577,6 +2594,20 @@ int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
 fail:
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_c); cudaFree(d_s);
     return 0;
+}
+
+/* Legacy table: one cos/sin row per q row (the rotation duplicated per head). */
+int lcat_cuda_apply_rope_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                             const float *cos, const float *sin) {
+    if (!q || q->ndim < 2) return 0;
+    return rope_host_apply(q, k, cos, sin, q->shape[q->ndim - 1], 1);
+}
+
+/* P0-2 table: one cos/sin row per token ([rows/heads, head_dim]). */
+int lcat_cuda_apply_rope_heads_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
+                                   const float *cos, const float *sin,
+                                   int64_t head_dim, int64_t heads) {
+    return rope_host_apply(q, k, cos, sin, head_dim, heads);
 }
 
 __global__ void lcat_silu_kernel(const float *x, float *out, int n) {
@@ -4267,6 +4298,41 @@ int lcat_cuda_vae_zero_dev(float *d_x, size_t n) {
     if (!d_x || !n) return set_error_msg("vae_zero: bad arguments");
     return set_cuda_error("cudaMemset(vae zero)",
                           cudaMemset(d_x, 0, n * sizeof(float)));
+}
+
+/* Right/bottom zero pad of a channel-major [C,T,h,w] volume into [C,T,hp,wp].
+ * One pass, no host staging. */
+__global__ void lcat_vae_pad_hw_kernel(const float *__restrict__ src,
+                                       float *__restrict__ dst,
+                                       int c, int t, int h, int w,
+                                       int hp, int wp) {
+    const long plane = (long)hp * wp;
+    const long total = (long)c * t * plane;
+    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (long)gridDim.x * blockDim.x) {
+        const int x = (int)(idx % wp);
+        long r = idx / wp;
+        const int y = (int)(r % hp);
+        r /= hp;
+        const int f = (int)(r % t);
+        const int ch = (int)(r / t);
+        float v = 0.0f;
+        if (y < h && x < w)
+            v = src[((long)ch * t + f) * (long)h * w + (long)y * w + x];
+        dst[idx] = v;
+    }
+}
+
+int lcat_cuda_vae_pad_hw_dev(const float *d_src, float *d_dst,
+                             int c, int t, int h, int w, int hp, int wp) {
+    if (!d_src || !d_dst || c < 1 || t < 1 || h < 1 || w < 1 ||
+        hp < h || wp < w)
+        return set_error_msg("vae_pad_hw: bad arguments");
+    const long total = (long)c * t * hp * wp;
+    int blocks = (int)((total + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_vae_pad_hw_kernel<<<blocks, 256>>>(d_src, d_dst, c, t, h, w, hp, wp);
+    return set_cuda_error("vae_pad_hw_dev", cudaGetLastError());
 }
 
 int lcat_cuda_vae_conv3d_dev(const lcat_conv3d_desc *desc,
@@ -6715,16 +6781,28 @@ int lcat_cuda_dev_scale_add(float *dst, const float *src, float scale,
 
 /* In-place 3D RoPE on device-resident q and k ([rows, dim], cos/sin are
  * [rows, dim] each, back to back in the caller's pe buffer). */
-int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
-                             const float *sin, int64_t rows, int64_t dim,
-                             int has_k) {
-    if (!q || !cos || !sin || rows <= 0 || dim <= 0 || (dim & 1))
-        return set_error_msg("dev_apply_rope: bad arguments");
+int lcat_cuda_dev_apply_rope_heads(float *q, float *k, const float *cos,
+                                   const float *sin, int64_t rows, int64_t dim,
+                                   int64_t head_dim, int64_t heads, int has_k) {
+    if (!q || !cos || !sin || rows <= 0 || dim <= 0 || (dim & 1) ||
+        head_dim < 2 || (head_dim & 1) || heads < 1 || dim % head_dim != 0 ||
+        rows % heads != 0)
+        return set_error_msg("dev_apply_rope_heads: bad arguments");
     int64_t pairs = rows * (dim / 2);
     if (pairs > INT_MAX) return set_error_msg("dev_apply_rope: too many pairs");
     lcat_apply_rope_kernel<<<(int)((pairs + 255) / 256), 256>>>(
-        q, has_k ? k : NULL, cos, sin, (int)pairs, (int)dim, has_k);
+        q, has_k ? k : NULL, cos, sin, (int)pairs, (int)dim, (int)head_dim,
+        (int)heads, has_k);
     return 1;
+}
+
+/* Legacy form: the table repeats the same rotation for every head, so the
+ * row width is one head's width. */
+int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
+                             const float *sin, int64_t rows, int64_t dim,
+                             int has_k) {
+    return lcat_cuda_dev_apply_rope_heads(q, k, cos, sin, rows, dim, dim, 1,
+                                          has_k);
 }
 
 /* Self/cross attention over device-resident [seq, heads, dim] tensors. */

@@ -928,6 +928,115 @@ static int rope_cache_enabled(void) {
     return !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
 }
 
+/* D-2: Segment-level Cross-Attn Text K/V cache across denoising steps.
+ * Text embeddings t2 [ctx, 4096] are identical across all denoising steps in a
+ * segment, so post-k_norm K and V for each layer are computed once on step 0
+ * and reused verbatim on steps 1..N-1 (skipping 96 K/V GEMMs + LoRA + k_norm).
+ * Capped at 512 MB total VRAM (384 MB at ctx=512 x 48 layers) and freed in
+ * lcat_dit_release_cache(). */
+typedef struct {
+    int valid;
+    char model_path[1400];
+    int64_t ctx;
+    uint64_t t2_hash;
+    int lora_id;
+    float lora_strength;
+    int use_i8;
+    int is_bf16;
+    size_t total_bytes;
+    void *d_k[48];
+    void *d_v[48];
+} lcat_text_kv_cache;
+static lcat_text_kv_cache g_text_kv_cache = {0};
+
+static int text_kv_cache_enabled(void) {
+    const char *e = getenv("LCAT_DIT_TEXT_KV_CACHE");
+    return !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+}
+
+static void text_kv_cache_free(void) {
+    for (int i = 0; i < 48; ++i) {
+        if (g_text_kv_cache.d_k[i]) lcat_cuda_dev_free((float *)g_text_kv_cache.d_k[i]);
+        if (g_text_kv_cache.d_v[i]) lcat_cuda_dev_free((float *)g_text_kv_cache.d_v[i]);
+    }
+    memset(&g_text_kv_cache, 0, sizeof(g_text_kv_cache));
+}
+
+static uint64_t hash_f32_fnv1a(const float *data, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint32_t *p = (const uint32_t *)data;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void text_kv_cache_prepare(const char *model_path, int64_t ctx,
+                                  const float *t2_data, const lcat_lora_ctx *lora,
+                                  int use_i8, int is_bf16) {
+    if (!text_kv_cache_enabled() || !is_bf16 || !model_path || !t2_data || ctx <= 0) {
+        if (g_text_kv_cache.valid) text_kv_cache_free();
+        return;
+    }
+    const uint64_t h = hash_f32_fnv1a(t2_data, (size_t)ctx * LCAT_DIT_DIM);
+    const int lid = (!g_dit_nolora && lora && lora->active >= 0) ? lora->active : -1;
+    const float lstr = (lid >= 0) ? lora->strength : 0.0f;
+    if (g_text_kv_cache.valid &&
+        strcmp(g_text_kv_cache.model_path, model_path) == 0 &&
+        g_text_kv_cache.ctx == ctx &&
+        g_text_kv_cache.t2_hash == h &&
+        g_text_kv_cache.lora_id == lid &&
+        g_text_kv_cache.lora_strength == lstr &&
+        g_text_kv_cache.use_i8 == use_i8 &&
+        g_text_kv_cache.is_bf16 == is_bf16) {
+        return;
+    }
+    text_kv_cache_free();
+    g_text_kv_cache.valid = 1;
+    snprintf(g_text_kv_cache.model_path, sizeof(g_text_kv_cache.model_path), "%s", model_path);
+    g_text_kv_cache.ctx = ctx;
+    g_text_kv_cache.t2_hash = h;
+    g_text_kv_cache.lora_id = lid;
+    g_text_kv_cache.lora_strength = lstr;
+    g_text_kv_cache.use_i8 = use_i8;
+    g_text_kv_cache.is_bf16 = is_bf16;
+}
+
+static int text_kv_cache_get(int layer, int64_t ctx,
+                             const void **k_out, const void **v_out) {
+    if (!g_text_kv_cache.valid || layer < 0 || layer >= 48 ||
+        g_text_kv_cache.ctx != ctx)
+        return 0;
+    if (!g_text_kv_cache.d_k[layer] || !g_text_kv_cache.d_v[layer]) return 0;
+    *k_out = g_text_kv_cache.d_k[layer];
+    *v_out = g_text_kv_cache.d_v[layer];
+    return 1;
+}
+
+static void text_kv_cache_put(int layer, int64_t ctx,
+                              const void *d_k, const void *d_v, size_t bytes) {
+    if (!g_text_kv_cache.valid || layer < 0 || layer >= 48 ||
+        g_text_kv_cache.ctx != ctx || !d_k || !d_v || !bytes)
+        return;
+    if (g_text_kv_cache.d_k[layer] && g_text_kv_cache.d_v[layer]) return;
+    /* Cap GPU text K/V cache at 512 MB across all layers. */
+    if (g_text_kv_cache.total_bytes + bytes * 2 > 512ULL * 1024ULL * 1024ULL)
+        return;
+    void *ck = lcat_cuda_dev_alloc_bytes(bytes);
+    void *cv = lcat_cuda_dev_alloc_bytes(bytes);
+    if (!ck || !cv ||
+        !lcat_cuda_dev_copy_bytes(ck, d_k, bytes) ||
+        !lcat_cuda_dev_copy_bytes(cv, d_v, bytes)) {
+        lcat_cuda_dev_free((float *)ck);
+        lcat_cuda_dev_free((float *)cv);
+        return;
+    }
+    g_text_kv_cache.d_k[layer] = ck;
+    g_text_kv_cache.d_v[layer] = cv;
+    g_text_kv_cache.total_bytes += bytes * 2;
+}
+
 /* Persistent process-level DiT header + GPU weight pool cache. Reuses the
  * opened mmap header and the 12-15 GB resident I8 weight layers across all 8
  * sampling steps (saving ~120 GB of redundant PCIe uploads per segment).
@@ -951,6 +1060,7 @@ void lcat_dit_release_cache(void) {
         memset(&g_dit_cache, 0, sizeof(g_dit_cache));
     }
     rope_cache_free();
+    text_kv_cache_free();
     lcat_lora_release_gpu_cache();
     lcat_dit_audio_release_cache();
     lcat_cuda_release_scratch();
@@ -1779,7 +1889,8 @@ static int ffn_dev_run_normed_bf16(lcat_f32_tensor *x, lcat_dev_act *act,
     } else {
         d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * LCAT_DIT_DIM * 2);
     }
-    d_nm = lcat_cuda_dev_alloc_bytes((size_t)rows * LCAT_DIT_DIM * 2);
+    const int need_nm = !use_i8_w13 || has_lora;
+    if (need_nm) d_nm = lcat_cuda_dev_alloc_bytes((size_t)(use_i8_w13 ? blk : rows) * LCAT_DIT_DIM * 2);
     d_gate = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
     d_scale = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
     d_shift = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
@@ -1788,7 +1899,7 @@ static int ffn_dev_run_normed_bf16(lcat_f32_tensor *x, lcat_dev_act *act,
     if (need_g16) d_g16 = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
     d_f = lcat_cuda_dev_alloc_bytes((size_t)blk * LCAT_DIT_DIM * 2);
     if (need_scratch) d_scratch = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn);
-    if (!d_x || !d_nm || !d_gate || !d_scale || !d_shift || !d_h1 || !d_h3 ||
+    if (!d_x || (need_nm && !d_nm) || !d_gate || !d_scale || !d_shift || !d_h1 || !d_h3 ||
         !d_f || (need_g16 && !d_g16) || (need_scratch && !d_scratch)) {
         failf(error, size, "ffn bf16: device OOM"); goto done;
     }
@@ -1805,20 +1916,26 @@ static int ffn_dev_run_normed_bf16(lcat_f32_tensor *x, lcat_dev_act *act,
         (d_bias && !lcat_cuda_dev_upload(d_bias, ln_bias, (size_t)LCAT_DIT_DIM))) {
         failf(error, size, "ffn bf16 upload: %s", lcat_cuda_last_error()); goto done;
     }
-    if (!lcat_cuda_dev_layernorm_affine_bf16(d_x, d_gain, d_bias, d_scale, d_shift,
+    if (!use_i8_w13 &&
+        !lcat_cuda_dev_layernorm_affine_bf16(d_x, d_gain, d_bias, d_scale, d_shift,
                                              rows, LCAT_DIT_DIM, d_nm)) {
         failf(error, size, "ffn bf16 norm: %s", lcat_cuda_last_error()); goto done;
     }
     for (int64_t start = 0; start < rows; start += blk) {
         const int64_t count = rows - start < blk ? rows - start : blk;
-        const uint16_t *xs = (const uint16_t *)d_nm + start * LCAT_DIT_DIM;
+        const uint16_t *xs = use_i8_w13
+            ? (const uint16_t *)d_nm
+            : ((const uint16_t *)d_nm + start * LCAT_DIT_DIM);
         uint16_t *ys = (uint16_t *)d_x + start * LCAT_DIT_DIM;
         float *axs = use_i8_w13 || use_i8_w2 ? dev_xs(count) : NULL;
         if ((use_i8_w13 || use_i8_w2) && !axs) {
             failf(error, size, "ffn bf16: xs OOM"); goto done;
         }
         const void *a13 = use_i8_w13 ? d_scratch : (const void *)xs;
-        if ((use_i8_w13 && !lcat_cuda_dev_rotquant_bf16(xs, count, LCAT_DIT_DIM, d_scratch, axs)) ||
+        if ((use_i8_w13 && !lcat_cuda_dev_layernorm_affine_rotquant_bf16(
+                               ys, d_gain, d_bias, d_scale, d_shift, count,
+                               LCAT_DIT_DIM, d_scratch, axs,
+                               has_lora ? d_nm : NULL)) ||
             !dev_linear_prepped_bf16(a13, count, LCAT_DIT_DIM, dw->w1, dw->i8[8],
                                      dw->sc[8], ffn, NULL, axs, d_h1) ||
             !dev_linear_prepped_bf16(a13, count, LCAT_DIT_DIM, dw->w3, dw->i8[10],
@@ -2163,23 +2280,28 @@ static int cross_attn_bf16_dev(lcat_f32_tensor *x_noise,
         d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
     }
     /* Non-overlapping BF16 aliases: d_qn=d_cq, d_att=d_fn, d_o=d_cq, d_kn=d_ck. */
+    const void *d_ck_cached = NULL, *d_cv_cached = NULL;
+    const int kv_hit = text_kv_cache_get(layer, ctx, &d_ck_cached, &d_cv_cached);
+    const int has_lora = (!g_dit_nolora && lora && lora->active >= 0);
     d_fn = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
     d_cq = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
     void *d_qn = d_cq, *d_att = d_fn, *d_o = d_cq;
-    if (d_ctx_shared_bf16) { d_ctx = d_ctx_shared_bf16; }
-    else { d_ctx_own = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2); d_ctx = d_ctx_own; }
-    d_ck = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2);
-    d_cv = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2);
+    if (!kv_hit) {
+        if (d_ctx_shared_bf16) { d_ctx = d_ctx_shared_bf16; }
+        else { d_ctx_own = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2); d_ctx = d_ctx_own; }
+        d_ck = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2);
+        d_cv = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2);
+        d_knw = lcat_cuda_dev_alloc((size_t)HD);
+    }
     d_n3g = lcat_cuda_dev_alloc((size_t)D);
     d_n3b = lcat_cuda_dev_alloc((size_t)D);
     d_qnw = lcat_cuda_dev_alloc((size_t)HD);
-    d_knw = lcat_cuda_dev_alloc((size_t)HD);
     if (use_i8) {
-        int64_t sr = rows > ctx ? rows : ctx;
+        int64_t sr = (!kv_hit && ctx > rows) ? ctx : rows;
         scratch = lcat_cuda_dev_alloc_bytes((size_t)sr * (size_t)D);
     }
-    if (!d_x || !d_fn || !d_cq || !d_ctx || !d_ck || !d_cv ||
-        !d_n3g || !d_n3b || !d_qnw || !d_knw || (use_i8 && !scratch)) {
+    if (!d_x || !d_fn || !d_cq || (!kv_hit && (!d_ctx || !d_ck || !d_cv || !d_knw)) ||
+        !d_n3g || !d_n3b || !d_qnw || (use_i8 && !scratch)) {
         failf(error, size, "cross bf16: device OOM"); goto done;
     }
     if (devw) {
@@ -2188,42 +2310,58 @@ static int cross_attn_bf16_dev(lcat_f32_tensor *x_noise,
         sq8 = devw->sc[4]; sk8 = devw->sc[5]; sv8 = devw->sc[6]; so8 = devw->sc[7];
     } else {
         wq = lcat_cuda_dev_weight_bf16(cqw->data, cqw->shape[0], cqw->shape[1]);
-        wk = lcat_cuda_dev_weight_bf16(ckw->data, ckw->shape[0], ckw->shape[1]);
-        wv = lcat_cuda_dev_weight_bf16(cvw->data, cvw->shape[0], cvw->shape[1]);
+        if (!kv_hit) {
+            wk = lcat_cuda_dev_weight_bf16(ckw->data, ckw->shape[0], ckw->shape[1]);
+            wv = lcat_cuda_dev_weight_bf16(cvw->data, cvw->shape[0], cvw->shape[1]);
+        }
         wo = lcat_cuda_dev_weight_bf16(cow->data, cow->shape[0], cow->shape[1]);
     }
-    if (!(wq || wq8) || !(wk || wk8) || !(wv || wv8) || !(wo || wo8)) {
+    if (!(wq || wq8) || (!kv_hit && (!(wk || wk8) || !(wv || wv8))) || !(wo || wo8)) {
         failf(error, size, "cross bf16: weight upload failed"); goto done;
     }
     if ((own_x && !dev_upload_bf16_from_f32(d_x, x_noise->data, (size_t)rows * D)) ||
-        (d_ctx_own && !dev_upload_bf16_from_f32(d_ctx_own, context->data, (size_t)ctx * D)) ||
+        (!kv_hit && d_ctx_own && !dev_upload_bf16_from_f32(d_ctx_own, context->data, (size_t)ctx * D)) ||
         !lcat_cuda_dev_upload(d_n3g, n3g->data, (size_t)D) ||
         !lcat_cuda_dev_upload(d_n3b, n3b->data, (size_t)D) ||
         !lcat_cuda_dev_upload(d_qnw, cqn->data, (size_t)HD) ||
-        !lcat_cuda_dev_upload(d_knw, ckn->data, (size_t)HD)) {
+        (!kv_hit && !lcat_cuda_dev_upload(d_knw, ckn->data, (size_t)HD))) {
         failf(error, size, "cross bf16 upload: %s", lcat_cuda_last_error()); goto done;
     }
     {
         float *d_cqb = lcat_cuda_dev_alloc((size_t)D);
-        float *d_ckb = lcat_cuda_dev_alloc((size_t)D);
-        float *d_cvb = lcat_cuda_dev_alloc((size_t)D);
+        float *d_ckb = kv_hit ? NULL : lcat_cuda_dev_alloc((size_t)D);
+        float *d_cvb = kv_hit ? NULL : lcat_cuda_dev_alloc((size_t)D);
         float *d_cob = lcat_cuda_dev_alloc((size_t)D);
-        int bias_ok = d_cqb && d_ckb && d_cvb && d_cob &&
+        int bias_ok = d_cqb && d_cob &&
                       lcat_cuda_dev_upload(d_cqb, cqb->data, (size_t)D) &&
-                      lcat_cuda_dev_upload(d_ckb, ckb->data, (size_t)D) &&
-                      lcat_cuda_dev_upload(d_cvb, cvb->data, (size_t)D) &&
-                      lcat_cuda_dev_upload(d_cob, cob->data, (size_t)D);
+                      lcat_cuda_dev_upload(d_cob, cob->data, (size_t)D) &&
+                      (kv_hit || (d_ckb && d_cvb &&
+                                  lcat_cuda_dev_upload(d_ckb, ckb->data, (size_t)D) &&
+                                  lcat_cuda_dev_upload(d_cvb, cvb->data, (size_t)D)));
         if (!bias_ok) {
             failf(error, size, "cross bf16: bias upload failed");
             lcat_cuda_dev_free(d_cqb); lcat_cuda_dev_free(d_ckb);
             lcat_cuda_dev_free(d_cvb); lcat_cuda_dev_free(d_cob);
             goto done;
         }
-        float *cxs = use_i8 ? dev_xs(ctx) : NULL;
-        ok = lcat_cuda_dev_layernorm_bf16(d_x, d_n3g, d_n3b, rows, D, d_fn) &&
-             dev_linear_bf16(d_fn, rows, D, wq, wq8, sq8, D, d_cqb, d_cq, scratch);
-        if (ok) {
+        if (use_i8 && wq8 && sq8) {
+            float *rxs = dev_xs(rows);
+            ok = rxs != NULL &&
+                 lcat_cuda_dev_layernorm_affine_rotquant_bf16(
+                     d_x, d_n3g, d_n3b, NULL, NULL, rows, D, scratch, rxs,
+                     has_lora ? d_fn : NULL) &&
+                 dev_linear_prepped_bf16(scratch, rows, D, NULL, wq8, sq8, D, d_cqb, rxs, d_cq);
+        } else {
+            ok = lcat_cuda_dev_layernorm_bf16(d_x, d_n3g, d_n3b, rows, D, d_fn) &&
+                 dev_linear_bf16(d_fn, rows, D, wq, wq8, sq8, D, d_cqb, d_cq, scratch);
+        }
+        if (ok && has_lora) {
+            ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_CROSS_ATTN_Q,
+                                             d_fn, rows, d_cq, error, size);
+        }
+        if (ok && !kv_hit) {
             if (use_i8 && wk8 && sk8 && wv8 && sv8) {
+                float *cxs = dev_xs(ctx);
                 ok = cxs != NULL &&
                      lcat_cuda_dev_rotquant_bf16(d_ctx, ctx, D, scratch, cxs) &&
                      dev_linear_prepped_bf16(scratch, ctx, D, NULL, wk8, sk8, D, d_ckb, cxs, d_ck) &&
@@ -2232,18 +2370,21 @@ static int cross_attn_bf16_dev(lcat_f32_tensor *x_noise,
                 ok = dev_linear_bf16(d_ctx, ctx, D, wk, wk8, sk8, D, d_ckb, d_ck, scratch) &&
                      dev_linear_bf16(d_ctx, ctx, D, wv, wv8, sv8, D, d_cvb, d_cv, scratch);
             }
-        }
-        if (ok && lora && lora->active >= 0) {
-            ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_CROSS_ATTN_Q,
-                                             d_fn, rows, d_cq, error, size) &&
-                 lora_group2_bf16(lora, layer, LCAT_LORA_CROSS_ATTN_K,
-                                  LCAT_LORA_CROSS_ATTN_V, d_ctx, ctx,
-                                  d_ck, d_cv, error, size);
+            if (ok && has_lora) {
+                ok = lora_group2_bf16(lora, layer, LCAT_LORA_CROSS_ATTN_K,
+                                      LCAT_LORA_CROSS_ATTN_V, d_ctx, ctx,
+                                      d_ck, d_cv, error, size);
+            }
+            if (ok) {
+                ok = lcat_cuda_dev_rmsnorm_bf16(d_ck, d_knw, ctx * H, HD, d_ck);
+                if (ok) text_kv_cache_put(layer, ctx, d_ck, d_cv, (size_t)ctx * D * 2);
+            }
         }
         if (ok) {
+            const void *k_use = kv_hit ? d_ck_cached : (const void *)d_ck;
+            const void *v_use = kv_hit ? d_cv_cached : (const void *)d_cv;
             ok = lcat_cuda_dev_rmsnorm_bf16(d_cq, d_qnw, rows * H, HD, d_qn) &&
-                 lcat_cuda_dev_rmsnorm_bf16(d_ck, d_knw, ctx * H, HD, d_ck) &&
-                 lcat_cuda_attention_tc_bf16_dev(d_qn, d_ck, d_cv, rows, ctx, H, HD, 0, d_att) &&
+                 lcat_cuda_attention_tc_bf16_dev(d_qn, k_use, v_use, rows, ctx, H, HD, 0, d_att) &&
                  dev_linear_bf16(d_att, rows, D, wo, wo8, so8, D, d_cob, d_o, scratch) &&
                  lcat_cuda_dev_add_bf16(d_x, d_o, rows * D) &&
                  ((act && act->keep && !g_dit_fine) ? 1 : lcat_cuda_dev_sync());
@@ -2536,24 +2677,30 @@ static int cond_attn_bf16_dev(lcat_f32_tensor *x_cond, int cond_len,
             !lcat_cuda_dev_upload(d_knw, kn->data, (size_t)HD)) {
             failf(error, size, "cond bf16 upload: %s", lcat_cuda_last_error()); goto done;
         }
+        const int has_lora = (!g_dit_nolora && lora && lora->active >= 0);
         float *axs = use_i8 ? dev_xs(rows) : NULL;
         const void *aqkv = use_i8 ? scratch : (const void *)d_nm;
-        ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm) &&
-             (!use_i8 || (axs && lcat_cuda_dev_rotquant_bf16(d_nm, rows, D, scratch, axs))) &&
+        if (use_i8) {
+            ok = axs != NULL &&
+                 lcat_cuda_dev_layernorm_affine_rotquant_bf16(
+                     d_x, NULL, NULL, d_m1, d_m0, rows, D, scratch, axs,
+                     has_lora ? d_nm : NULL);
+        } else {
+            ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm);
+        }
+        ok = ok &&
              dev_linear_prepped_bf16(aqkv, rows, D, devw->sq, devw->i8[0], devw->sc[0], D, d_qb, axs, d_q) &&
              dev_linear_prepped_bf16(aqkv, rows, D, devw->sk, devw->i8[1], devw->sc[1], D, d_kb, axs, d_k) &&
              dev_linear_prepped_bf16(aqkv, rows, D, devw->sv, devw->i8[2], devw->sc[2], D, d_vb, axs, d_v);
-        if (ok && lora && lora->active >= 0) {
+        if (ok && has_lora) {
             ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
                                   LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
                                   d_nm, rows, d_q, d_k, d_v, error, size);
         }
         if (ok)
-            ok = lcat_cuda_dev_rmsnorm_bf16(d_q, d_qnw, rows * H, HD, d_q) &&
-                 lcat_cuda_dev_rmsnorm_bf16(d_k, d_knw, rows * H, HD, d_k) &&
-                 lcat_cuda_dev_apply_rope_heads_bf16(d_q, d_k, d_pe_cond,
-                                                     d_pe_cond + rows * LCAT_DIT_HEAD_DIM,
-                                                     rows, D, LCAT_DIT_HEAD_DIM, 1, 1);
+            ok = lcat_cuda_dev_rmsnorm_rope_heads_bf16(
+                     d_q, d_k, d_qnw, d_knw, d_pe_cond,
+                     d_pe_cond + rows * LCAT_DIT_HEAD_DIM, rows, H, HD);
         if (!ok) { failf(error, size, "cond bf16 qkv: %s", lcat_cuda_last_error()); goto done; }
         {
             const int64_t segs_a[2] = {0, ref_len};
@@ -2892,11 +3039,18 @@ static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
         !lcat_cuda_dev_upload(d_knw, kn->data, (size_t)HD)) {
         failf(error, size, "self bf16 upload: %s", lcat_cuda_last_error()); goto done;
     }
+    const int has_lora = (!g_dit_nolora && lora && lora->active >= 0);
     float *axs = use_i8 ? dev_xs(rows) : NULL;
     if (use_i8 && !axs) { failf(error, size, "self bf16: scale buffer"); goto done; }
     const void *aqkv = use_i8 ? scratch : (const void *)d_nm;
-    ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm) &&
-         (!use_i8 || lcat_cuda_dev_rotquant_bf16(d_nm, rows, D, scratch, axs)) &&
+    if (use_i8) {
+        ok = lcat_cuda_dev_layernorm_affine_rotquant_bf16(
+                 d_x, NULL, NULL, d_m1, d_m0, rows, D, scratch, axs,
+                 has_lora ? d_nm : NULL);
+    } else {
+        ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm);
+    }
+    ok = ok &&
          dev_linear_prepped_bf16(aqkv, rows, D, wq, wq8, sq8, D, d_qb, axs, d_q) &&
          dev_linear_prepped_bf16(aqkv, rows, D, wk, wk8, sk8, D, d_kb, axs, d_k) &&
          dev_linear_prepped_bf16(aqkv, rows, D, wv, wv8, sv8, D, d_vb, axs, d_v);
@@ -2905,16 +3059,14 @@ static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
         g_dit_qkv_ms += dit_now_ms() - t_proj0;
         t_proj0 = dit_now_ms();
     }
-    if (ok && lora && lora->active >= 0) {
+    if (ok && has_lora) {
         ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
                               LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
                               d_nm, rows, d_q, d_k, d_v, error, size);
     }
     if (ok)
-        ok = lcat_cuda_dev_rmsnorm_bf16(d_q, d_qnw, rows * H, HD, d_q) &&
-             lcat_cuda_dev_rmsnorm_bf16(d_k, d_knw, rows * H, HD, d_k) &&
-             lcat_cuda_dev_apply_rope_heads_bf16(d_q, d_k, d_cos, d_sin, rows, D,
-                                                 LCAT_DIT_HEAD_DIM, 1, 1);
+        ok = lcat_cuda_dev_rmsnorm_rope_heads_bf16(
+                 d_q, d_k, d_qnw, d_knw, d_cos, d_sin, rows, H, HD);
     if (g_dit_fine) {
         lcat_cuda_dev_sync();
         g_dit_rms_ms += dit_now_ms() - t_proj0;
@@ -4815,6 +4967,9 @@ int lcat_dit_forward(const char *model_path,
     /* Upload constant text embeddings and noise time embedding ONCE per forward. */
     if (dit_dev_enabled() && t2.data && t2.shape[0] > 0) {
         size_t t2n = (size_t)t2.shape[0] * (size_t)LCAT_DIT_DIM;
+        text_kv_cache_prepare(model_path, t2.shape[0], t2.data,
+                              opts ? opts->lora : NULL,
+                              dit_i8_enabled(), dit_bf16_act_enabled());
         if (dit_bf16_act_enabled()) {
             d_t2_buf = (float *)lcat_cuda_dev_alloc_bytes(t2n * 2);
             if (d_t2_buf && !dev_upload_bf16_from_f32(d_t2_buf, t2.data, t2n)) {

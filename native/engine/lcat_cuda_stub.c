@@ -638,3 +638,19 @@ int lcat_cuda_attention_speaker_map_bf16_dev(const void *q, const void *k,
     (void)q; (void)k; (void)m; (void)s; (void)kv; (void)h; (void)d; (void)sp;
     (void)o; return 0;
 }
+int lcat_cuda_dev_rmsnorm_rope_heads_bf16(void *q, void *k, const float *qg,
+                                          const float *kg, const float *c,
+                                          const float *s, int64_t r, int64_t h,
+                                          int64_t hd) {
+    (void)q; (void)k; (void)qg; (void)kg; (void)c; (void)s; (void)r; (void)h;
+    (void)hd; return 0;
+}
+int lcat_cuda_dev_layernorm_affine_rotquant_bf16(
+    const void *x, const float *g, const float *b, const float *sc,
+    const float *sh, int64_t m, int64_t k, void *qi, float *xs, void *ob) {
+    (void)x; (void)g; (void)b; (void)sc; (void)sh; (void)m; (void)k; (void)qi;
+    (void)xs; (void)ob; return 0;
+}
+int lcat_cuda_dev_copy_bytes(void *dst, const void *src, size_t bytes) {
+    (void)dst; (void)src; (void)bytes; return 0;
+}

@@ -582,6 +582,18 @@ int lcat_cuda_attention_speaker_map_bf16_dev(const void *d_q_bf16,
                                              int64_t heads, int64_t dim,
                                              int speakers,
                                              lcat_f32_tensor *out);
+/* D-2: Fused DiT operator kernels & D2D helper. */
+int lcat_cuda_dev_rmsnorm_rope_heads_bf16(void *q_bf16, void *k_bf16,
+                                          const float *q_gain,
+                                          const float *k_gain,
+                                          const float *cos, const float *sin,
+                                          int64_t rows, int64_t heads,
+                                          int64_t head_dim);
+int lcat_cuda_dev_layernorm_affine_rotquant_bf16(
+    const void *x_bf16, const float *ln_gain, const float *ln_bias,
+    const float *scale, const float *shift, int64_t m, int64_t k,
+    void *q_i8, float *xs, void *out_bf16);
+int lcat_cuda_dev_copy_bytes(void *dst, const void *src, size_t bytes);
 
 #ifdef __cplusplus
 }

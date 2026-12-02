@@ -150,6 +150,8 @@ int lcat_cuda_convrot_fold_i8(void *q_i8, float *sc, int64_t n, int64_t k,
                               int64_t r, float alpha);
 /* Byte-typed D2H, the counterpart of lcat_cuda_dev_upload_bytes. */
 int lcat_cuda_dev_download_bytes(void *host, const void *dev, size_t bytes);
+/* Async H2D on the default compute stream (use with pinned host memory). */
+int lcat_cuda_dev_upload_async_bytes(void *dev, const void *host, size_t bytes);
 int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,
                           int64_t dim, float *out);
 int lcat_cuda_dev_layernorm(const float *x, const float *gain,

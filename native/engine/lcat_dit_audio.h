@@ -131,6 +131,7 @@ int lcat_dit_audio_block_bf16_dev(const lcat_st_header *h, int layer,
                                   float strength, const float *d_e512,
                                   const float *d_qpos, const float *d_kpos,
                                   char *error, size_t error_size);
+void lcat_dit_audio_release_scratch(void);
 void lcat_dit_audio_release_cache(void);
 
 #ifdef __cplusplus

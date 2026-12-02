@@ -8898,6 +8898,12 @@ int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes) {
     return rc;
 }
 
+int lcat_cuda_dev_upload_async_bytes(void *dev, const void *host, size_t bytes) {
+    if (!dev || !host || !bytes) return set_error_msg("dev_upload_async_bytes: bad arguments");
+    return set_cuda_error("cudaMemcpyAsync(dev_upload_async_bytes)",
+                          cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, 0));
+}
+
 int lcat_cuda_dev_download_bytes(void *host, const void *dev, size_t bytes) {
     if (!dev || !host || !bytes) return set_error_msg("dev_download_bytes: bad arguments");
     double t0 = xfer_now_ms();

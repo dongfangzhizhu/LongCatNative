@@ -755,11 +755,27 @@ int lcat_lora_delta_dev_bf16_io(const lcat_lora_ctx *ctx, int layer,
     if (!m) return 1;
     if (ctx->strength == 0.0f || lora_nolora_env()) return 1;
 
+    const float scale = ctx->strength * (m->alpha / (float)m->rank);
+    if (!lora_use_f32_env()) {
+        lora_cache_use(ctx);
+        if (g_lora_gpu_cache.down_dev[layer][module] &&
+            g_lora_gpu_cache.up_dev[layer][module]) {
+            if (!lcat_cuda_dev_lora_bf16_add_bf16_out(
+                    x_bf16, rows, (int64_t)m->in_dim,
+                    g_lora_gpu_cache.down_dev[layer][module], (int64_t)m->rank,
+                    g_lora_gpu_cache.up_dev[layer][module], (int64_t)m->out_dim,
+                    scale, out_bf16)) {
+                failf(error, error_size, "lora_delta_dev_bf16_io: GEMM: %s",
+                      lcat_cuda_last_error());
+                return 0;
+            }
+            return 1;
+        }
+    }
     char dn[256], un[256];
     snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
     snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
     const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
-    const float scale = ctx->strength * (m->alpha / (float)m->rank);
     const lcat_st_tensor *td = lcat_st_find(&a->header, dn);
     const lcat_st_tensor *tu = lcat_st_find(&a->header, un);
     if (td && tu && td->dtype == LCAT_T_DTYPE_BF16 &&

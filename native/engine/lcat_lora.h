@@ -102,6 +102,12 @@ int  lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
                          lcat_lora_module_id module,
                          const float *x_dev, int64_t rows,
                          float *out_dev, char *error, size_t error_size);
+/* C-4: same bypass delta consuming a pre-cast BF16 activation (e.g. emitted
+ * by lcat_cuda_dev_swiglu_rotquant), skipping both F32 d_g and BF16 cast. */
+int  lcat_lora_delta_dev_bf16(const lcat_lora_ctx *ctx, int layer,
+                              lcat_lora_module_id module,
+                              const void *x_bf16, int64_t rows,
+                              float *out_dev, char *error, size_t error_size);
 /* M11j: the same delta for several modules that read one activation (q/k/v,
  * ffn w1/w3).  The activation is cast to bf16 once for the whole group.
  * outs[i] receives the delta of mods[i]. */

@@ -72,6 +72,12 @@ int lcat_cuda_dev_rotquant(const float *x, int64_t m, int64_t k,
                            void *q, float *xs) {
     (void)x; (void)m; (void)k; (void)q; (void)xs; return 0;
 }
+int lcat_cuda_dev_swiglu_rotquant(const float *h1, const float *h3,
+                                  int64_t m, int64_t k, void *q,
+                                  float *xs, void *out_bf16) {
+    (void)h1; (void)h3; (void)m; (void)k; (void)q; (void)xs; (void)out_bf16;
+    return 0;
+}
 int lcat_cuda_dev_gemm_i8(const void *a, int64_t m, int64_t k, const void *w,
                           int64_t n, void *acc) {
     (void)a; (void)m; (void)k; (void)w; (void)n; (void)acc; return 0;
@@ -106,6 +112,13 @@ int lcat_cuda_dev_rmsnorm(const float *x, const float *g, int64_t r, int64_t d,
 int lcat_cuda_dev_layernorm(const float *x, const float *g, const float *b,
                             int64_t r, int64_t d, float *o) {
     (void)x; (void)g; (void)b; (void)r; (void)d; (void)o; return 0;
+}
+int lcat_cuda_dev_layernorm_affine(const float *x, const float *g,
+                                   const float *b, const float *s,
+                                   const float *t, int64_t r, int64_t d,
+                                   float *o) {
+    (void)x; (void)g; (void)b; (void)s; (void)t; (void)r; (void)d; (void)o;
+    return 0;
 }
 int lcat_cuda_dev_affine(const float *x, const float *s, const float *h,
                          int64_t n, int64_t d, float *o) {

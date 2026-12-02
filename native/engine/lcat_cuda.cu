@@ -2762,6 +2762,50 @@ __global__ void lcat_layernorm_kernel(const float *x, const float *gain,
     }
 }
 
+/* C-4: fused LayerNorm + AdaLN affine in one pass over HBM. */
+__global__ void lcat_layernorm_affine_kernel(const float *__restrict__ x,
+                                             const float *__restrict__ gain,
+                                             const float *__restrict__ bias,
+                                             const float *__restrict__ scale,
+                                             const float *__restrict__ shift,
+                                             float *__restrict__ out,
+                                             int dim, float eps,
+                                             int has_gain, int has_bias) {
+    __shared__ float scratch[256];
+    int tid = threadIdx.x;
+    int64_t row = blockIdx.x;
+    const float *src = x + row * dim;
+    float sum = 0.0f, sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = src[i];
+        sum += v;
+        sq += v * v;
+    }
+    scratch[tid] = sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) scratch[tid] += scratch[tid + off];
+        __syncthreads();
+    }
+    float mean = scratch[0] / (float)dim;
+    __syncthreads();
+    scratch[tid] = sq;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) scratch[tid] += scratch[tid + off];
+        __syncthreads();
+    }
+    float var = fmaxf(scratch[0] / (float)dim - mean * mean, 0.0f);
+    float inv = rsqrtf(var + eps);
+    __syncthreads();
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = (src[i] - mean) * inv;
+        if (has_gain) v *= gain[i];
+        if (has_bias) v += bias[i];
+        out[row * dim + i] = v * (1.0f + scale[i]) + shift[i];
+    }
+}
+
 int lcat_cuda_layernorm_f32(const lcat_f32_tensor *x, const float *gain,
                             const float *bias, float eps, lcat_f32_tensor *out) {
     if (!x || !x->data || !out || x->ndim < 1 || eps <= 0.0f) return 0;
@@ -7217,6 +7261,69 @@ __global__ void lcat_rotquant_row_kernel(const float *__restrict__ x,
     if (tid == 0) xs[row] = qscale * 0.0625f;
 }
 
+/* C-4: fused SwiGLU (silu(h1) * h3) + 256-pt Hadamard rotation + int8 row
+ * quantisation.  Optionally emits BF16 SwiGLU into out_bf16 for bypass LoRA W2
+ * so F32 d_g (402 MB-1.58 GB) is never materialised in HBM. */
+__global__ void lcat_swiglu_rotquant_row_kernel(const float *__restrict__ h1,
+                                                const float *__restrict__ h3,
+                                                signed char *__restrict__ q,
+                                                float *__restrict__ xs,
+                                                __nv_bfloat16 *__restrict__ out_bf16,
+                                                int k, int groups) {
+    extern __shared__ float s[];
+    const int tid = threadIdx.x;
+    const int nthr = blockDim.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = nthr >> 5;
+    const int row = blockIdx.x;
+
+    const float *a = h1 + (size_t)row * (size_t)k;
+    const float *b = h3 + (size_t)row * (size_t)k;
+    __nv_bfloat16 *gb = out_bf16 ? (out_bf16 + (size_t)row * (size_t)k) : NULL;
+    for (int i = tid; i < k; i += nthr) {
+        const float x = a[i];
+        const float v = (x / (1.0f + __expf(-x))) * b[i];
+        s[i] = v;
+        if (gb) gb[i] = __float2bfloat16(v);
+    }
+    __syncthreads();
+
+    for (int g = warp; g < groups; g += nwarp)
+        lcat_hadamard_group(s + (size_t)g * LCAT_ROT_GROUP, lane);
+    __syncthreads();
+
+    float mx = 0.0f;
+    for (int i = tid; i < k; i += nthr) {
+        const float av = fabsf(s[i]);
+        if (av > mx) mx = av;
+    }
+    #pragma unroll
+    for (int off = 16; off; off >>= 1)
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    __shared__ float red[32];
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        mx = (lane < nwarp) ? red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off; off >>= 1)
+            mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (lane == 0) red[0] = mx;
+    }
+    __syncthreads();
+
+    const float qscale = fmaxf(red[0] / 127.0f, 1e-30f);
+    const float inv = 1.0f / qscale;
+    signed char *dst = q + (size_t)row * (size_t)k;
+    for (int i = tid; i < k; i += nthr) {
+        float v = rintf(s[i] * inv);
+        v = fminf(fmaxf(v, -128.0f), 127.0f);
+        dst[i] = (signed char)(int)v;
+    }
+    if (tid == 0) xs[row] = qscale * 0.0625f;
+}
+
 /* out[m,n] = acc[m,n] * (xs[m] * ws[n]) + bias[n] */
 __global__ void lcat_i32_scale_kernel(const int32_t *__restrict__ acc,
                                       const float *__restrict__ xs,
@@ -7353,6 +7460,10 @@ static int rotquant_ready(void) {
         lcat_rotquant_row_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
         96 * 1024);
     if (e != cudaSuccess) return set_cuda_error("rotquant attr", e);
+    e = cudaFuncSetAttribute(
+        lcat_swiglu_rotquant_row_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+    if (e != cudaSuccess) return set_cuda_error("swiglu_rotquant attr", e);
     done = 1;
     return 1;
 }
@@ -7366,6 +7477,19 @@ int lcat_cuda_dev_rotquant(const float *x, int64_t m, int64_t k,
     lcat_rotquant_row_kernel<<<(int)m, 256, (size_t)k * sizeof(float)>>>(
         x, (signed char *)q_i8, xs, (int)k, (int)(k / LCAT_ROT_GROUP));
     return set_cuda_error("dev_rotquant", cudaGetLastError());
+}
+
+int lcat_cuda_dev_swiglu_rotquant(const float *h1, const float *h3,
+                                  int64_t m, int64_t k, void *q_i8,
+                                  float *xs, void *out_bf16) {
+    if (!h1 || !h3 || !q_i8 || !xs || m <= 0 || k <= 0 ||
+        (k % LCAT_ROT_GROUP) || m > INT_MAX)
+        return set_error_msg("dev_swiglu_rotquant: bad arguments");
+    if (!rotquant_ready()) return 0;
+    lcat_swiglu_rotquant_row_kernel<<<(int)m, 256, (size_t)k * sizeof(float)>>>(
+        h1, h3, (signed char *)q_i8, xs, (__nv_bfloat16 *)out_bf16,
+        (int)k, (int)(k / LCAT_ROT_GROUP));
+    return set_cuda_error("dev_swiglu_rotquant", cudaGetLastError());
 }
 
 int lcat_cuda_i8_transpose_into(const void *src_i8, int64_t rows, int64_t cols,
@@ -7851,6 +7975,19 @@ int lcat_cuda_dev_layernorm(const float *x, const float *gain,
                             const float *bias, int64_t rows, int64_t dim,
                             float *out) {
     return lcat_cuda_dev_layernorm_eps(x, gain, bias, rows, dim, 1e-6f, out);
+}
+
+int lcat_cuda_dev_layernorm_affine(const float *x, const float *gain,
+                                   const float *bias, const float *scale,
+                                   const float *shift, int64_t rows,
+                                   int64_t dim, float *out) {
+    if (!x || !scale || !shift || !out || rows <= 0 || dim <= 0 ||
+        rows > INT_MAX)
+        return set_error_msg("dev_layernorm_affine: bad arguments");
+    lcat_layernorm_affine_kernel<<<(int)rows, 256>>>(
+        x, gain, bias, scale, shift, out, (int)dim, 1e-6f,
+        gain != NULL, bias != NULL);
+    return set_cuda_error("dev_layernorm_affine", cudaGetLastError());
 }
 
 int lcat_cuda_dev_affine(const float *x, const float *scale, const float *shift,

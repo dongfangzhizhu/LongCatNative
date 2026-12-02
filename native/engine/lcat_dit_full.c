@@ -1602,13 +1602,17 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
      * It can then be rounded in the silu kernel itself and d_g -- 1.58 GB at
      * the production width -- is never allocated.  A live W2 delta still needs
      * the f32 copy, so that case keeps the old chain. */
-    /* M11h: rotquant needs the swiglu result as f32, so the W8A8 path always
-     * materialises d_g even when no W2 delta is live. */
-    const int need_g32 = dit_i8_enabled() ||
-                         (!g_dit_nolora && lora && lora->active >= 0);
+    /* C-4: fused SwiGLU + rotquant eliminates F32 d_g completely on the W8A8
+     * path (emits half-size d_g_bf16 only when bypass LoRA W2 is active, which
+     * also skips lora_cast_fill's F32->BF16 pass). */
+    const int use_i8_w2 = dit_i8_enabled() && dw->i8[9] && dw->sc[9];
+    const int has_lora = (!g_dit_nolora && lora && lora->active >= 0);
+    const int need_g32 = !use_i8_w2 && has_lora;
+    const int need_g16 = use_i8_w2 && has_lora;
     float *d_x = NULL, *d_nm = NULL, *d_gate = NULL, *d_scale = NULL;
     float *d_shift = NULL, *d_gain = NULL, *d_bias = NULL;
     float *d_h1 = NULL, *d_h3 = NULL, *d_g = NULL, *d_f = NULL;
+    void *d_g_bf16 = NULL;
     void *d_scratch = NULL;
     int ok = 0;
     int own_x = 1;   /* M8s: borrow the incoming activation when handed one */
@@ -1625,10 +1629,11 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
     d_h1 = lcat_cuda_dev_alloc((size_t)blk * ffn);
     d_h3 = lcat_cuda_dev_alloc((size_t)blk * ffn);
     if (need_g32) d_g = lcat_cuda_dev_alloc((size_t)blk * ffn);
+    if (need_g16) d_g_bf16 = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
     d_f = lcat_cuda_dev_alloc((size_t)blk * LCAT_DIT_DIM);
     d_scratch = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
     if (!d_x || !d_nm || !d_gate || !d_scale || !d_shift || !d_h1 || !d_h3 ||
-        !d_f || !d_scratch || (need_g32 && !d_g)) {
+        !d_f || !d_scratch || (need_g32 && !d_g) || (need_g16 && !d_g_bf16)) {
         failf(error, size, "ffn dev(normed): device OOM");
         goto done;
     }
@@ -1646,10 +1651,9 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
         failf(error, size, "ffn dev(normed) upload: %s", lcat_cuda_last_error());
         goto done;
     }
-    /* norm2 -> adaLN2, both on device, producing the FFN input in place */
-    if (!lcat_cuda_dev_layernorm(d_x, d_gain, d_bias, rows, LCAT_DIT_DIM, d_nm) ||
-        !lcat_cuda_dev_affine(d_nm, d_scale, d_shift, rows * LCAT_DIT_DIM,
-                              LCAT_DIT_DIM, d_nm)) {
+    /* C-4: fused norm2 + adaLN2 in one HBM pass. */
+    if (!lcat_cuda_dev_layernorm_affine(d_x, d_gain, d_bias, d_scale, d_shift,
+                                        rows, LCAT_DIT_DIM, d_nm)) {
         failf(error, size, "ffn dev(normed) norm: %s", lcat_cuda_last_error());
         goto done;
     }
@@ -1672,22 +1676,44 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
                                 d_h3) ||
             (!g_dit_nolora &&
              !lora_group2(lora, layer, LCAT_LORA_FFN_W1, LCAT_LORA_FFN_W3,
-                          xs, count, d_h1, d_h3, error, size)) ||
-            (need_g32
-                 ? !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g)
-                 : !lcat_cuda_dev_silu_mul_bf16(d_h1, d_h3, count * ffn,
-                                                d_scratch)) ||
-            (need_g32
-                 ? !dev_linear(d_g, count, ffn, dw->w2, dw->i8[9], dw->sc[9],
-                               LCAT_DIT_DIM, NULL, d_f, d_scratch)
-                 : !lcat_cuda_dev_gemm_bf16(d_scratch, count, ffn, dw->w2,
-                                            LCAT_DIT_DIM, NULL, d_f)) ||
-            (!g_dit_nolora &&
-             !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W2,
-                                  d_g, count, d_f, error, size)) ||
-            !lcat_cuda_dev_gated_residual(ys, d_f, d_gate,
-                                          count * LCAT_DIT_DIM, LCAT_DIT_DIM)) {
+                          xs, count, d_h1, d_h3, error, size))) {
             failf(error, size, "ffn dev(normed) compute: %s", lcat_cuda_last_error());
+            goto done;
+        }
+        if (use_i8_w2) {
+            if (!lcat_cuda_dev_swiglu_rotquant(d_h1, d_h3, count, ffn,
+                                               d_scratch, axs, d_g_bf16) ||
+                !dev_linear_prepped(d_scratch, count, ffn, NULL, dw->i8[9],
+                                    dw->sc[9], LCAT_DIT_DIM, NULL, axs,
+                                    d_f, d_f) ||
+                (has_lora &&
+                 !lcat_lora_delta_dev_bf16(lora, layer, LCAT_LORA_FFN_W2,
+                                           d_g_bf16, count, d_f, error, size))) {
+                failf(error, size, "ffn dev(normed) w2 i8: %s",
+                      lcat_cuda_last_error());
+                goto done;
+            }
+        } else {
+            if ((need_g32
+                     ? !lcat_cuda_dev_silu_mul(d_h1, d_h3, count * ffn, d_g)
+                     : !lcat_cuda_dev_silu_mul_bf16(d_h1, d_h3, count * ffn,
+                                                    d_scratch)) ||
+                (need_g32
+                     ? !dev_linear(d_g, count, ffn, dw->w2, dw->i8[9], dw->sc[9],
+                                   LCAT_DIT_DIM, NULL, d_f, d_scratch)
+                     : !lcat_cuda_dev_gemm_bf16(d_scratch, count, ffn, dw->w2,
+                                                LCAT_DIT_DIM, NULL, d_f)) ||
+                (has_lora &&
+                 !lcat_lora_delta_dev(lora, layer, LCAT_LORA_FFN_W2,
+                                      d_g, count, d_f, error, size))) {
+                failf(error, size, "ffn dev(normed) w2: %s",
+                      lcat_cuda_last_error());
+                goto done;
+            }
+        }
+        if (!lcat_cuda_dev_gated_residual(ys, d_f, d_gate,
+                                          count * LCAT_DIT_DIM, LCAT_DIT_DIM)) {
+            failf(error, size, "ffn dev(normed) gate: %s", lcat_cuda_last_error());
             goto done;
         }
     }
@@ -1710,7 +1736,8 @@ done:
     lcat_cuda_dev_free(d_shift); lcat_cuda_dev_free(d_gain);
     lcat_cuda_dev_free(d_bias);
     lcat_cuda_dev_free(d_h1); lcat_cuda_dev_free(d_h3);
-    lcat_cuda_dev_free(d_g); lcat_cuda_dev_free(d_f);
+    lcat_cuda_dev_free(d_g); lcat_cuda_dev_free((float *)d_g_bf16);
+    lcat_cuda_dev_free(d_f);
     lcat_cuda_dev_free((float *)d_scratch);
     return ok;
 }
@@ -2056,8 +2083,7 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
             failf(error, size, "cond dev upload: %s", lcat_cuda_last_error());
             goto done;
         }
-        ok = lcat_cuda_dev_layernorm(d_x, NULL, NULL, rows, D, d_nm) &&
-             lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
+        ok = lcat_cuda_dev_layernorm_affine(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm) &&
              dev_linear(d_nm, rows, D, devw->sq, devw->i8[0], devw->sc[0], D, d_qb, d_q, scratch) &&
              dev_linear(d_nm, rows, D, devw->sk, devw->i8[1], devw->sc[1], D, d_kb, d_k, scratch) &&
              dev_linear(d_nm, rows, D, devw->sv, devw->i8[2], devw->sc[2], D, d_vb, d_v, scratch);
@@ -2268,8 +2294,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     }
     float *axs = dev_xs(rows);
     if (!axs) { failf(error, size, "self dev: scale buffer"); goto done; }
-    ok = lcat_cuda_dev_layernorm(d_x, NULL, NULL, rows, D, d_nm) &&
-         lcat_cuda_dev_affine(d_nm, d_m1, d_m0, rows * D, D, d_nm) &&
+    ok = lcat_cuda_dev_layernorm_affine(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm) &&
          /* M9i: q, k and v all read d_nm, so the f32->bf16 cast runs once
           * instead of three times (0.88 GB of traffic each at the production
           * width).  The GEMMs then take the shared bf16 copy. */
@@ -3435,9 +3460,8 @@ static int head_project_dev(const lcat_f32_tensor *x, const lcat_f32_tensor *mod
                                         (size_t)dim * sizeof(float)) &&
              lcat_cuda_dev_upload_bytes(d_t, mod->data,
                                         (size_t)dim * sizeof(float)) &&
-             lcat_cuda_dev_layernorm_eps(d_x, NULL, NULL, rows, dim,
-                                         LCAT_DIT_EPS, d_n) &&
-             lcat_cuda_dev_affine(d_n, d_s, d_t, (int64_t)n, dim, d_a);
+             lcat_cuda_dev_layernorm_affine(d_x, NULL, NULL, d_s, d_t, rows,
+                                            dim, d_a);
     if (ok) {
         d_wb = lcat_cuda_dev_weight_bf16(w->data, dim, out_c);
         d_cast = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)dim *

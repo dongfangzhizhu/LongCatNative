@@ -105,6 +105,12 @@ void *lcat_cuda_dev_weight_bf16(const float *host_w, int64_t k, int64_t n);
  * acc_i32 holds m*n int32 and may alias `out` (same 4-byte element size). */
 int lcat_cuda_dev_rotquant(const float *x, int64_t m, int64_t k,
                            void *q_i8, float *xs);
+/* C-4: fused SwiGLU (silu(h1) * h3) + 256-pt Hadamard rotation + int8 row
+ * quantisation.  Optionally emits BF16 SwiGLU into `out_bf16` (for bypass
+ * LoRA W2) so the F32 intermediate `d_g` is never materialised. */
+int lcat_cuda_dev_swiglu_rotquant(const float *h1, const float *h3,
+                                  int64_t m, int64_t k, void *q_i8,
+                                  float *xs, void *out_bf16);
 int lcat_cuda_dev_gemm_i8(const void *a_i8, int64_t m, int64_t k,
                           const void *w_i8, int64_t n, void *acc_i32);
 /* M11g: same product, but B is the raw checkpoint layout [n,k] (k contiguous)
@@ -149,6 +155,12 @@ int lcat_cuda_dev_rmsnorm(const float *x, const float *gain, int64_t rows,
 int lcat_cuda_dev_layernorm(const float *x, const float *gain,
                             const float *bias, int64_t rows, int64_t dim,
                             float *out);
+/* C-4: fused LayerNorm + AdaLN affine `(ln * (1 + scale) + shift)` in one pass
+ * (eliminates 1.64 GB HBM round-trip per DiT self-attn / FFN chain). */
+int lcat_cuda_dev_layernorm_affine(const float *x, const float *gain,
+                                   const float *bias, const float *scale,
+                                   const float *shift, int64_t rows,
+                                   int64_t dim, float *out);
 int lcat_cuda_dev_layernorm_eps(const float *x, const float *gain,
                                 const float *bias, int64_t rows, int64_t dim,
                                 float eps, float *out);

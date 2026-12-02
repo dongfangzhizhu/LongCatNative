@@ -731,6 +731,19 @@ int lcat_lora_delta_dev(const lcat_lora_ctx *ctx, int layer,
                                error, error_size);
 }
 
+int lcat_lora_delta_dev_bf16(const lcat_lora_ctx *ctx, int layer,
+                             lcat_lora_module_id module, const void *x_bf16,
+                             int64_t rows, float *out_dev, char *error,
+                             size_t error_size) {
+    g_lora_delta_calls++;
+    if (error && error_size) error[0] = 0;
+    const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
+    if (!m) return 1;
+    lora_cast xc = { (void *)x_bf16, rows, (int64_t)m->in_dim, 1 };
+    return lora_delta_dev_impl(ctx, layer, module, (const float *)x_bf16, rows,
+                               out_dev, &xc, error, error_size);
+}
+
 /* M11j: several modules reading one activation (q/k/v, ffn w1/w3).  The cast
  * to bf16 happens once instead of once per module. */
 int lcat_lora_delta_dev_shared(const lcat_lora_ctx *ctx, int layer,

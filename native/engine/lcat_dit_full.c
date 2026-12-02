@@ -256,20 +256,18 @@ static const char *const lcat_devw_names[LCAT_DIT_DEVW_COUNT] = {
  * The three device chains (self-attention, FFN, cross-attention) run one
  * after another and release their scratch in between, so the pool's live peak
  * is the largest chain rather than their sum.  The sizes mirror the
- * allocations in self_attn_dev / ffn_dev_run_normed / cross_attn_dev, plus the
- * sol path's d_qpad/d_sol pair.  Used for two decisions that must agree: how
- * much idle scratch the pool may keep, and how much VRAM the I8 residency
- * budget must leave free.  Guessing either one wrong is what makes a 24 GB
+ * allocations in self_attn_dev / ffn_dev_run_normed / cross_attn_dev.  Used for
+ * two decisions that must agree: how much idle scratch the pool may keep, and
+ * how much VRAM the I8 residency budget must leave free.  Guessing either one wrong is what makes a 24 GB
  * card page and every kernel 10x slower. */
 static size_t dit_act_peak_estimate(int64_t rows, int64_t cond_kv,
                                     int64_t ffn, int chunk) {
     if (rows <= 0) return 0;
     const size_t D = LCAT_DIT_DIM, f32 = sizeof(float);
     const int64_t blk = (chunk > 0 && chunk < rows) ? chunk : rows;
-    size_t self_ = (size_t)rows * D * f32 * 7            /* x,nm,q,k,v,att,o */
+    size_t self_ = (size_t)rows * D * f32 * 3            /* x, nm/att, q/o */
                  + (size_t)(rows + cond_kv) * D * f32 * 2 /* kall,vall */
-                 + (size_t)rows * D * 2                   /* bf16 scratch */
-                 + (size_t)rows * D * f32 * 2;            /* sol qpad/sol */
+                 + (size_t)rows * D * 2;                  /* bf16 scratch */
     size_t ffnc = (size_t)rows * D * f32                 /* nm (+x when owned) */
                 + (size_t)blk * (size_t)ffn * f32 * 3     /* h1,h3,g */
                 + (size_t)blk * D * f32                   /* f */
@@ -2127,8 +2125,14 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     const int64_t total_kv = rows + cond_kv;
     if (rows <= 0 || x_noise->shape[0] != rows) return 0;
 
-    float *d_x = NULL, *d_nm = NULL, *d_q = NULL, *d_k = NULL, *d_v = NULL;
+    /* P0 follow-up: the noise K/V are projected straight into the tail of the
+     * [cond | noise] buffers, and d_nm / d_q are reused once their last reader
+     * is done (attention output, o-projection), so the chain holds three
+     * row-wide buffers instead of seven.  At 48k rows that is ~3.2 GB less
+     * VRAM and one 1.6 GB D2D copy less per layer. */
+    float *d_x = NULL, *d_nm = NULL, *d_q = NULL;
     float *d_att = NULL, *d_o = NULL, *d_kall = NULL, *d_vall = NULL;
+    float *d_k = NULL, *d_v = NULL;
     float *d_gate = NULL;
     const float *d_cos = NULL, *d_sin = NULL;  /* alias into d_pe_noise */
     float *d_qb = NULL, *d_kb = NULL, *d_vb = NULL, *d_ob = NULL;
@@ -2148,12 +2152,14 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     else d_x = lcat_cuda_dev_alloc((size_t)rows * D);
     d_nm = lcat_cuda_dev_alloc((size_t)rows * D);
     d_q = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_k = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_v = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_att = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_o = lcat_cuda_dev_alloc((size_t)rows * D);
     d_kall = lcat_cuda_dev_alloc((size_t)total_kv * D);
     d_vall = lcat_cuda_dev_alloc((size_t)total_kv * D);
+    /* aliases: d_nm is dead after the LoRA deltas read it, d_q after the
+     * attention kernels read it. */
+    d_att = d_nm;
+    d_o = d_q;
+    if (d_kall) d_k = d_kall + cond_kv * D;
+    if (d_vall) d_v = d_vall + cond_kv * D;
     d_gate = lcat_cuda_dev_alloc((size_t)D);
     d_qb = lcat_cuda_dev_alloc((size_t)D);
     d_kb = lcat_cuda_dev_alloc((size_t)D);
@@ -2164,7 +2170,7 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     d_m0 = lcat_cuda_dev_alloc((size_t)D);
     d_m1 = lcat_cuda_dev_alloc((size_t)D);
     scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)D * 2);
-    if (!d_x || !d_nm || !d_q || !d_k || !d_v || !d_att || !d_o || !d_kall ||
+    if (!d_x || !d_nm || !d_q || !d_k || !d_v || !d_kall ||
         !d_vall || !d_gate || !d_qb || !d_kb || !d_vb ||
         !d_ob || !d_qnw || !d_knw || !d_m0 || !d_m1 || !scratch) {
         failf(error, size, "self dev: device OOM");
@@ -2253,8 +2259,9 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
         t_proj0 = dit_now_ms();
     }
     if (!ok) { failf(error, size, "self dev qkv: %s", lcat_cuda_last_error()); goto done; }
-    /* K/V for the attention are [cond | noise]; the cond half is the cached
-     * post-RoPE K/V, uploaded as-is, the noise half is copied on device. */
+    /* K/V for the attention are [cond | noise].  The noise half is already in
+     * place: the projections above wrote straight into the tail of d_kall /
+     * d_vall, so only the cached cond half has to be filled in. */
     if (cond_kv > 0) {
         if (kc_bf && vc_bf) {
             /* M7: bf16 cache -> half the H2D bytes, widened on the device. */
@@ -2266,19 +2273,12 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                                            (size_t)cond_kv * D) &&
                  lcat_cuda_dev_upload_bytes(stage, vc_bf, bytes) &&
                  lcat_cuda_bf16_to_f32_dev((const uint16_t *)stage, d_vall,
-                                           (size_t)cond_kv * D) &&
-                 lcat_cuda_dev_copy(d_kall + cond_kv * D, d_k, (size_t)rows * D) &&
-                 lcat_cuda_dev_copy(d_vall + cond_kv * D, d_v, (size_t)rows * D);
+                                           (size_t)cond_kv * D);
             if (stage) lcat_cuda_dev_free((float *)stage);
         } else {
             ok = lcat_cuda_dev_upload(d_kall, kc->data, (size_t)cond_kv * D) &&
-                 lcat_cuda_dev_upload(d_vall, vc->data, (size_t)cond_kv * D) &&
-                 lcat_cuda_dev_copy(d_kall + cond_kv * D, d_k, (size_t)rows * D) &&
-                 lcat_cuda_dev_copy(d_vall + cond_kv * D, d_v, (size_t)rows * D);
+                 lcat_cuda_dev_upload(d_vall, vc->data, (size_t)cond_kv * D);
         }
-    } else {
-        ok = lcat_cuda_dev_copy(d_kall, d_k, (size_t)rows * D) &&
-             lcat_cuda_dev_copy(d_vall, d_v, (size_t)rows * D);
     }
     if (!ok) { failf(error, size, "self dev kv: %s", lcat_cuda_last_error()); goto done; }
     /* Parity fix: compute speaker attention map directly on GPU from d_q and
@@ -2315,21 +2315,16 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     } else if (lcat_sol_attn_should_use(sol, layer, sigma, (int)total_kv)) {
         lcat_sol_attn_options sopt = *sol;
         const int sink1 = (int)((cond_kv + LCAT_SOL_BLOCK - 1) / LCAT_SOL_BLOCK);
-        const int64_t pad_elems = total_kv * D;
-        float *d_qpad = lcat_cuda_dev_alloc((size_t)pad_elems);
-        float *d_sol = lcat_cuda_dev_alloc((size_t)pad_elems);
         sopt.sink_block0 = 0;
         sopt.sink_block1 = sink1;
-        ok = d_qpad && d_sol &&
-             lcat_cuda_dev_zero(d_qpad, (size_t)pad_elems) &&
-             lcat_cuda_dev_copy(d_qpad + cond_kv * D, d_q, (size_t)rows * D) &&
-             lcat_cuda_sol_attn_dev(d_qpad, d_kall, d_vall, (int)total_kv, (int)H,
+        /* P0 follow-up: the kernel takes the query stream without the condition
+         * prefix (off = cond_kv) and writes the noise rows straight into
+         * d_att, so the [cond | noise] q pad and the sol output buffer -- and
+         * the two full-size copies that fed them -- are gone. */
+        ok = lcat_cuda_sol_attn_dev(d_q, d_kall, d_vall, (int)total_kv, (int)H,
                                     sopt.tau, sopt.token_aug, sopt.sink_block0,
                                     sopt.sink_block1, sopt.sink_q0, sopt.sink_q1,
-                                    d_sol) &&
-             lcat_cuda_dev_copy(d_att, d_sol + cond_kv * D, (size_t)rows * D);
-        lcat_cuda_dev_free(d_qpad);
-        lcat_cuda_dev_free(d_sol);
+                                    (int)cond_kv, d_att);
         if (!ok) { failf(error, size, "self dev sol: %s", lcat_cuda_last_error()); goto done; }
     } else {
         ok = lcat_cuda_attention_tc_dev(d_q, d_kall, d_vall, rows, total_kv, H, HD,
@@ -2363,9 +2358,10 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
     if (!ok) failf(error, size, "self dev attn: %s", lcat_cuda_last_error());
 done:
     if (free_x) lcat_cuda_dev_free(d_x);
+    /* d_att aliases d_nm and d_o aliases d_q; d_k/d_v are interior pointers
+     * into d_kall/d_vall, so only the base allocations are released. */
     lcat_cuda_dev_free(d_nm); lcat_cuda_dev_free(d_q);
-    lcat_cuda_dev_free(d_k); lcat_cuda_dev_free(d_v); lcat_cuda_dev_free(d_att);
-    lcat_cuda_dev_free(d_o); lcat_cuda_dev_free(d_kall); lcat_cuda_dev_free(d_vall);
+    lcat_cuda_dev_free(d_kall); lcat_cuda_dev_free(d_vall);
     /* d_cos/d_sin alias d_pe_noise (owned by lcat_dit_forward) -- do not free. */
     lcat_cuda_dev_free(d_gate);
     lcat_cuda_dev_free(d_qb); lcat_cuda_dev_free(d_kb); lcat_cuda_dev_free(d_vb);

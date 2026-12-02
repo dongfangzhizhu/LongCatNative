@@ -239,9 +239,10 @@ int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
 int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
                            int T, int H, float tau, int token_aug,
                            int sink0, int sink1, int sink_q0, int sink_q1,
-                           float *dout) {
+                           int off, float *dout) {
     (void)dq; (void)dk; (void)dv; (void)T; (void)H; (void)tau; (void)token_aug;
-    (void)sink0; (void)sink1; (void)sink_q0; (void)sink_q1; (void)dout; return 0;
+    (void)sink0; (void)sink1; (void)sink_q0; (void)sink_q1; (void)off;
+    (void)dout; return 0;
 }
 int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,
                           int dim) {

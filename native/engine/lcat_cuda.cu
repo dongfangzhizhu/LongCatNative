@@ -4388,16 +4388,21 @@ __device__ __forceinline__ int sol_block_len(int n, int T) {
 
 __global__ void sol_pool_kernel(const float *q, const float *k, const float *v,
                                 float *kc, float *vc, float *qc,
-                                int T, int H) {
+                                int T, int H, int off) {
     int n = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     if (d >= SOL_D) return;
     int len = sol_block_len(n, T);
     float sk = 0.0f, sv = 0.0f, sq = 0.0f;
     for (int r = 0; r < len; ++r) {
-        size_t i = sol_tidx(n * 64 + r, h, d, H);
+        int t = n * 64 + r;
+        size_t i = sol_tidx(t, h, d, H);
         sk += k[i];
         sv += v[i];
-        sq += q[i];
+        /* The query stream is stored without the leading [off] cached
+         * condition rows; those read as zero, exactly like the old
+         * zero-padded buffer, so the pooled query (and the routing it
+         * drives) is unchanged. */
+        if (t >= off) sq += q[i - (size_t)off * H * SOL_D];
     }
     size_t b = sol_bidx(n, h, d, H);
     kc[b] = sk / (float)len;
@@ -4572,7 +4577,7 @@ void sol_fa2_bf16_d128_kernel(const float *__restrict__ dq,
                               const float *__restrict__ colmean,
                               const uint8_t *__restrict__ exact,
                               float *__restrict__ dout,
-                              int T, int H, int N) {
+                              int T, int H, int N, int off) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     __shared__ __align__(128) __nv_bfloat16 sK[64 * 128];
     __shared__ __align__(128) __nv_bfloat16 sV[64 * 128];
@@ -4642,8 +4647,12 @@ void sol_fa2_bf16_d128_kernel(const float *__restrict__ dq,
 
     /* 2. Load Q into BF16 registers and seed (m, l, O) with the pooled term. */
     uint32_t q_reg[8][4];
-    const float *q0_ptr = (row0 < T) ? (dq + ((int64_t)row0 * H + h) * 128) : nullptr;
-    const float *q1_ptr = (row1 < T) ? (dq + ((int64_t)row1 * H + h) * 128) : nullptr;
+    /* Query rows below [off] are the cached condition prefix and read as
+     * zero, matching the old zero-padded query buffer. */
+    const float *q0_ptr = (row0 >= off && row0 < T)
+        ? (dq + ((int64_t)(row0 - off) * H + h) * 128) : nullptr;
+    const float *q1_ptr = (row1 >= off && row1 < T)
+        ? (dq + ((int64_t)(row1 - off) * H + h) * 128) : nullptr;
     #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
         int col0 = ks * 16 + c * 2;
@@ -4834,8 +4843,8 @@ void sol_fa2_bf16_d128_kernel(const float *__restrict__ dq,
 
     const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-    if (row0 < T) {
-        float *o0 = dout + ((int64_t)row0 * H + h) * 128;
+    if (row0 >= off && row0 < T) {
+        float *o0 = dout + ((int64_t)(row0 - off) * H + h) * 128;
         #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
             int col = nt * 8 + c * 2;
@@ -4843,8 +4852,8 @@ void sol_fa2_bf16_d128_kernel(const float *__restrict__ dq,
             *reinterpret_cast<float2 *>(o0 + col) = v;
         }
     }
-    if (row1 < T) {
-        float *o1 = dout + ((int64_t)row1 * H + h) * 128;
+    if (row1 >= off && row1 < T) {
+        float *o1 = dout + ((int64_t)(row1 - off) * H + h) * 128;
         #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
             int col = nt * 8 + c * 2;
@@ -4858,9 +4867,14 @@ void sol_fa2_bf16_d128_kernel(const float *__restrict__ dq,
 __global__ void sol_out_kernel(const float *q, const float *k, const float *v,
                                const float *vc, const float *kmean,
                                const float *colmean, const uint8_t *exact,
-                               float *out, int T, int H, int N) {
+                               float *out, int T, int H, int N, int off) {
     __shared__ float scratch[128];
     int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, nb = t / 64;
+    /* Cached condition rows are not queries here: the reference layout has
+     * zeros there and their output is discarded, so skip the block entirely. */
+    if (t < off) return;
+    const int qr = t - off;
+    const float *qrow = q + sol_tidx(qr, h, 0, H);
     const float log2s = rsqrtf((float)SOL_D) * 1.4426950408889634f;
 
     float local_max = -INFINITY;
@@ -4871,7 +4885,7 @@ __global__ void sol_out_kernel(const float *q, const float *k, const float *v,
                 int j = n * 64 + r;
                 float dot = 0.0f;
                 for (int d = 0; d < SOL_D; ++d)
-                    dot += q[sol_tidx(t, h, d, H)] *
+                    dot += qrow[d] *
                            (k[sol_tidx(j, h, d, H)] - kmean[(size_t)h * SOL_D + d]);
                 float s = dot * log2s;
                 if (s > local_max) local_max = s;
@@ -4895,7 +4909,7 @@ __global__ void sol_out_kernel(const float *q, const float *k, const float *v,
                 int j = n * 64 + r;
                 float dot = 0.0f;
                 for (int d = 0; d < SOL_D; ++d)
-                    dot += q[sol_tidx(t, h, d, H)] *
+                    dot += qrow[d] *
                            (k[sol_tidx(j, h, d, H)] - kmean[(size_t)h * SOL_D + d]);
                 local_sum += exp2f(dot * log2s - maxv);
             }
@@ -4916,7 +4930,7 @@ __global__ void sol_out_kernel(const float *q, const float *k, const float *v,
                     int j = n * 64 + r;
                     float dot = 0.0f;
                     for (int d = 0; d < SOL_D; ++d)
-                        dot += q[sol_tidx(t, h, d, H)] *
+                        dot += qrow[d] *
                                (k[sol_tidx(j, h, d, H)] - kmean[(size_t)h * SOL_D + d]);
                     acc += exp2f(dot * log2s - maxv) * v[sol_tidx(j, h, tid, H)];
                 }
@@ -4925,7 +4939,7 @@ __global__ void sol_out_kernel(const float *q, const float *k, const float *v,
                        vc[sol_bidx(n, h, tid, H)];
             }
         }
-        out[sol_tidx(t, h, tid, H)] = acc * inv;
+        out[sol_tidx(qr, h, tid, H)] = acc * inv;
     }
 }
 
@@ -4990,7 +5004,7 @@ void lcat_cuda_release_scratch(void) {
 static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
                              int T, int H, float tau, int token_aug,
                              int sink0, int sink1, int sink_q0, int sink_q1,
-                             float *dout) {
+                             int off, float *dout) {
     int N = (T + 63) / 64;
     size_t blocks = (size_t)N * H * SOL_D;
     size_t route = (size_t)N * H * N;
@@ -5007,7 +5021,7 @@ static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
 
     const int sol_prof = getenv("LCAT_SOL_PROF") != NULL;
     double sp0 = sol_prof ? lcat_now_ms() : 0.0, sp1 = 0.0;
-    sol_pool_kernel<<<dim3(N, H), SOL_D>>>(dq, dk, dv, sc->kc, sc->vc, sc->qc, T, H);
+    sol_pool_kernel<<<dim3(N, H), SOL_D>>>(dq, dk, dv, sc->kc, sc->vc, sc->qc, T, H, off);
     sol_stats_kernel<<<H, SOL_D>>>(sc->kc, sc->kmean, sc->kvar, H, N);
     sol_route_kernel<<<dim3(N, H), SOL_D>>>(sc->qc, sc->kc, sc->kmean, sc->kvar,
         sc->colmean, sc->thr, sc->exact, H, N, tau, token_aug,
@@ -5045,12 +5059,12 @@ static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
                         fprintf(stderr, "sol-prof pack        %6.1f ms\n", p1 - sp1);
                         sp1 = p1; }
         sol_fa2_bf16_d128_kernel<<<dim3(N, H), 128>>>(
-            dq, asc->k, asc->v, sc->vc, sc->colmean, sc->exact, dout, T, H, N);
+            dq, asc->k, asc->v, sc->vc, sc->colmean, sc->exact, dout, T, H, N, off);
         if (sol_prof) { lcat_cuda_dev_sync(); double p2 = lcat_now_ms();
                         fprintf(stderr, "sol-prof fa2         %6.1f ms\n", p2 - sp1); }
     } else {
         sol_out_kernel<<<dim3(T, H), 128>>>(dq, dk, dv, sc->vc, sc->kmean,
-                                            sc->colmean, sc->exact, dout, T, H, N);
+                                            sc->colmean, sc->exact, dout, T, H, N, off);
     }
     return finish_kernel();
 }
@@ -5090,7 +5104,7 @@ int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
         goto fail;
 
     if (!sol_attn_dev_core(dq, dk, dv, T, H, tau, token_aug,
-                           sink0, sink1, sink_q0, sink_q1, dout) ||
+                           sink0, sink1, sink_q0, sink_q1, 0, dout) ||
         !download_output(dout, &host, elems))
         goto fail;
 
@@ -5103,18 +5117,24 @@ fail:
     return 0;
 }
 
-/* M9: device-resident entry point for the block-sparse self-attention. */
+/* M9: device-resident entry point for the block-sparse self-attention.
+ * `off` is the number of leading rows of the key/value stream that belong to
+ * the cached condition prefix: dq/dout hold only the T-off query rows, so the
+ * caller no longer has to zero-pad a [cond | noise] query buffer and copy the
+ * attention output back out of it. */
 int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
                            int T, int H, float tau, int token_aug,
                            int sink0, int sink1, int sink_q0, int sink_q1,
-                           float *dout) {
+                           int off, float *dout) {
     if (!dq || !dk || !dv || !dout || T <= 0 || H <= 0) {
         return set_error_msg("sol_attn_dev: bad arguments");
     }
+    if (off < 0 || off >= T)
+        return set_error_msg("sol_attn_dev: off must be in [0, T)");
     if (token_aug < 0 || token_aug > 256 || token_aug % 64)
         return set_error_msg("sol_attn_dev: token_aug must be 0/64/128/256");
     return sol_attn_dev_core(dq, dk, dv, T, H, tau, token_aug,
-                             sink0, sink1, sink_q0, sink_q1, dout);
+                             sink0, sink1, sink_q0, sink_q1, off, dout);
 }
 
 /* M9: interleaved 1-D RoPE for the audio cross-attention, with the position

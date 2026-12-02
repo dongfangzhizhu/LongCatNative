@@ -275,11 +275,13 @@ int lcat_cuda_sol_attn_f32(const lcat_f32_tensor *q, const lcat_f32_tensor *k,
                            int sink0, int sink1, int sink_q0, int sink_q1,
                            lcat_f32_tensor *out);
 /* M9: same kernel with device-resident operands, so the DiT device chain can
- * run mode 2's block-sparse attention without a PCIe round trip. */
+ * run mode 2's block-sparse attention without a PCIe round trip.  `off` leading
+ * key rows belong to the cached condition prefix; dq/dout hold only the
+ * T - off query rows. */
 int lcat_cuda_sol_attn_dev(const float *dq, const float *dk, const float *dv,
                            int T, int H, float tau, int token_aug,
                            int sink0, int sink1, int sink_q0, int sink_q1,
-                           float *dout);
+                           int off, float *dout);
 /* M9: interleaved 1-D RoPE driven by a device-resident position vector, used
  * by the audio cross-attention (replaces a 25 MB/frame cos/sin upload). */
 int lcat_cuda_dev_rope_1d(float *q, const float *pos, int64_t rows, int heads,

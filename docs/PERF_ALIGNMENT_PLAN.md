@@ -3846,7 +3846,7 @@ adapter 确实生效），int8+delta 的 cos 0.99943 与 bf16 的 0.99983 同一
   P1 与 BF16 激活一起做。
 - **`self_attn_dev` 的缓冲复用 / 去掉 `d_qpad`+`d_sol`**：可再省 ~6 GB 显存和
   ~2.5 GB/层 HBM 拷贝，但需要改 `sol_attn` 的 `q_offset` 接口，风险高于本轮
-  其它项，留到 P1 与 BF16 激活一起做。
+  其它项，留到 P1 与 BF16 激活一起做。（已提前在 §51 完成。）
 - **VAE Decoder cuDNN 9 路线**：P1-3。
 
 ### 50.6 待补测
@@ -3860,3 +3860,51 @@ RoPE 省下的 1.5 GB 提高；(3) LoRA 常驻后 bf16 delta 是否回到 ~0.3 s
 > DiT 缓存在每段结束已释放，正常情况下放得下；若在低显存机器上遇到 OOM，
 > `LCAT_VAE_CPU=1` 可回到原来的主机路径（慢但只吃内存）。把 encoder 激活
 > 降到 BF16 是 P1 的自然延伸，可直接砍一半。
+
+## 51. P0 补：`self_attn_dev` 缓冲复用与 Sol-Attn 去 pad
+
+§50.5 把「去掉 `d_qpad`+`d_sol`」列为留待 P1 的项。这一项其实不需要等 BF16
+激活，只要给 Sol-Attn 的 device 入口加一个 `off` 参数就能做，本轮补上；顺手
+把 self 链的缓冲从 7 个行宽降到 3 个。
+
+### 51.1 self 链 7 → 3 个行宽缓冲
+
+之前 `self_attn_dev` 同时持有 `x, nm, q, k, v, att, o` 七个 `[rows, 4096]`
+F32 缓冲。实际上：
+
+- `nm` 在 Q/K/V 投影和 LoRA delta 读完之后就死了，`att` 可以直接落在它上面；
+- `q` 在注意力 kernel 读完之后就死了，`o`（o-projection 输出）可以直接落在它上面；
+- `k`/`v` 不再单独分配，Q/K/V 投影直接写进 `d_kall`/`d_vall` 的 noise 尾部
+  （`[cond | noise]` 布局），缓存下来的 cond 半段照旧上传。
+
+于是链上只剩 `x, nm/att, q/o` 三个行宽缓冲，每层也少两次 `rows*D` 的
+D2D 拷贝（原来要把 noise K/V 从 `d_k`/`d_v` 复制到 `d_kall`/`d_vall`）。
+48k 行时省约 3.1 GB 显存。
+
+### 51.2 Sol-Attn 的 `off` 参数
+
+`lcat_cuda_sol_attn_dev` 原来要求 q 和输出都是 `[total_kv, heads, 128]`，
+调用方为此要 `calloc` 一个 `total_kv*D` 的 q pad（cond 段全零）、把 noise
+q 拷进去、算完再把 noise 段拷出来。现在入口多一个 `off`：
+
+- `dq`/`dout` 只放 `T - off` 行 query，`dk`/`dv` 仍是 `T` 行；
+- `sol_pool_kernel` 对 `t < off` 的行按零累加，`sol_fa2_bf16_d128_kernel`
+  对 `row < off` 取零 q、不写输出，`sol_out_kernel` 直接整块 return；
+- 三个 kernel 的输出下标都改成 `t - off`。
+
+因为「零」的语义和旧 pad 完全一致，而被跳过的行输出本来就会被丢弃，所以结果
+**逐位不变**。调用方现在直接传 `d_q` 和 `d_att`，`d_qpad`/`d_sol` 两个
+`total_kv*D` 缓冲和三次 memset/copy 一起消失，48k 行时再省约 1.6 GB 显存。
+
+### 51.3 验证
+
+- `lcat_l1_test` ALL PASS：`dit gated vs dense` cos 1.000000000、
+  `dit sparse` 输出有限且与 dense 有差异（说明路由确实生效）。这条用例走的
+  就是 `self_attn_dev` 的 sol 分支，是本次改动的直接回归测试。
+- `lcat_dit_align_test`：max 1.431198e-01 / cos 0.999990437，与 §50.2 的基线
+  **逐位相同**；`LCAT_DIT_I8=1 H6_LORA=dmd` 时 cos 0.999428320，也与改造前
+  完全一致。
+- `lcat_audio_test`、`lcat_dit_test` 通过。
+
+仍未做：UMT5 整链设备化、Whisper 精度方案、VAE Decoder cuDNN 路线（P1-3），
+以及空载后的 `rep1/rep2` 端到端计时。

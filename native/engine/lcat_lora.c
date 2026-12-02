@@ -187,12 +187,36 @@ int lcat_lora_init(lcat_lora_ctx *ctx, const char *dmd_path,
 typedef struct {
     const lcat_lora_ctx *ctx;
     int active;
+    void *slab_dev;
+    size_t slab_bytes;
+    int slab_ready;
+    int slab_failed;
+    size_t layer_off[LCAT_LORA_LAYERS];
+    size_t layer_bytes[LCAT_LORA_LAYERS];
+    size_t down_off[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+    size_t up_off[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+    size_t down_bytes[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+    size_t up_bytes[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
+    int layer_loaded[LCAT_LORA_LAYERS];
     void *down_dev[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
     void *up_dev[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
     float *down_f32[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
     float *up_f32[LCAT_LORA_LAYERS][LCAT_LORA_MODULE_COUNT];
 } lora_all_gpu_cache;
 static lora_all_gpu_cache g_lora_gpu_cache;
+
+/* Reusable pinned host staging buffer (~24 MB) for 1-DMA-per-layer LoRA upload. */
+static void  *g_lora_pin_buf = NULL;
+static size_t g_lora_pin_cap = 0;
+
+/* Canonical per-layer slab layout order so Q/K/V, cross K/V, and FFN W1/W3
+ * lora_down weights are byte-contiguous in VRAM with zero extra memory! */
+static const lcat_lora_module_id LORA_SLAB_ORDER[LCAT_LORA_MODULE_COUNT] = {
+    LCAT_LORA_SELF_ATTN_Q,  LCAT_LORA_SELF_ATTN_K,  LCAT_LORA_SELF_ATTN_V,
+    LCAT_LORA_SELF_ATTN_O,
+    LCAT_LORA_CROSS_ATTN_Q, LCAT_LORA_CROSS_ATTN_K, LCAT_LORA_CROSS_ATTN_V,
+    LCAT_LORA_FFN_W1,       LCAT_LORA_FFN_W3,       LCAT_LORA_FFN_W2
+};
 
 /* M11j: one bf16 copy of the activation, shared by the deltas of every module
  * that reads it (q/k/v, ffn w1/w3).  The DiT used to cast the same [rows,4096]
@@ -206,16 +230,16 @@ static void  *g_lora_x_bf16 = NULL;
 static size_t g_lora_x_cap = 0;
 
 static void lora_gpu_cache_clear(void) {
+    const int has_slab = (g_lora_gpu_cache.slab_dev != NULL);
     for (int l = 0; l < LCAT_LORA_LAYERS; ++l) {
+        g_lora_gpu_cache.layer_loaded[l] = 0;
         for (int i = 0; i < LCAT_LORA_MODULE_COUNT; ++i) {
-            if (g_lora_gpu_cache.down_dev[l][i]) {
+            if (!has_slab && g_lora_gpu_cache.down_dev[l][i])
                 lcat_cuda_dev_free((float *)g_lora_gpu_cache.down_dev[l][i]);
-                g_lora_gpu_cache.down_dev[l][i] = NULL;
-            }
-            if (g_lora_gpu_cache.up_dev[l][i]) {
+            g_lora_gpu_cache.down_dev[l][i] = NULL;
+            if (!has_slab && g_lora_gpu_cache.up_dev[l][i])
                 lcat_cuda_dev_free((float *)g_lora_gpu_cache.up_dev[l][i]);
-                g_lora_gpu_cache.up_dev[l][i] = NULL;
-            }
+            g_lora_gpu_cache.up_dev[l][i] = NULL;
             if (g_lora_gpu_cache.down_f32[l][i]) {
                 lcat_cuda_dev_free(g_lora_gpu_cache.down_f32[l][i]);
                 g_lora_gpu_cache.down_f32[l][i] = NULL;
@@ -226,6 +250,13 @@ static void lora_gpu_cache_clear(void) {
             }
         }
     }
+    if (g_lora_gpu_cache.slab_dev) {
+        lcat_cuda_dev_free((float *)g_lora_gpu_cache.slab_dev);
+        g_lora_gpu_cache.slab_dev = NULL;
+    }
+    g_lora_gpu_cache.slab_bytes = 0;
+    g_lora_gpu_cache.slab_ready = 0;
+    g_lora_gpu_cache.slab_failed = 0;
     g_lora_gpu_cache.ctx = NULL;
     g_lora_gpu_cache.active = -1;
     if (g_lora_x_bf16) {
@@ -237,6 +268,11 @@ static void lora_gpu_cache_clear(void) {
 
 void lcat_lora_release_gpu_cache(void) {
     lora_gpu_cache_clear();
+    if (g_lora_pin_buf) {
+        lcat_cuda_host_free_pinned(g_lora_pin_buf);
+        g_lora_pin_buf = NULL;
+        g_lora_pin_cap = 0;
+    }
 }
 
 /* Bind the cache to the current (ctx, adapter).  Switching adapters drops the
@@ -445,6 +481,157 @@ static int lora_nolora_env(void) {
         v = (e && *e && *e != '0') ? 1 : 0;
     }
     return v;
+}
+
+static int lora_fuse_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_LORA_FUSE");
+        v = !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+    }
+    return v;
+}
+
+/* Allocate one contiguous GPU slab (~1.07 GB) for all 48 layers x 20 BF16 LoRA
+ * tensors in LORA_SLAB_ORDER (all downs first, then all ups), so Q/K/V,
+ * cross K/V, and FFN W1/W3 down weights are byte-contiguous in VRAM and each
+ * layer uploads in 1 single pinned DMA instead of 20 cudaMalloc + 20 pageable H2D. */
+static int lora_slab_init(const lcat_lora_ctx *ctx) {
+    if (g_lora_gpu_cache.slab_ready) return 1;
+    if (g_lora_gpu_cache.slab_failed) return 0;
+    if (!ctx || ctx->active < 0) return 0;
+    const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    size_t off = 0;
+    for (int l = 0; l < LCAT_LORA_LAYERS; ++l) {
+        off = (off + 255u) & ~(size_t)255u;
+        const size_t lstart = off;
+        /* Pass 1: all 10 down weights in LORA_SLAB_ORDER. */
+        for (int oi = 0; oi < LCAT_LORA_MODULE_COUNT; ++oi) {
+            const lcat_lora_module_id mid = LORA_SLAB_ORDER[oi];
+            const lcat_lora_module *m = lcat_lora_find_module(ctx, l, mid);
+            if (!m) { g_lora_gpu_cache.slab_failed = 1; return 0; }
+            if (g_lora_gpu_cache.down_dev[l][mid] || g_lora_gpu_cache.up_dev[l][mid]) {
+                g_lora_gpu_cache.slab_failed = 1; return 0;
+            }
+            char dn[256];
+            snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
+            const lcat_st_tensor *td = lcat_st_find(&a->header, dn);
+            const size_t need = (size_t)m->rank * (size_t)m->in_dim * sizeof(uint16_t);
+            if (!td || td->dtype != LCAT_T_DTYPE_BF16 ||
+                (size_t)(td->data_end - td->data_begin) != need) {
+                g_lora_gpu_cache.slab_failed = 1; return 0;
+            }
+            off = (off + 15u) & ~(size_t)15u;
+            g_lora_gpu_cache.down_off[l][mid] = off;
+            g_lora_gpu_cache.down_bytes[l][mid] = need;
+            off += need;
+        }
+        /* Pass 2: all 10 up weights in LORA_SLAB_ORDER. */
+        for (int oi = 0; oi < LCAT_LORA_MODULE_COUNT; ++oi) {
+            const lcat_lora_module_id mid = LORA_SLAB_ORDER[oi];
+            const lcat_lora_module *m = lcat_lora_find_module(ctx, l, mid);
+            char un[256];
+            snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
+            const lcat_st_tensor *tu = lcat_st_find(&a->header, un);
+            const size_t need = (size_t)m->out_dim * (size_t)m->rank * sizeof(uint16_t);
+            if (!tu || tu->dtype != LCAT_T_DTYPE_BF16 ||
+                (size_t)(tu->data_end - tu->data_begin) != need) {
+                g_lora_gpu_cache.slab_failed = 1; return 0;
+            }
+            off = (off + 15u) & ~(size_t)15u;
+            g_lora_gpu_cache.up_off[l][mid] = off;
+            g_lora_gpu_cache.up_bytes[l][mid] = need;
+            off += need;
+        }
+        g_lora_gpu_cache.layer_off[l] = lstart;
+        g_lora_gpu_cache.layer_bytes[l] = off - lstart;
+    }
+    void *slab = lcat_cuda_dev_alloc_bytes(off);
+    if (!slab) {
+        g_lora_gpu_cache.slab_failed = 1;
+        return 0;
+    }
+    g_lora_gpu_cache.slab_dev = slab;
+    g_lora_gpu_cache.slab_bytes = off;
+    g_lora_gpu_cache.slab_ready = 1;
+    return 1;
+}
+
+/* Upload all 20 BF16 LoRA tensors of `layer` into the contiguous GPU slab in
+ * one pinned H2D DMA. Returns: 1 = loaded, 0 = slab unavailable (fallback),
+ * -1 = CUDA / IO error. */
+static int lora_ensure_layer_bf16(const lcat_lora_ctx *ctx, int layer,
+                                  char *error, size_t error_size) {
+    if (layer < 0 || layer >= LCAT_LORA_LAYERS) return 0;
+    lora_cache_use(ctx);
+    if (!lora_slab_init(ctx)) return 0;
+    if (g_lora_gpu_cache.layer_loaded[layer]) return 1;
+
+    const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    const size_t lstart = g_lora_gpu_cache.layer_off[layer];
+    const size_t lbytes = g_lora_gpu_cache.layer_bytes[layer];
+    uint8_t *host_stage = NULL;
+    uint8_t *heap_stage = NULL;
+    if (lbytes > g_lora_pin_cap) {
+        if (g_lora_pin_buf) lcat_cuda_host_free_pinned(g_lora_pin_buf);
+        g_lora_pin_buf = lcat_cuda_host_alloc_pinned(lbytes);
+        g_lora_pin_cap = g_lora_pin_buf ? lbytes : 0;
+    }
+    if (g_lora_pin_buf) {
+        host_stage = (uint8_t *)g_lora_pin_buf;
+    } else {
+        heap_stage = (uint8_t *)malloc(lbytes);
+        if (!heap_stage) {
+            failf(error, error_size, "lora_ensure_layer_bf16: host OOM");
+            return -1;
+        }
+        host_stage = heap_stage;
+    }
+
+    for (int oi = 0; oi < LCAT_LORA_MODULE_COUNT; ++oi) {
+        const lcat_lora_module_id mid = LORA_SLAB_ORDER[oi];
+        const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, mid);
+        char dn[256], un[256];
+        snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
+        snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
+        const void *dp = NULL, *up_p = NULL;
+        size_t dbytes = 0, ubytes = 0;
+        uint8_t *d_alloc = NULL, *u_alloc = NULL;
+        if (!lcat_st_tensor_ptr(&a->header, dn, &dp, &dbytes) ||
+            !lcat_st_tensor_ptr(&a->header, un, &up_p, &ubytes)) {
+            if (!lcat_st_read_bytes(&a->header, dn, &d_alloc, &dbytes, error, error_size) ||
+                !lcat_st_read_bytes(&a->header, un, &u_alloc, &ubytes, error, error_size)) {
+                free(d_alloc); free(u_alloc); free(heap_stage);
+                return -1;
+            }
+            dp = d_alloc; up_p = u_alloc;
+        }
+        if (dbytes != g_lora_gpu_cache.down_bytes[layer][mid] ||
+            ubytes != g_lora_gpu_cache.up_bytes[layer][mid]) {
+            free(d_alloc); free(u_alloc); free(heap_stage);
+            failf(error, error_size, "lora_ensure_layer_bf16: size mismatch");
+            return -1;
+        }
+        memcpy(host_stage + (g_lora_gpu_cache.down_off[layer][mid] - lstart), dp, dbytes);
+        memcpy(host_stage + (g_lora_gpu_cache.up_off[layer][mid] - lstart), up_p, ubytes);
+        free(d_alloc); free(u_alloc);
+    }
+
+    uint8_t *slab_base = (uint8_t *)g_lora_gpu_cache.slab_dev;
+    int ok = lcat_cuda_dev_upload_bytes(slab_base + lstart, host_stage, lbytes);
+    free(heap_stage);
+    if (!ok) {
+        failf(error, error_size, "lora_ensure_layer_bf16: upload: %s",
+              lcat_cuda_last_error());
+        return -1;
+    }
+    for (int oi = 0; oi < LCAT_LORA_MODULE_COUNT; ++oi) {
+        const lcat_lora_module_id mid = LORA_SLAB_ORDER[oi];
+        g_lora_gpu_cache.down_dev[layer][mid] = slab_base + g_lora_gpu_cache.down_off[layer][mid];
+        g_lora_gpu_cache.up_dev[layer][mid]   = slab_base + g_lora_gpu_cache.up_off[layer][mid];
+    }
+    g_lora_gpu_cache.layer_loaded[layer] = 1;
+    return 1;
 }
 
 /* Fill the shared bf16 copy of x, or reuse it when the same (rows, in_dim)
@@ -758,6 +945,11 @@ int lcat_lora_delta_dev_bf16_io(const lcat_lora_ctx *ctx, int layer,
     const float scale = ctx->strength * (m->alpha / (float)m->rank);
     if (!lora_use_f32_env()) {
         lora_cache_use(ctx);
+        if (!g_lora_gpu_cache.down_dev[layer][module] ||
+            !g_lora_gpu_cache.up_dev[layer][module]) {
+            int s_rc = lora_ensure_layer_bf16(ctx, layer, error, error_size);
+            if (s_rc < 0) return 0;
+        }
         if (g_lora_gpu_cache.down_dev[layer][module] &&
             g_lora_gpu_cache.up_dev[layer][module]) {
             if (!lcat_cuda_dev_lora_bf16_add_bf16_out(
@@ -840,6 +1032,80 @@ int lcat_lora_delta_dev_bf16_io(const lcat_lora_ctx *ctx, int layer,
     lcat_cuda_dev_free(xf);
     lcat_cuda_dev_free(of);
     return ok;
+}
+
+int lcat_lora_prep_group_bf16(const lcat_lora_ctx *ctx, int layer,
+                              const lcat_lora_module_id *mods, int nmods,
+                              const void *x_bf16, int64_t rows,
+                              const void **out_h_bf16, int64_t *out_ld_h,
+                              int64_t *out_rank, const void **out_ups,
+                              char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (out_h_bf16) *out_h_bf16 = NULL;
+    if (out_ld_h) *out_ld_h = 0;
+    if (out_rank) *out_rank = 0;
+    if (out_ups && nmods > 0) memset((void *)out_ups, 0, (size_t)nmods * sizeof(void *));
+    if (!mods || nmods <= 0 || !x_bf16 || rows <= 0 ||
+        !out_h_bf16 || !out_ld_h || !out_rank || !out_ups)
+        return 0;
+    if (!ctx || ctx->active < 0 || ctx->strength == 0.0f || lora_nolora_env())
+        return 1; /* no-op: *out_h_bf16 == NULL */
+    if (lora_use_f32_env() || !lora_fuse_enabled())
+        return 0;
+
+    int found = 0;
+    int64_t in_dim0 = 0, rank0 = 0;
+    float alpha0 = 0.0f;
+    for (int i = 0; i < nmods; ++i) {
+        const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, mods[i]);
+        if (!m) {
+            if (found) return 0; /* partial group: use per-module fallback */
+            continue;
+        }
+        if (!found) {
+            if (m->rank <= 0 || (m->rank % 32) != 0) return 0;
+            in_dim0 = (int64_t)m->in_dim;
+            rank0 = (int64_t)m->rank;
+            alpha0 = m->alpha;
+        } else {
+            if ((int64_t)m->in_dim != in_dim0 || (int64_t)m->rank != rank0 ||
+                m->alpha != alpha0)
+                return 0;
+        }
+        found++;
+    }
+    if (found == 0) return 1; /* no modules present: no-op */
+    if (found != nmods) return 0;
+
+    int s_rc = lora_ensure_layer_bf16(ctx, layer, error, error_size);
+    if (s_rc <= 0) return s_rc; /* 0 = fallback, -1 = CUDA error */
+
+    const size_t down_step = (size_t)rank0 * (size_t)in_dim0 * sizeof(uint16_t);
+    const uint8_t *base_down = (const uint8_t *)g_lora_gpu_cache.down_dev[layer][mods[0]];
+    if (!base_down) return 0;
+    for (int i = 0; i < nmods; ++i) {
+        const uint8_t *di = (const uint8_t *)g_lora_gpu_cache.down_dev[layer][mods[i]];
+        const void *ui = g_lora_gpu_cache.up_dev[layer][mods[i]];
+        if (di != base_down + (size_t)i * down_step || !ui ||
+            (((uintptr_t)ui) & 15u) != 0)
+            return 0;
+        out_ups[i] = ui;
+    }
+
+    const float scale = ctx->strength * (alpha0 / (float)rank0);
+    const int64_t total_rank = (int64_t)nmods * rank0;
+    const void *h_bf16 = NULL;
+    if (!lcat_cuda_dev_lora_down_bf16(x_bf16, rows, in_dim0, base_down,
+                                      total_rank, scale, &h_bf16)) {
+        failf(error, error_size, "lora_prep_group_bf16: GEMM: %s",
+              lcat_cuda_last_error());
+        return -1;
+    }
+    g_lora_delta_calls += nmods;
+    *out_h_bf16 = h_bf16;
+    *out_ld_h = total_rank;
+    *out_rank = rank0;
+    return 1;
 }
 
 /* M11j: several modules reading one activation (q/k/v, ffn w1/w3).  The cast

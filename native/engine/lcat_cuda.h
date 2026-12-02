@@ -527,6 +527,23 @@ int lcat_cuda_dev_gemm_i8_mma_fused_bf16(const void *a_i8, int64_t m, int64_t k,
                                          const void *b_i8, int64_t n,
                                          const float *xs, const float *w_scale,
                                          const float *bias, void *out_bf16);
+/* Fused I8MMA + BF16 LoRA-Up epilogue: computes
+ *   out_bf16 = (a_i8 @ b_i8^T) * xs * w_scale + bias + lora_h @ lora_up^T
+ * in registers before writing BF16 (eliminates separate lora_up HBM read+write). */
+int lcat_cuda_dev_gemm_i8_mma_fused_bf16_lora(
+    const void *a_i8, int64_t m, int64_t k,
+    const void *b_i8, int64_t n,
+    const float *xs, const float *w_scale,
+    const float *bias,
+    const void *lora_h_bf16, int64_t lora_ld_h,
+    const void *lora_up_bf16, int64_t lora_rank,
+    void *out_bf16);
+/* Batched LoRA down projection into reusable device scratch:
+ *   H[rows, total_rank] = scale * (x_bf16[rows, in_dim] @ down_bf16[total_rank, in_dim]^T). */
+int lcat_cuda_dev_lora_down_bf16(const void *x_bf16, int64_t rows,
+                                 int64_t in_dim, const void *down_bf16,
+                                 int64_t total_rank, float scale,
+                                 const void **out_h_bf16);
 int lcat_cuda_dev_scale_i32_bf16(const void *acc_i32, const float *xs,
                                  const float *w_scale, const float *bias,
                                  int64_t m, int64_t n, void *out_bf16);

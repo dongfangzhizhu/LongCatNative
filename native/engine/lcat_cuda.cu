@@ -9076,6 +9076,33 @@ int lcat_cuda_dev_lora_bf16_add_pre(const void *x_bf16, int64_t rows,
     return 1;
 }
 
+int lcat_cuda_dev_lora_down_bf16(const void *x_bf16, int64_t rows,
+                                 int64_t in_dim, const void *down_bf16,
+                                 int64_t total_rank, float scale,
+                                 const void **out_h_bf16) {
+    if (!x_bf16 || !down_bf16 || !out_h_bf16 ||
+        rows <= 0 || in_dim <= 0 || total_rank <= 0)
+        return set_error_msg("dev_lora_down_bf16: bad arguments");
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+    const size_t h_elems = (size_t)rows * (size_t)total_rank;
+    lora_bf16_scratch *sc = &g_lora_sc;
+    if (!attn_sc_reserve((void **)&sc->h_bf16, &sc->h_bf16_cap,
+                         h_elems * sizeof(__nv_bfloat16), "lora h_bf16"))
+        return 0;
+    const float zero = 0.0f;
+    if (!set_cublas_error("cublasGemmEx(lora down batched)",
+            cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         (int)total_rank, (int)rows, (int)in_dim, &scale,
+                         down_bf16, CUDA_R_16BF, (int)in_dim,
+                         x_bf16, CUDA_R_16BF, (int)in_dim,
+                         &zero, sc->h_bf16, CUDA_R_16BF, (int)total_rank,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+        return 0;
+    *out_h_bf16 = sc->h_bf16;
+    return 1;
+}
+
 int lcat_cuda_dev_lora_bf16_add_bf16_out(const void *x_bf16, int64_t rows,
                                          int64_t in_dim, const void *down_bf16,
                                          int64_t rank, const void *up_bf16,
@@ -10021,17 +10048,27 @@ __device__ __forceinline__ void i8mm_mma(int32_t *c, const uint32_t *a,
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-/* SM89 v2 INT8 TN GEMM with compile-time fused epilogue:
- *   - 3-stage cp.async pipeline in 48 KB XOR-swizzled SMEM (1 __syncthreads/kb)
- *   - ldmatrix.m8n8.x4 fragment loads (zero bank conflicts, 4x fewer LSU ops)
- *   - 8-row L2 CTA swizzling for weight reuse in 72 MB L2 cache
- *   - Hoisted xs[row] + vectorized float2/bf16x2/int2 epilogue stores. */
-template<bool FUSED, bool OUT_BF16 = false>
+__device__ __forceinline__ void i8mm_mma_bf16(float *c, const uint32_t *a,
+                                              const uint32_t *b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+/* SM89 v2 INT8 TN GEMM with compile-time fused epilogue + optional fused BF16
+ * LoRA-Up accumulation (reuses As[3]/Bs[3] SMEM and in-place FP32 acc registers,
+ * zero extra SMEM and zero extra registers!). */
+template<bool FUSED, bool OUT_BF16 = false, bool HAS_LORA = false>
 __global__ void __launch_bounds__(256, 2)
 lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                  int32_t *__restrict__ C, int M, int N, int K,
                  const float *__restrict__ xs, const float *__restrict__ ws,
-                 const float *__restrict__ bias, void *__restrict__ out_v) {
+                 const float *__restrict__ bias, void *__restrict__ out_v,
+                 const __nv_bfloat16 *__restrict__ lora_h = NULL,
+                 const __nv_bfloat16 *__restrict__ lora_up = NULL,
+                 int lora_rank = 0, int lora_ld_h = 0) {
     __shared__ __align__(128) int8_t As[3][I8MM_BM * I8MM_BK];
     __shared__ __align__(128) int8_t Bs[3][I8MM_BN * I8MM_BK];
 
@@ -10126,13 +10163,16 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
         b_off[1][nt2] = i8mm_swiz(b_base_r + nt2 * 16, b_c1);
     }
 
-    int32_t acc[2][8][4];
+    union {
+        int32_t i[2][8][4];
+        float f[2][8][4];
+    } acc;
     #pragma unroll
     for (int i = 0; i < 2; ++i)
         #pragma unroll
         for (int j = 0; j < 8; ++j)
             #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) acc[i][j][kk] = 0;
+            for (int kk = 0; kk < 4; ++kk) acc.i[i][j][kk] = 0;
 
     int stage = 0;
     for (int kb = 0; kb < nk; ++kb) {
@@ -10166,27 +10206,167 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                 i8mm_ldm4(af1[0][0], af1[0][1], af1[0][2], af1[0][3], &As_cur[a_off[1][0]]);
                 i8mm_ldm4(af1[1][0], af1[1][1], af1[1][2], af1[1][3], &As_cur[a_off[1][1]]);
             }
-            i8mm_mma(acc[0][nt2 * 2],     af0[0], &bf[0]);
-            i8mm_mma(acc[0][nt2 * 2 + 1], af0[0], &bf[2]);
-            i8mm_mma(acc[1][nt2 * 2],     af0[1], &bf[0]);
-            i8mm_mma(acc[1][nt2 * 2 + 1], af0[1], &bf[2]);
+            i8mm_mma(acc.i[0][nt2 * 2],     af0[0], &bf[0]);
+            i8mm_mma(acc.i[0][nt2 * 2 + 1], af0[0], &bf[2]);
+            i8mm_mma(acc.i[1][nt2 * 2],     af0[1], &bf[0]);
+            i8mm_mma(acc.i[1][nt2 * 2 + 1], af0[1], &bf[2]);
         }
         #pragma unroll
         for (int nt2 = 0; nt2 < 4; ++nt2) {
             uint32_t bf[4];
             i8mm_ldm4(bf[0], bf[1], bf[2], bf[3], &Bs_cur[b_off[1][nt2]]);
-            i8mm_mma(acc[0][nt2 * 2],     af1[0], &bf[0]);
-            i8mm_mma(acc[0][nt2 * 2 + 1], af1[0], &bf[2]);
-            i8mm_mma(acc[1][nt2 * 2],     af1[1], &bf[0]);
-            i8mm_mma(acc[1][nt2 * 2 + 1], af1[1], &bf[2]);
+            i8mm_mma(acc.i[0][nt2 * 2],     af1[0], &bf[0]);
+            i8mm_mma(acc.i[0][nt2 * 2 + 1], af1[0], &bf[2]);
+            i8mm_mma(acc.i[1][nt2 * 2],     af1[1], &bf[0]);
+            i8mm_mma(acc.i[1][nt2 * 2 + 1], af1[1], &bf[2]);
         }
 
         stage++;
         if (stage == 3) stage = 0;
     }
 
-    /* --- epilogue: int32 -> C, or scaled+bias F32 straight to out ------- */
+    /* --- epilogue: int32 -> C, or scaled+bias (+ optional fused LoRA-Up) - */
     const int even_n = ((N & 1) == 0);
+    if constexpr (FUSED && OUT_BF16 && HAS_LORA) {
+        /* Step A: convert acc from int32 -> scaled+bias float IN-PLACE. */
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int row0 = m0 + wm * 32 + mt * 16 + g;
+            const int row1 = row0 + 8;
+            const float xs0 = (row0 < M) ? xs[row0] : 0.0f;
+            const float xs1 = (row1 < M) ? xs[row1] : 0.0f;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int col0 = n0 + wn * 64 + nt * 8 + t * 2;
+                const int has0 = (col0 < N);
+                const int has1 = (col0 + 1 < N);
+                const float w0 = (has0 && ws) ? ws[col0] : 1.0f;
+                const float w1 = (has1 && ws) ? ws[col0 + 1] : 1.0f;
+                const float b0 = (has0 && bias) ? bias[col0] : 0.0f;
+                const float b1 = (has1 && bias) ? bias[col0 + 1] : 0.0f;
+                const float sc00 = ws ? (xs0 * w0) : xs0;
+                const float sc01 = ws ? (xs0 * w1) : xs0;
+                const float sc10 = ws ? (xs1 * w0) : xs1;
+                const float sc11 = ws ? (xs1 * w1) : xs1;
+                acc.f[mt][nt][0] = __fmaf_rn((float)acc.i[mt][nt][0], sc00, b0);
+                acc.f[mt][nt][1] = __fmaf_rn((float)acc.i[mt][nt][1], sc01, b1);
+                acc.f[mt][nt][2] = __fmaf_rn((float)acc.i[mt][nt][2], sc10, b0);
+                acc.f[mt][nt][3] = __fmaf_rn((float)acc.i[mt][nt][3], sc11, b1);
+            }
+        }
+        /* Step B: sync before reusing As[3]/Bs[3] for 32-BF16 (=64B) LoRA-Up! */
+        __syncthreads();
+        const int nr = lora_rank >> 5; /* rank / 32 BF16 (= 64B/stage) */
+        const int lc_bf = lc >> 1;     /* byte offset -> BF16 offset (0,8,16,24) */
+        const __nv_bfloat16 *H_p0 = lora_h + (size_t)(m0 + lr0 < M ? m0 + lr0 : M - 1) * (size_t)lora_ld_h + lc_bf;
+        const __nv_bfloat16 *H_p1 = lora_h + (size_t)(m0 + lr1 < M ? m0 + lr1 : M - 1) * (size_t)lora_ld_h + lc_bf;
+        const __nv_bfloat16 *U_p0 = lora_up + (size_t)(n0 + lr0 < N ? n0 + lr0 : N - 1) * (size_t)lora_rank + lc_bf;
+        const __nv_bfloat16 *U_p1 = lora_up + (size_t)(n0 + lr1 < N ? n0 + lr1 : N - 1) * (size_t)lora_rank + lc_bf;
+
+        #define I8MM_LORA_PREFETCH(st, rk)                                    \
+            do {                                                              \
+                const size_t roff = (size_t)(rk) * 32;                        \
+                if (full_m) {                                                 \
+                    i8mm_cp16_full(&As[st][sw_off0], H_p0 + roff);            \
+                    i8mm_cp16_full(&As[st][sw_off1], H_p1 + roff);            \
+                } else {                                                      \
+                    i8mm_cp16(&As[st][sw_off0], H_p0 + roff, ok_a0);          \
+                    i8mm_cp16(&As[st][sw_off1], H_p1 + roff, ok_a1);          \
+                }                                                             \
+                if (full_n) {                                                 \
+                    i8mm_cp16_full(&Bs[st][sw_off0], U_p0 + roff);            \
+                    i8mm_cp16_full(&Bs[st][sw_off1], U_p1 + roff);            \
+                } else {                                                      \
+                    i8mm_cp16(&Bs[st][sw_off0], U_p0 + roff, ok_b0);          \
+                    i8mm_cp16(&Bs[st][sw_off1], U_p1 + roff, ok_b1);          \
+                }                                                             \
+            } while (0)
+
+        if (nr > 0) {
+            I8MM_LORA_PREFETCH(0, 0);
+            I8MM_COMMIT();
+        }
+        if (nr > 1) {
+            I8MM_LORA_PREFETCH(1, 1);
+            I8MM_COMMIT();
+        }
+        int rstage = 0;
+        for (int rkb = 0; rkb < nr; ++rkb) {
+            if (rkb + 1 < nr) { I8MM_WAIT(1); } else { I8MM_WAIT(0); }
+            __syncthreads();
+            if (rkb + 2 < nr) {
+                int pstage = rstage + 2;
+                if (pstage >= 3) pstage -= 3;
+                I8MM_LORA_PREFETCH(pstage, rkb + 2);
+                I8MM_COMMIT();
+            }
+            const int8_t *As_cur = As[rstage];
+            const int8_t *Bs_cur = Bs[rstage];
+            uint32_t af0[2][4], af1[2][4];
+            i8mm_ldm4(af0[0][0], af0[0][1], af0[0][2], af0[0][3], &As_cur[a_off[0][0]]);
+            i8mm_ldm4(af0[1][0], af0[1][1], af0[1][2], af0[1][3], &As_cur[a_off[0][1]]);
+            #pragma unroll
+            for (int nt2 = 0; nt2 < 4; ++nt2) {
+                uint32_t bf[4];
+                i8mm_ldm4(bf[0], bf[1], bf[2], bf[3], &Bs_cur[b_off[0][nt2]]);
+                if (nt2 == 0) {
+                    i8mm_ldm4(af1[0][0], af1[0][1], af1[0][2], af1[0][3], &As_cur[a_off[1][0]]);
+                    i8mm_ldm4(af1[1][0], af1[1][1], af1[1][2], af1[1][3], &As_cur[a_off[1][1]]);
+                }
+                i8mm_mma_bf16(acc.f[0][nt2 * 2],     af0[0], &bf[0]);
+                i8mm_mma_bf16(acc.f[0][nt2 * 2 + 1], af0[0], &bf[2]);
+                i8mm_mma_bf16(acc.f[1][nt2 * 2],     af0[1], &bf[0]);
+                i8mm_mma_bf16(acc.f[1][nt2 * 2 + 1], af0[1], &bf[2]);
+            }
+            #pragma unroll
+            for (int nt2 = 0; nt2 < 4; ++nt2) {
+                uint32_t bf[4];
+                i8mm_ldm4(bf[0], bf[1], bf[2], bf[3], &Bs_cur[b_off[1][nt2]]);
+                i8mm_mma_bf16(acc.f[0][nt2 * 2],     af1[0], &bf[0]);
+                i8mm_mma_bf16(acc.f[0][nt2 * 2 + 1], af1[0], &bf[2]);
+                i8mm_mma_bf16(acc.f[1][nt2 * 2],     af1[1], &bf[0]);
+                i8mm_mma_bf16(acc.f[1][nt2 * 2 + 1], af1[1], &bf[2]);
+            }
+            rstage++;
+            if (rstage == 3) rstage = 0;
+        }
+        #undef I8MM_LORA_PREFETCH
+
+        /* Step C: write final BF16 tile once (ZERO separate LoRA-Up HBM pass!). */
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int row0 = m0 + wm * 32 + mt * 16 + g;
+            const int row1 = row0 + 8;
+            const int ok0 = row0 < M;
+            const int ok1 = row1 < M;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int col0 = n0 + wn * 64 + nt * 8 + t * 2;
+                if (col0 >= N) continue;
+                const int has1 = (col0 + 1 < N);
+                if (ok0) {
+                    __nv_bfloat16 *dst0 = (__nv_bfloat16 *)out_v + (size_t)row0 * (size_t)N + col0;
+                    if (even_n && has1) {
+                        *reinterpret_cast<__nv_bfloat162 *>(dst0) =
+                            __floats2bfloat162_rn(acc.f[mt][nt][0], acc.f[mt][nt][1]);
+                    } else {
+                        dst0[0] = __float2bfloat16(acc.f[mt][nt][0]);
+                        if (has1) dst0[1] = __float2bfloat16(acc.f[mt][nt][1]);
+                    }
+                }
+                if (ok1) {
+                    __nv_bfloat16 *dst1 = (__nv_bfloat16 *)out_v + (size_t)row1 * (size_t)N + col0;
+                    if (even_n && has1) {
+                        *reinterpret_cast<__nv_bfloat162 *>(dst1) =
+                            __floats2bfloat162_rn(acc.f[mt][nt][2], acc.f[mt][nt][3]);
+                    } else {
+                        dst1[0] = __float2bfloat16(acc.f[mt][nt][2]);
+                        if (has1) dst1[1] = __float2bfloat16(acc.f[mt][nt][3]);
+                    }
+                }
+            }
+        }
+    } else {
     #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
         const int row0 = m0 + wm * 32 + mt * 16 + g;
@@ -10202,20 +10382,20 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                     int32_t *dst0 = C + (size_t)row0 * (size_t)N + col0;
                     if (even_n && col0 + 1 < N) {
                         *reinterpret_cast<int2 *>(dst0) =
-                            make_int2(acc[mt][nt][0], acc[mt][nt][1]);
+                            make_int2(acc.i[mt][nt][0], acc.i[mt][nt][1]);
                     } else {
-                        dst0[0] = acc[mt][nt][0];
-                        if (col0 + 1 < N) dst0[1] = acc[mt][nt][1];
+                        dst0[0] = acc.i[mt][nt][0];
+                        if (col0 + 1 < N) dst0[1] = acc.i[mt][nt][1];
                     }
                 }
                 if (ok1) {
                     int32_t *dst1 = C + (size_t)row1 * (size_t)N + col0;
                     if (even_n && col0 + 1 < N) {
                         *reinterpret_cast<int2 *>(dst1) =
-                            make_int2(acc[mt][nt][2], acc[mt][nt][3]);
+                            make_int2(acc.i[mt][nt][2], acc.i[mt][nt][3]);
                     } else {
-                        dst1[0] = acc[mt][nt][2];
-                        if (col0 + 1 < N) dst1[1] = acc[mt][nt][3];
+                        dst1[0] = acc.i[mt][nt][2];
+                        if (col0 + 1 < N) dst1[1] = acc.i[mt][nt][3];
                     }
                 }
             }
@@ -10231,20 +10411,20 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                 const float w1 = (has1 && ws) ? ws[col0 + 1] : 1.0f;
                 if (ok0) {
                     const float sc0 = ws ? (xs0 * w0) : xs0;
-                    float v0 = __fmul_rn((float)acc[mt][nt][0], sc0);
+                    float v0 = __fmul_rn((float)acc.i[mt][nt][0], sc0);
                     if (bias) v0 = __fadd_rn(v0, bias[col0]);
                     if constexpr (OUT_BF16) {
                         __nv_bfloat16 *dst0 = (__nv_bfloat16 *)out_v + (size_t)row0 * (size_t)N + col0;
                         if (even_n && has1) {
                             const float sc1 = ws ? (xs0 * w1) : xs0;
-                            float v1 = __fmul_rn((float)acc[mt][nt][1], sc1);
+                            float v1 = __fmul_rn((float)acc.i[mt][nt][1], sc1);
                             if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                             *reinterpret_cast<__nv_bfloat162 *>(dst0) = __floats2bfloat162_rn(v0, v1);
                         } else {
                             dst0[0] = __float2bfloat16(v0);
                             if (has1) {
                                 const float sc1 = ws ? (xs0 * w1) : xs0;
-                                float v1 = __fmul_rn((float)acc[mt][nt][1], sc1);
+                                float v1 = __fmul_rn((float)acc.i[mt][nt][1], sc1);
                                 if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                                 dst0[1] = __float2bfloat16(v1);
                             }
@@ -10253,14 +10433,14 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                         float *dst0 = (float *)out_v + (size_t)row0 * (size_t)N + col0;
                         if (even_n && has1) {
                             const float sc1 = ws ? (xs0 * w1) : xs0;
-                            float v1 = __fmul_rn((float)acc[mt][nt][1], sc1);
+                            float v1 = __fmul_rn((float)acc.i[mt][nt][1], sc1);
                             if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                             *reinterpret_cast<float2 *>(dst0) = make_float2(v0, v1);
                         } else {
                             dst0[0] = v0;
                             if (has1) {
                                 const float sc1 = ws ? (xs0 * w1) : xs0;
-                                float v1 = __fmul_rn((float)acc[mt][nt][1], sc1);
+                                float v1 = __fmul_rn((float)acc.i[mt][nt][1], sc1);
                                 if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                                 dst0[1] = v1;
                             }
@@ -10269,20 +10449,20 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                 }
                 if (ok1) {
                     const float sc0 = ws ? (xs1 * w0) : xs1;
-                    float v0 = __fmul_rn((float)acc[mt][nt][2], sc0);
+                    float v0 = __fmul_rn((float)acc.i[mt][nt][2], sc0);
                     if (bias) v0 = __fadd_rn(v0, bias[col0]);
                     if constexpr (OUT_BF16) {
                         __nv_bfloat16 *dst1 = (__nv_bfloat16 *)out_v + (size_t)row1 * (size_t)N + col0;
                         if (even_n && has1) {
                             const float sc1 = ws ? (xs1 * w1) : xs1;
-                            float v1 = __fmul_rn((float)acc[mt][nt][3], sc1);
+                            float v1 = __fmul_rn((float)acc.i[mt][nt][3], sc1);
                             if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                             *reinterpret_cast<__nv_bfloat162 *>(dst1) = __floats2bfloat162_rn(v0, v1);
                         } else {
                             dst1[0] = __float2bfloat16(v0);
                             if (has1) {
                                 const float sc1 = ws ? (xs1 * w1) : xs1;
-                                float v1 = __fmul_rn((float)acc[mt][nt][3], sc1);
+                                float v1 = __fmul_rn((float)acc.i[mt][nt][3], sc1);
                                 if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                                 dst1[1] = __float2bfloat16(v1);
                             }
@@ -10291,14 +10471,14 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                         float *dst1 = (float *)out_v + (size_t)row1 * (size_t)N + col0;
                         if (even_n && has1) {
                             const float sc1 = ws ? (xs1 * w1) : xs1;
-                            float v1 = __fmul_rn((float)acc[mt][nt][3], sc1);
+                            float v1 = __fmul_rn((float)acc.i[mt][nt][3], sc1);
                             if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                             *reinterpret_cast<float2 *>(dst1) = make_float2(v0, v1);
                         } else {
                             dst1[0] = v0;
                             if (has1) {
                                 const float sc1 = ws ? (xs1 * w1) : xs1;
-                                float v1 = __fmul_rn((float)acc[mt][nt][3], sc1);
+                                float v1 = __fmul_rn((float)acc.i[mt][nt][3], sc1);
                                 if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
                                 dst1[1] = v1;
                             }
@@ -10307,6 +10487,7 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                 }
             }
         }
+    }
     }
     #undef I8MM_PREFETCH
     #undef I8MM_COMMIT
@@ -10376,10 +10557,40 @@ int lcat_cuda_dev_gemm_i8_mma_fused_bf16(const void *a_i8, int64_t m, int64_t k,
         return set_error_msg("dev_gemm_i8_mma_fused_bf16: k must be a multiple of 64");
     dim3 grid((unsigned)((n + I8MM_BN - 1) / I8MM_BN),
               (unsigned)((m + I8MM_BM - 1) / I8MM_BM));
-    lcat_i8mm_kernel<true, true><<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
-                                         NULL, (int)m, (int)n, (int)k,
-                                         xs, w_scale, bias, out_bf16);
+    lcat_i8mm_kernel<true, true, false><<<grid, 256>>>(
+        (const int8_t *)a_i8, (const int8_t *)b_i8,
+        NULL, (int)m, (int)n, (int)k,
+        xs, w_scale, bias, out_bf16);
     return set_cuda_error("dev_gemm_i8_mma_fused_bf16", cudaGetLastError());
+}
+
+int lcat_cuda_dev_gemm_i8_mma_fused_bf16_lora(
+    const void *a_i8, int64_t m, int64_t k,
+    const void *b_i8, int64_t n,
+    const float *xs, const float *w_scale,
+    const float *bias,
+    const void *lora_h_bf16, int64_t lora_ld_h,
+    const void *lora_up_bf16, int64_t lora_rank,
+    void *out_bf16) {
+    if (!a_i8 || !b_i8 || !xs || !out_bf16 || !lora_h_bf16 || !lora_up_bf16 ||
+        m <= 0 || k <= 0 || n <= 0 || lora_rank <= 0 || lora_ld_h < lora_rank ||
+        m > INT_MAX || k > INT_MAX || n > INT_MAX)
+        return set_error_msg("dev_gemm_i8_mma_fused_bf16_lora: bad arguments");
+    if (!i8mm_enabled())
+        return set_error_msg("dev_gemm_i8_mma_fused_bf16_lora: disabled by LCAT_I8MMA=0");
+    if ((k % I8MM_BK) || (lora_rank % 32) || (lora_ld_h % 8) ||
+        (((uintptr_t)lora_h_bf16) & 15u) || (((uintptr_t)lora_up_bf16) & 15u))
+        return set_error_msg("dev_gemm_i8_mma_fused_bf16_lora: bad alignment");
+    dim3 grid((unsigned)((n + I8MM_BN - 1) / I8MM_BN),
+              (unsigned)((m + I8MM_BM - 1) / I8MM_BM));
+    lcat_i8mm_kernel<true, true, true><<<grid, 256>>>(
+        (const int8_t *)a_i8, (const int8_t *)b_i8,
+        NULL, (int)m, (int)n, (int)k,
+        xs, w_scale, bias, out_bf16,
+        (const __nv_bfloat16 *)lora_h_bf16,
+        (const __nv_bfloat16 *)lora_up_bf16,
+        (int)lora_rank, (int)lora_ld_h);
+    return set_cuda_error("dev_gemm_i8_mma_fused_bf16_lora", cudaGetLastError());
 }
 
 /* M11h: the whole W8A8 linear in one call, against the checkpoint layout.

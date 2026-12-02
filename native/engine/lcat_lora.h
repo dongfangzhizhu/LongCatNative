@@ -114,6 +114,20 @@ int  lcat_lora_delta_dev_bf16_io(const lcat_lora_ctx *ctx, int layer,
                                  const void *x_bf16, int64_t rows,
                                  void *out_bf16, char *error,
                                  size_t error_size);
+/* Fused I8MMA + BF16 LoRA-Up helper:
+ * Ensures the layer's contiguous BF16 LoRA slab is on GPU, runs one batched
+ * lora_down GEMM H[rows, nmods * rank] = scale * (x_bf16 @ down_group^T), and
+ * returns H, ld_h (= nmods * rank), rank, and per-module up_dev pointers.
+ * Returns:
+ *   1 : fused path ready (*out_h_bf16 != NULL) OR LoRA is a no-op (*out_h_bf16 == NULL)
+ *   0 : cannot fuse (fallback to lcat_lora_delta_dev_bf16_io)
+ *  -1 : CUDA / allocation error (error populated) */
+int  lcat_lora_prep_group_bf16(const lcat_lora_ctx *ctx, int layer,
+                               const lcat_lora_module_id *mods, int nmods,
+                               const void *x_bf16, int64_t rows,
+                               const void **out_h_bf16, int64_t *out_ld_h,
+                               int64_t *out_rank, const void **out_ups,
+                               char *error, size_t error_size);
 /* M11j: the same delta for several modules that read one activation (q/k/v,
  * ffn w1/w3).  The activation is cast to bf16 once for the whole group.
  * outs[i] receives the delta of mods[i]. */

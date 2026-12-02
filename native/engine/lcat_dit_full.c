@@ -529,6 +529,7 @@ typedef struct {
     void *q[LCAT_DIT_DEVW_COUNT];
     float *sc[LCAT_DIT_DEVW_COUNT];
     uint64_t rows[LCAT_DIT_DEVW_COUNT], cols[LCAT_DIT_DEVW_COUNT];
+    int loaded;
 } lcat_dev_res_layer;
 
 typedef struct {
@@ -550,6 +551,7 @@ typedef struct {
     int req_layer;
     int req_count;
     int req_slot;
+    int req_to_res;
     int req_ok;
     int inflight;
 #ifdef _WIN32
@@ -766,6 +768,25 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
     }
     free(per_layer);
     per_layer = NULL;
+    /* Lazy async-fill resident on Step 0: when W8A8 + C-6 prefetch + mmap are
+     * active, only allocate resident device buffers here (~30 ms instead of
+     * 6.4 s blocking upload!) and let dev_prefetch_worker fill resident[L+1]
+     * via pinned g_copy_stream DMA in parallel with Step 0's 190-240 ms/layer
+     * Dense compute! Set LCAT_DIT_LAZY_RES=0 to restore eager cold upload. */
+    int lazy_res = 0;
+#ifdef _WIN32
+    {
+        const char *le = getenv("LCAT_DIT_LAZY_RES");
+        int lazy_on = !(le && (!strcmp(le, "0") || !strcmp(le, "off")));
+        if (lazy_on && dit_i8_enabled() && dit_prefetch_enabled()) {
+            char probe[256];
+            const void *pp = NULL;
+            size_t pn = 0;
+            snprintf(probe, sizeof(probe), "blocks.0.%s", lcat_devw_names[0]);
+            if (lcat_st_tensor_ptr(h, probe, &pp, &pn)) lazy_res = 1;
+        }
+    }
+#endif
     for (int layer = 0; layer < r->count; ++layer) {
         char prefix[64], name[256], sname[512];
         snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
@@ -787,27 +808,31 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
                 failf(error, size, "dit weight residency: %s has no scales", name);
                 goto fail;
             }
-            const void *qp = NULL, *scp = NULL;
-            uint8_t *q_alloc = NULL, *sc_alloc = NULL;
-            size_t qn = 0, sn = 0;
-            int ptr_ok = lcat_st_tensor_ptr(h, name, &qp, &qn) &&
-                         lcat_st_tensor_ptr(h, sname, &scp, &sn);
-            if (!ptr_ok) {
-                if (!lcat_st_read_bytes(h, name, &q_alloc, &qn, local, sizeof(local)) ||
-                    !lcat_st_read_bytes(h, sname, &sc_alloc, &sn, local, sizeof(local))) {
-                    failf(error, size, "dit weight residency: %s: %s", name, local);
-                    free(q_alloc); free(sc_alloc); goto fail;
-                }
-                qp = q_alloc; scp = sc_alloc;
-            }
+            size_t qn = (size_t)lcat_st_elements(t);
+            size_t sn = (size_t)lcat_st_elements(st) * sizeof(float);
             dst->q[k] = lcat_cuda_dev_alloc_bytes(qn);
             dst->sc[k] = lcat_cuda_dev_alloc(sn / sizeof(float));
-            int ok = dst->q[k] && dst->sc[k] &&
-                     lcat_cuda_dev_upload_bytes(dst->q[k], qp, qn) &&
+            int ok = (dst->q[k] != NULL && dst->sc[k] != NULL);
+            if (ok && !lazy_res) {
+                const void *qp = NULL, *scp = NULL;
+                uint8_t *q_alloc = NULL, *sc_alloc = NULL;
+                size_t qn2 = 0, sn2 = 0;
+                int ptr_ok = lcat_st_tensor_ptr(h, name, &qp, &qn2) &&
+                             lcat_st_tensor_ptr(h, sname, &scp, &sn2);
+                if (!ptr_ok) {
+                    if (!lcat_st_read_bytes(h, name, &q_alloc, &qn2, local, sizeof(local)) ||
+                        !lcat_st_read_bytes(h, sname, &sc_alloc, &sn2, local, sizeof(local))) {
+                        failf(error, size, "dit weight residency: %s: %s", name, local);
+                        free(q_alloc); free(sc_alloc); goto fail;
+                    }
+                    qp = q_alloc; scp = sc_alloc;
+                }
+                ok = lcat_cuda_dev_upload_bytes(dst->q[k], qp, qn) &&
                      lcat_cuda_dev_upload_bytes(dst->sc[k], scp, sn);
-            free(q_alloc); free(sc_alloc);
+                free(q_alloc); free(sc_alloc);
+            }
             if (!ok) {
-                failf(error, size, "dit weight residency: upload %s: %s",
+                failf(error, size, "dit weight residency: alloc/upload %s: %s",
                       name, lcat_cuda_last_error());
                 /* Budgeting is an estimate; if the card still runs out, keep
                  * the whole layers already resident and stream the rest. */
@@ -817,6 +842,7 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
             dst->rows[k] = t->shape[0];
             dst->cols[k] = t->shape[1];
         }
+        r->layers[layer].loaded = lazy_res ? 0 : 1;
     }
     r->ready = 1;
     return 1;
@@ -844,8 +870,11 @@ static DWORD WINAPI dev_prefetch_worker(LPVOID arg) {
         const int layer = pf->req_layer;
         const int count = pf->req_count;
         const int slot = pf->req_slot;
-        void **dq_arr = (slot == 0) ? p->qi : pf->qi2;
-        float **dsc_arr = (slot == 0) ? p->qsc : pf->qsc2;
+        const int to_res = pf->req_to_res;
+        void **dq_arr = to_res ? p->resident.layers[layer].q
+                               : ((slot == 0) ? p->qi : pf->qi2);
+        float **dsc_arr = to_res ? p->resident.layers[layer].sc
+                                 : ((slot == 0) ? p->qsc : pf->qsc2);
         int ok = 1;
         /* Wait for the previous DMA to finish reading h_stage before we
          * overwrite h_stage with the next layer's weights. */
@@ -859,6 +888,8 @@ static DWORD WINAPI dev_prefetch_worker(LPVOID arg) {
         char prefix[64], name[256], sname[512];
         snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
         for (int i = 0; i < count && ok; ++i) {
+            q_len[i] = 0; s_len[i] = 0;
+            if (!dq_arr[i] || !dsc_arr[i]) continue;
             snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
             size_t nl = strlen(name);
             if (nl > 7 && !strcmp(name + nl - 7, ".weight")) nl -= 7;
@@ -878,8 +909,9 @@ static DWORD WINAPI dev_prefetch_worker(LPVOID arg) {
             memcpy(pf->h_stage + off, scp, sn);
             off = (off + sn + 31) & ~(size_t)31;
         }
-        if (ok && !lcat_cuda_copy_wait_compute(slot)) ok = 0;
+        if (ok && !to_res && !lcat_cuda_copy_wait_compute(slot)) ok = 0;
         for (int i = 0; i < count && ok; ++i) {
+            if (q_len[i] == 0) continue;
             if (!lcat_cuda_copy_stream_upload_bytes(dq_arr[i], pf->h_stage + q_off[i], q_len[i]) ||
                 !lcat_cuda_copy_stream_upload_bytes(dsc_arr[i], pf->h_stage + s_off[i], s_len[i])) {
                 ok = 0;
@@ -948,23 +980,28 @@ static void dev_prefetch_init(const lcat_st_header *h, int num_layers,
 #ifdef _WIN32
     if (!dit_i8_enabled() || !dit_prefetch_enabled()) return;
     int res_cnt = p->resident.ready ? p->resident.count : 0;
-    if (res_cnt >= num_layers) return;
+    int has_lazy = 0;
+    for (int i = 0; i < res_cnt; ++i)
+        if (!p->resident.layers[i].loaded) { has_lazy = 1; break; }
+    if (res_cnt >= num_layers && !has_lazy) return;
     /* Require mmap-backed zero-copy safetensors header so worker reads are lock-free. */
     {
         char probe[256];
         const void *pp = NULL;
         size_t pn = 0;
-        snprintf(probe, sizeof(probe), "blocks.%d.%s", res_cnt, lcat_devw_names[0]);
+        snprintf(probe, sizeof(probe), "blocks.0.%s", lcat_devw_names[0]);
         if (!lcat_st_tensor_ptr(h, probe, &pp, &pn)) return;
     }
     if (!lcat_cuda_copy_stream_init()) return;
     size_t stage_bytes = 0;
     for (int i = 0; i < count; ++i) {
-        pf->qi2[i] = lcat_cuda_dev_alloc_bytes((size_t)max_elems[i]);
-        pf->qsc2[i] = lcat_cuda_dev_alloc((int64_t)max_rows[i]);
-        if (!pf->qi2[i] || !pf->qsc2[i]) {
-            dev_prefetch_free(p);
-            return;
+        if (res_cnt < num_layers) {
+            pf->qi2[i] = lcat_cuda_dev_alloc_bytes((size_t)max_elems[i]);
+            pf->qsc2[i] = lcat_cuda_dev_alloc((int64_t)max_rows[i]);
+            if (!pf->qi2[i] || !pf->qsc2[i]) {
+                dev_prefetch_free(p);
+                return;
+            }
         }
         stage_bytes += ((size_t)max_elems[i] + 31) & ~(size_t)31;
         stage_bytes += ((size_t)max_rows[i] * sizeof(float) + 31) & ~(size_t)31;
@@ -979,7 +1016,8 @@ static void dev_prefetch_init(const lcat_st_header *h, int num_layers,
     pf->thread = CreateThread(NULL, 0, dev_prefetch_worker, p, 0, NULL);
     if (!pf->thread) { dev_prefetch_free(p); return; }
     pf->enabled = 1;
-    fprintf(stderr, "dit streaming prefetch: enabled (2 slots, %.0f MB pinned staging)\n",
+    fprintf(stderr, "dit streaming prefetch: enabled (%s, %.0f MB pinned staging)\n",
+            has_lazy ? "lazy-resident + streaming" : "2 slots",
             (double)stage_bytes / (1024.0 * 1024.0));
     fflush(stderr);
 #else
@@ -988,7 +1026,7 @@ static void dev_prefetch_init(const lcat_st_header *h, int num_layers,
 }
 
 static void dev_prefetch_kick(lcat_dev_wpool *p, const lcat_st_header *h,
-                              int layer, int count, int slot) {
+                              int layer, int count, int slot, int to_res) {
 #ifdef _WIN32
     lcat_dev_prefetch *pf = &p->prefetch;
     if (!pf->enabled) return;
@@ -998,12 +1036,20 @@ static void dev_prefetch_kick(lcat_dev_wpool *p, const lcat_st_header *h,
     pf->req_layer = layer;
     pf->req_count = count;
     pf->req_slot = slot;
+    pf->req_to_res = to_res;
     pf->req_ok = 0;
     pf->inflight = 1;
     SetEvent(pf->ev_start);
 #else
-    (void)p; (void)h; (void)layer; (void)count; (void)slot;
+    (void)p; (void)h; (void)layer; (void)count; (void)slot; (void)to_res;
 #endif
+}
+
+static int layer_needs_prefetch(const lcat_dev_wpool *p, int layer, int pf_first) {
+    if (!p) return 0;
+    if (layer >= pf_first) return 1;
+    return p->resident.ready && layer >= 0 && layer < p->resident.count &&
+           !p->resident.layers[layer].loaded;
 }
 
 static int dev_prefetch_wait_and_bind(lcat_dev_wpool *p, int layer, int slot) {
@@ -1453,7 +1499,19 @@ static int dev_weights_load_into(const lcat_st_header *h, int layer,
         /* M11h: the resident payload is already int8, so the W8A8 path just
          * borrows it -- no dequant pass at all. */
         if (dit_i8_enabled()) {
-            const lcat_dev_res_layer *r = &pool->resident.layers[layer];
+            lcat_dev_res_layer *r = &pool->resident.layers[layer];
+            if (!r->loaded) {
+                /* Fallback sync fill if lazy async prefetch was unavailable. */
+                for (int i = 0; i < count; ++i) {
+                    snprintf(name, sizeof(name), "%s%s", prefix, lcat_devw_names[i]);
+                    if (!load_dev_weight_i8_into(h, name, r->q[i], r->sc[i],
+                                                 error, size)) {
+                        memset(dw, 0, sizeof(*dw));
+                        return 0;
+                    }
+                }
+                r->loaded = 1;
+            }
             for (int i = 0; i < count; ++i) {
                 dw->i8[i] = r->q[i];
                 dw->sc[i] = r->sc[i];
@@ -2405,6 +2463,35 @@ static int dev_linear_prepped_bf16(const void *a_src, int64_t rows, int64_t k,
     return lcat_cuda_dev_gemm_bf16_out(a_src, rows, k, w_bf16, n, bias, out_bf16);
 }
 
+static int dit_i8_fused_lora_ok(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *ef = getenv("LCAT_I8_FUSED");
+        const char *em = getenv("LCAT_I8MMA");
+        int f_ok = !(ef && (!strcmp(ef, "0") || !strcmp(ef, "off")));
+        int m_ok = !(em && (!strcmp(em, "0") || !strcmp(em, "off")));
+        v = (f_ok && m_ok) ? 1 : 0;
+    }
+    return v;
+}
+
+static int dev_linear_prepped_bf16_lora(const void *a_src, int64_t rows, int64_t k,
+                                        void *w_bf16, const void *w_i8,
+                                        const float *w_scale, int64_t n,
+                                        const float *bias, float *xs,
+                                        const void *lora_h, int64_t lora_ld_h,
+                                        const void *lora_up, int64_t lora_rank,
+                                        void *out_bf16) {
+    if (lora_h && lora_up && w_i8 && w_scale && dit_i8_enabled() &&
+        dit_i8_fused_lora_ok()) {
+        return lcat_cuda_dev_gemm_i8_mma_fused_bf16_lora(
+            a_src, rows, k, w_i8, n, xs, w_scale, bias,
+            lora_h, lora_ld_h, lora_up, lora_rank, out_bf16);
+    }
+    return dev_linear_prepped_bf16(a_src, rows, k, w_bf16, w_i8, w_scale,
+                                   n, bias, xs, out_bf16);
+}
+
 static int dev_linear_bf16(const void *x_bf16, int64_t rows, int64_t k,
                            void *w_bf16, const void *w_i8,
                            const float *w_scale, int64_t n,
@@ -2418,6 +2505,39 @@ static int dev_linear_bf16(const void *x_bf16, int64_t rows, int64_t k,
                                        n, bias, axs, out_bf16);
     }
     return lcat_cuda_dev_gemm_bf16_out(x_bf16, rows, k, w_bf16, n, bias, out_bf16);
+}
+
+static int dev_linear_bf16_lora(const void *x_bf16, int64_t rows, int64_t k,
+                                void *w_bf16, const void *w_i8,
+                                const float *w_scale, int64_t n,
+                                const float *bias, void *out_bf16,
+                                void *scratch_i8,
+                                const lcat_lora_ctx *lora, int layer,
+                                lcat_lora_module_id mod, int has_lora,
+                                char *error, size_t size) {
+    if (has_lora && w_i8 && w_scale && dit_i8_enabled() &&
+        dit_i8_fused_lora_ok()) {
+        const void *lh = NULL, *lup = NULL;
+        int64_t lld = 0, lrank = 0;
+        int prc = lcat_lora_prep_group_bf16(lora, layer, &mod, 1, x_bf16, rows,
+                                            &lh, &lld, &lrank, &lup, error, size);
+        if (prc < 0) return 0;
+        if (prc == 1) {
+            float *axs = dev_xs(rows);
+            if (!axs) return 0;
+            return dev_act_prep_bf16(x_bf16, rows, k, scratch_i8, axs) &&
+                   dev_linear_prepped_bf16_lora(scratch_i8, rows, k, NULL, w_i8,
+                                                w_scale, n, bias, axs,
+                                                lh, lld, lup, lrank, out_bf16);
+        }
+    }
+    if (!dev_linear_bf16(x_bf16, rows, k, w_bf16, w_i8, w_scale, n, bias,
+                         out_bf16, scratch_i8))
+        return 0;
+    if (has_lora)
+        return lcat_lora_delta_dev_bf16_io(lora, layer, mod, x_bf16, rows,
+                                           out_bf16, error, size);
+    return 1;
 }
 
 static int lora_group2_bf16(const lcat_lora_ctx *lora, int layer,
@@ -2538,28 +2658,61 @@ static int ffn_dev_run_normed_bf16(lcat_f32_tensor *x, lcat_dev_act *act,
             failf(error, size, "ffn bf16: xs OOM"); goto done;
         }
         const void *a13 = use_i8_w13 ? d_scratch : (const void *)xs;
-        if ((use_i8_w13 && !lcat_cuda_dev_layernorm_affine_rotquant_bf16(
-                               ys, d_gain, d_bias, d_scale, d_shift, count,
-                               LCAT_DIT_DIM, d_scratch, axs,
-                               has_lora ? d_nm : NULL)) ||
-            !dev_linear_prepped_bf16(a13, count, LCAT_DIT_DIM, dw->w1, dw->i8[8],
-                                     dw->sc[8], ffn, NULL, axs, d_h1) ||
-            !dev_linear_prepped_bf16(a13, count, LCAT_DIT_DIM, dw->w3, dw->i8[10],
-                                     dw->sc[10], ffn, NULL, axs, d_h3) ||
-            (has_lora && !lora_group2_bf16(lora, layer, LCAT_LORA_FFN_W1,
-                                           LCAT_LORA_FFN_W3, xs, count,
-                                           d_h1, d_h3, error, size))) {
-            failf(error, size, "ffn bf16 w13: %s", lcat_cuda_last_error()); goto done;
+        if (use_i8_w13 && !lcat_cuda_dev_layernorm_affine_rotquant_bf16(
+                              ys, d_gain, d_bias, d_scale, d_shift, count,
+                              LCAT_DIT_DIM, d_scratch, axs,
+                              has_lora ? d_nm : NULL)) {
+            failf(error, size, "ffn bf16 norm_rq: %s", lcat_cuda_last_error()); goto done;
+        }
+        {
+            const void *lh13 = NULL, *ups13[2] = {NULL, NULL};
+            int64_t lld13 = 0, lrank13 = 0;
+            int fused13 = 0;
+            if (has_lora && use_i8_w13 && dit_i8_fused_lora_ok()) {
+                static const lcat_lora_module_id m13[2] = { LCAT_LORA_FFN_W1, LCAT_LORA_FFN_W3 };
+                int prc = lcat_lora_prep_group_bf16(lora, layer, m13, 2, xs, count,
+                                                    &lh13, &lld13, &lrank13, ups13, error, size);
+                if (prc < 0) goto done;
+                fused13 = (prc == 1);
+            }
+            const void *lh1 = lh13;
+            const void *lh3 = lh13 ? ((const uint16_t *)lh13 + lrank13) : NULL;
+            if (!dev_linear_prepped_bf16_lora(a13, count, LCAT_DIT_DIM, dw->w1, dw->i8[8],
+                                              dw->sc[8], ffn, NULL, axs,
+                                              lh1, lld13, ups13[0], lrank13, d_h1) ||
+                !dev_linear_prepped_bf16_lora(a13, count, LCAT_DIT_DIM, dw->w3, dw->i8[10],
+                                              dw->sc[10], ffn, NULL, axs,
+                                              lh3, lld13, ups13[1], lrank13, d_h3) ||
+                (has_lora && !fused13 &&
+                 !lora_group2_bf16(lora, layer, LCAT_LORA_FFN_W1,
+                                   LCAT_LORA_FFN_W3, xs, count,
+                                   d_h1, d_h3, error, size))) {
+                failf(error, size, "ffn bf16 w13: %s", lcat_cuda_last_error()); goto done;
+            }
         }
         if (use_i8_w2) {
             if (!lcat_cuda_dev_swiglu_rotquant_bf16(d_h1, d_h3, count, ffn,
                                                     d_scratch, axs,
-                                                    has_lora ? d_g16 : NULL) ||
-                !dev_linear_prepped_bf16(d_scratch, count, ffn, NULL, dw->i8[9],
-                                         dw->sc[9], LCAT_DIT_DIM, NULL, axs, d_f) ||
-                (has_lora && !lcat_lora_delta_dev_bf16_io(lora, layer,
-                                                          LCAT_LORA_FFN_W2, d_g16,
-                                                          count, d_f, error, size))) {
+                                                    has_lora ? d_g16 : NULL)) {
+                failf(error, size, "ffn bf16 swiglu_rq: %s", lcat_cuda_last_error()); goto done;
+            }
+            const void *lh2 = NULL, *up2 = NULL;
+            int64_t lld2 = 0, lrank2 = 0;
+            int fused2 = 0;
+            if (has_lora && dit_i8_fused_lora_ok()) {
+                static const lcat_lora_module_id m2 = LCAT_LORA_FFN_W2;
+                int prc = lcat_lora_prep_group_bf16(lora, layer, &m2, 1, d_g16, count,
+                                                    &lh2, &lld2, &lrank2, &up2, error, size);
+                if (prc < 0) goto done;
+                fused2 = (prc == 1);
+            }
+            if (!dev_linear_prepped_bf16_lora(d_scratch, count, ffn, NULL, dw->i8[9],
+                                              dw->sc[9], LCAT_DIT_DIM, NULL, axs,
+                                              lh2, lld2, up2, lrank2, d_f) ||
+                (has_lora && !fused2 &&
+                 !lcat_lora_delta_dev_bf16_io(lora, layer,
+                                              LCAT_LORA_FFN_W2, d_g16,
+                                              count, d_f, error, size))) {
                 failf(error, size, "ffn bf16 w2 i8: %s", lcat_cuda_last_error()); goto done;
             }
         } else {
@@ -2968,33 +3121,62 @@ static int cross_attn_bf16_dev(lcat_f32_tensor *x_noise,
             lcat_cuda_dev_free(d_cvb_own); lcat_cuda_dev_free(d_cob_own);
             goto done;
         }
+        int fused_cq = 0;
         if (use_i8 && wq8 && sq8) {
             float *rxs = dev_xs(rows);
             ok = rxs != NULL &&
                  lcat_cuda_dev_layernorm_affine_rotquant_bf16(
                      d_x, d_n3g, d_n3b, NULL, NULL, rows, D, scratch, rxs,
-                     has_lora ? d_fn : NULL) &&
-                 dev_linear_prepped_bf16(scratch, rows, D, NULL, wq8, sq8, D, d_cqb, rxs, d_cq);
+                     has_lora ? d_fn : NULL);
+            const void *lhq = NULL, *upq = NULL;
+            int64_t lldq = 0, lrankq = 0;
+            if (ok && has_lora && dit_i8_fused_lora_ok()) {
+                static const lcat_lora_module_id mq = LCAT_LORA_CROSS_ATTN_Q;
+                int prc = lcat_lora_prep_group_bf16(lora, layer, &mq, 1, d_fn, rows,
+                                                    &lhq, &lldq, &lrankq, &upq, error, size);
+                if (prc < 0) ok = 0;
+                else fused_cq = (prc == 1);
+            }
+            if (ok)
+                ok = dev_linear_prepped_bf16_lora(scratch, rows, D, NULL, wq8, sq8, D,
+                                                  d_cqb, rxs, lhq, lldq, upq, lrankq, d_cq);
         } else {
             ok = lcat_cuda_dev_layernorm_bf16(d_x, d_n3g, d_n3b, rows, D, d_fn) &&
                  dev_linear_bf16(d_fn, rows, D, wq, wq8, sq8, D, d_cqb, d_cq, scratch);
         }
-        if (ok && has_lora) {
+        if (ok && has_lora && !fused_cq) {
             ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_CROSS_ATTN_Q,
                                              d_fn, rows, d_cq, error, size);
         }
         if (ok && !kv_hit) {
+            int fused_ckv = 0;
             if (use_i8 && wk8 && sk8 && wv8 && sv8) {
                 float *cxs = dev_xs(ctx);
                 ok = cxs != NULL &&
-                     lcat_cuda_dev_rotquant_bf16(d_ctx, ctx, D, scratch, cxs) &&
-                     dev_linear_prepped_bf16(scratch, ctx, D, NULL, wk8, sk8, D, d_ckb, cxs, d_ck) &&
-                     dev_linear_prepped_bf16(scratch, ctx, D, NULL, wv8, sv8, D, d_cvb, cxs, d_cv);
+                     lcat_cuda_dev_rotquant_bf16(d_ctx, ctx, D, scratch, cxs);
+                const void *lhkv = NULL, *upkv[2] = {NULL, NULL};
+                int64_t lldkv = 0, lrankkv = 0;
+                if (ok && has_lora && dit_i8_fused_lora_ok()) {
+                    static const lcat_lora_module_id mkv[2] = {
+                        LCAT_LORA_CROSS_ATTN_K, LCAT_LORA_CROSS_ATTN_V
+                    };
+                    int prc = lcat_lora_prep_group_bf16(lora, layer, mkv, 2, d_ctx, ctx,
+                                                        &lhkv, &lldkv, &lrankkv, upkv, error, size);
+                    if (prc < 0) ok = 0;
+                    else fused_ckv = (prc == 1);
+                }
+                const void *lhk = lhkv;
+                const void *lhv = lhkv ? ((const uint16_t *)lhkv + lrankkv) : NULL;
+                if (ok)
+                    ok = dev_linear_prepped_bf16_lora(scratch, ctx, D, NULL, wk8, sk8, D,
+                                                      d_ckb, cxs, lhk, lldkv, upkv[0], lrankkv, d_ck) &&
+                         dev_linear_prepped_bf16_lora(scratch, ctx, D, NULL, wv8, sv8, D,
+                                                      d_cvb, cxs, lhv, lldkv, upkv[1], lrankkv, d_cv);
             } else {
                 ok = dev_linear_bf16(d_ctx, ctx, D, wk, wk8, sk8, D, d_ckb, d_ck, scratch) &&
                      dev_linear_bf16(d_ctx, ctx, D, wv, wv8, sv8, D, d_cvb, d_cv, scratch);
             }
-            if (ok && has_lora) {
+            if (ok && has_lora && !fused_ckv) {
                 ok = lora_group2_bf16(lora, layer, LCAT_LORA_CROSS_ATTN_K,
                                       LCAT_LORA_CROSS_ATTN_V, d_ctx, ctx,
                                       d_ck, d_cv, error, size);
@@ -3333,14 +3515,33 @@ static int cond_attn_bf16_dev(lcat_f32_tensor *x_cond, int cond_len,
         } else {
             ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm);
         }
-        ok = ok &&
-             dev_linear_prepped_bf16(aqkv, rows, D, devw->sq, devw->i8[0], devw->sc[0], D, d_qb, axs, d_q) &&
-             dev_linear_prepped_bf16(aqkv, rows, D, devw->sk, devw->i8[1], devw->sc[1], D, d_kb, axs, d_k) &&
-             dev_linear_prepped_bf16(aqkv, rows, D, devw->sv, devw->i8[2], devw->sc[2], D, d_vb, axs, d_v);
-        if (ok && has_lora) {
-            ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
-                                  LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
-                                  d_nm, rows, d_q, d_k, d_v, error, size);
+        {
+            const void *lhqkv = NULL, *upqkv[3] = {NULL, NULL, NULL};
+            int64_t lldqkv = 0, lrankqkv = 0;
+            int fused_qkv = 0;
+            if (ok && has_lora && use_i8 && devw->i8[0] && devw->sc[0] &&
+                devw->i8[1] && devw->sc[1] && devw->i8[2] && devw->sc[2] &&
+                dit_i8_fused_lora_ok()) {
+                static const lcat_lora_module_id mqkv[3] = {
+                    LCAT_LORA_SELF_ATTN_Q, LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V
+                };
+                int prc = lcat_lora_prep_group_bf16(lora, layer, mqkv, 3, d_nm, rows,
+                                                    &lhqkv, &lldqkv, &lrankqkv, upqkv, error, size);
+                if (prc < 0) ok = 0;
+                else fused_qkv = (prc == 1);
+            }
+            const void *lhq = lhqkv;
+            const void *lhk = lhqkv ? ((const uint16_t *)lhqkv + lrankqkv) : NULL;
+            const void *lhv = lhqkv ? ((const uint16_t *)lhqkv + 2 * lrankqkv) : NULL;
+            ok = ok &&
+                 dev_linear_prepped_bf16_lora(aqkv, rows, D, devw->sq, devw->i8[0], devw->sc[0], D, d_qb, axs, lhq, lldqkv, upqkv[0], lrankqkv, d_q) &&
+                 dev_linear_prepped_bf16_lora(aqkv, rows, D, devw->sk, devw->i8[1], devw->sc[1], D, d_kb, axs, lhk, lldqkv, upqkv[1], lrankqkv, d_k) &&
+                 dev_linear_prepped_bf16_lora(aqkv, rows, D, devw->sv, devw->i8[2], devw->sc[2], D, d_vb, axs, lhv, lldqkv, upqkv[2], lrankqkv, d_v);
+            if (ok && has_lora && !fused_qkv) {
+                ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                                      LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
+                                      d_nm, rows, d_q, d_k, d_v, error, size);
+            }
         }
         if (ok)
             ok = lcat_cuda_dev_rmsnorm_rope_heads_bf16(
@@ -3361,10 +3562,9 @@ static int cond_attn_bf16_dev(lcat_f32_tensor *x_cond, int cond_len,
                                                      H, HD, 0, d_att + a * D);
             }
             if (!ok) { failf(error, size, "cond bf16 attn: %s", lcat_cuda_last_error()); goto done; }
-            ok = dev_linear_bf16(d_att, rows, D, devw->so, devw->i8[3], devw->sc[3], D, d_ob, d_nm, scratch);
-            if (ok && has_lora)
-                ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_SELF_ATTN_O,
-                                                 d_att, rows, d_nm, error, size);
+            ok = dev_linear_bf16_lora(d_att, rows, D, devw->so, devw->i8[3], devw->sc[3],
+                                      D, d_ob, d_nm, scratch, lora, layer,
+                                      LCAT_LORA_SELF_ATTN_O, has_lora, error, size);
             if (!ok) { failf(error, size, "cond bf16 oproj: %s", lcat_cuda_last_error()); goto done; }
             ok = lcat_cuda_dev_gated_residual_bf16(d_x, d_nm, d_gate, rows * D, D);
             if (!ok) { failf(error, size, "cond bf16 residual: %s", lcat_cuda_last_error()); goto done; }
@@ -3749,19 +3949,37 @@ static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
     } else {
         ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm);
     }
-    ok = ok &&
-         dev_linear_prepped_bf16(aqkv, rows, D, wq, wq8, sq8, D, d_qb, axs, d_q) &&
-         dev_linear_prepped_bf16(aqkv, rows, D, wk, wk8, sk8, D, d_kb, axs, d_k) &&
-         dev_linear_prepped_bf16(aqkv, rows, D, wv, wv8, sv8, D, d_vb, axs, d_v);
-    if (g_dit_fine) {
-        lcat_cuda_dev_sync();
-        g_dit_qkv_ms += dit_now_ms() - t_proj0;
-        t_proj0 = dit_now_ms();
-    }
-    if (ok && has_lora) {
-        ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
-                              LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
-                              d_nm, rows, d_q, d_k, d_v, error, size);
+    {
+        const void *lhqkv = NULL, *upqkv[3] = {NULL, NULL, NULL};
+        int64_t lldqkv = 0, lrankqkv = 0;
+        int fused_qkv = 0;
+        if (ok && has_lora && use_i8 && wq8 && sq8 && wk8 && sk8 && wv8 && sv8 &&
+            dit_i8_fused_lora_ok()) {
+            static const lcat_lora_module_id mqkv[3] = {
+                LCAT_LORA_SELF_ATTN_Q, LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V
+            };
+            int prc = lcat_lora_prep_group_bf16(lora, layer, mqkv, 3, d_nm, rows,
+                                                &lhqkv, &lldqkv, &lrankqkv, upqkv, error, size);
+            if (prc < 0) ok = 0;
+            else fused_qkv = (prc == 1);
+        }
+        const void *lhq = lhqkv;
+        const void *lhk = lhqkv ? ((const uint16_t *)lhqkv + lrankqkv) : NULL;
+        const void *lhv = lhqkv ? ((const uint16_t *)lhqkv + 2 * lrankqkv) : NULL;
+        ok = ok &&
+             dev_linear_prepped_bf16_lora(aqkv, rows, D, wq, wq8, sq8, D, d_qb, axs, lhq, lldqkv, upqkv[0], lrankqkv, d_q) &&
+             dev_linear_prepped_bf16_lora(aqkv, rows, D, wk, wk8, sk8, D, d_kb, axs, lhk, lldqkv, upqkv[1], lrankqkv, d_k) &&
+             dev_linear_prepped_bf16_lora(aqkv, rows, D, wv, wv8, sv8, D, d_vb, axs, lhv, lldqkv, upqkv[2], lrankqkv, d_v);
+        if (g_dit_fine) {
+            lcat_cuda_dev_sync();
+            g_dit_qkv_ms += dit_now_ms() - t_proj0;
+            t_proj0 = dit_now_ms();
+        }
+        if (ok && has_lora && !fused_qkv) {
+            ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                                  LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
+                                  d_nm, rows, d_q, d_k, d_v, error, size);
+        }
     }
     if (ok)
         ok = lcat_cuda_dev_rmsnorm_rope_heads_bf16(
@@ -3834,14 +4052,13 @@ static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
         g_dit_attn_ms += dit_now_ms() - t_proj0;
         t_proj0 = dit_now_ms();
     }
-    ok = ok && dev_linear_bf16(d_att, rows, D, wo, wo8, so8, D, d_ob, d_o, scratch);
+    ok = ok && dev_linear_bf16_lora(d_att, rows, D, wo, wo8, so8, D, d_ob, d_o,
+                                    scratch, lora, layer, LCAT_LORA_SELF_ATTN_O,
+                                    has_lora, error, size);
     if (g_dit_fine) {
         lcat_cuda_dev_sync();
         g_dit_proj_ms += dit_now_ms() - t_proj0;
     }
-    if (ok && lora && lora->active >= 0)
-        ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_SELF_ATTN_O,
-                                         d_att, rows, d_o, error, size);
     if (ok) {
         ok = lcat_cuda_dev_gated_residual_bf16(d_x, d_o, d_gate, rows * D, D) &&
              ((act && act->keep && !g_dit_fine) ? 1 : lcat_cuda_dev_sync());
@@ -5867,8 +6084,13 @@ int lcat_dit_forward(const char *model_path,
                          ? wpool_p->resident.count : 0;
     const int pf_count = (audio.data != NULL)
                          ? LCAT_DIT_DEVW_COUNT : LCAT_DIT_DEVW_BASE;
-    if (pf_on && pf_first == 0 && num_layers > 0)
-        dev_prefetch_kick(wpool_p, hp, 0, pf_count, 0);
+    int pf_kicked_layer = -1, pf_kicked_slot = 0;
+    if (pf_on && num_layers > 0 && layer_needs_prefetch(wpool_p, 0, pf_first)) {
+        const int to_res0 = (0 < pf_first);
+        dev_prefetch_kick(wpool_p, hp, 0, to_res0 ? LCAT_DIT_DEVW_COUNT : pf_count, 0, to_res0);
+        pf_kicked_layer = 0;
+        pf_kicked_slot = 0;
+    }
     for (int layer = 0; layer < num_layers; ++layer) {
         double lt0 = g_dit_prof ? dit_now_ms() : 0.0;
         double l0 = g_dit_load_ms;
@@ -5880,17 +6102,28 @@ int lcat_dit_forward(const char *model_path,
         double kv0 = g_dit_kv_ms, au0 = g_dit_audio_ms;
         int pf_slot_used = -1;
         if (pf_on) {
-            if (layer + 1 == pf_first && pf_first < num_layers) {
-                /* Last resident layer: prefetch first streaming layer in parallel! */
-                dev_prefetch_kick(wpool_p, hp, pf_first, pf_count, 0);
-            }
-            if (layer >= pf_first) {
-                int slot = (layer - pf_first) & 1;
-                if (dev_prefetch_wait_and_bind(wpool_p, layer, slot)) {
-                    pf_slot_used = slot;
-                    if (layer + 1 < num_layers)
-                        dev_prefetch_kick(wpool_p, hp, layer + 1, pf_count, slot ^ 1);
+            if (pf_kicked_layer == layer) {
+                if (dev_prefetch_wait_and_bind(wpool_p, layer, pf_kicked_slot)) {
+                    if (layer < pf_first) {
+                        wpool_p->resident.layers[layer].loaded = 1;
+                        wpool_p->prefetch.cur_layer = -1;
+                        wpool_p->prefetch.cur_slot = -1;
+                    } else {
+                        pf_slot_used = pf_kicked_slot;
+                    }
                 }
+                pf_kicked_layer = -1;
+            }
+            if (layer + 1 < num_layers && pf_kicked_layer < 0 &&
+                layer_needs_prefetch(wpool_p, layer + 1, pf_first)) {
+                int next_slot = (pf_slot_used >= 0) ? (pf_slot_used ^ 1)
+                                                    : ((pf_kicked_slot ^ 1) & 1);
+                const int to_res_n = ((layer + 1) < pf_first);
+                dev_prefetch_kick(wpool_p, hp, layer + 1,
+                                  to_res_n ? LCAT_DIT_DEVW_COUNT : pf_count,
+                                  next_slot, to_res_n);
+                pf_kicked_layer = layer + 1;
+                pf_kicked_slot = next_slot;
             }
         }
         lcat_cuda_xfer_stat_reset();

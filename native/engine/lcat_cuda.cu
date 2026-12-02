@@ -9860,17 +9860,33 @@ int lcat_cuda_dev_gemm_i8(const void *a_i8, int64_t m, int64_t k,
 #define I8MM_BM 128
 #define I8MM_BN 128
 #define I8MM_BK 64
-/* 64 data bytes + 16 pad.  The pad has to be a multiple of 16 because
- * cp.async's shared destination must be 16-byte aligned, and 80 bytes per row
- * happens to be ideal for the fragment reads as well: bank = (row*20 + col4)
- * mod 32 maps the 8 row groups x 4 column groups of one A fragment onto all
- * 32 banks exactly once, so the shared loads are conflict-free. */
-#define I8MM_ROW (I8MM_BK + 16)
+/* Zero-bank-conflict XOR swizzle for 64-byte rows (4 x 16B chunks):
+ *   swiz_col = col ^ (((row >> 1) & 3) << 4)
+ * Maps 8 consecutive rows at the same col onto all 8 16B bank-groups (32 banks)
+ * for both cp.async.cg writes and ldmatrix.m8n8.x4 reads, shrinking each stage
+ * from 20 KB -> 16 KB so a 3-stage pipeline fits cleanly in 48 KB static SMEM. */
+__device__ __forceinline__ int i8mm_swiz(int r, int c) {
+    return (r << 6) | (c ^ ((r & 6) << 3));
+}
 
 __device__ __forceinline__ void i8mm_cp16(void *dst, const void *src, int bytes) {
     unsigned s = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(s), "l"(src), "r"(bytes));
+}
+
+__device__ __forceinline__ void i8mm_cp16_full(void *dst, const void *src) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(s), "l"(src));
+}
+
+__device__ __forceinline__ void i8mm_ldm4(uint32_t &r0, uint32_t &r1,
+                                          uint32_t &r2, uint32_t &r3,
+                                          const void *smem_ptr) {
+    unsigned addr = (unsigned)__cvta_generic_to_shared(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
 __device__ __forceinline__ void i8mm_mma(int32_t *c, const uint32_t *a,
@@ -9882,52 +9898,82 @@ __device__ __forceinline__ void i8mm_mma(int32_t *c, const uint32_t *a,
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-/* P1-2 + A-6: compile-time templated fused epilogue.
- * Eliminates runtime branch & dead pointer register pressure in the MMA loop,
- * hoists per-row activation scales xs[row0]/xs[row1] outside the nt loop, and
- * emits vectorized float2 / int2 stores when N is even (every DiT/Audio/Whisper
- * projection is a multiple of 64). */
+/* SM89 v2 INT8 TN GEMM with compile-time fused epilogue:
+ *   - 3-stage cp.async pipeline in 48 KB XOR-swizzled SMEM (1 __syncthreads/kb)
+ *   - ldmatrix.m8n8.x4 fragment loads (zero bank conflicts, 4x fewer LSU ops)
+ *   - 8-row L2 CTA swizzling for weight reuse in 72 MB L2 cache
+ *   - Hoisted xs[row] + vectorized float2/bf16x2/int2 epilogue stores. */
 template<bool FUSED, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(256, 2)
 lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                  int32_t *__restrict__ C, int M, int N, int K,
                  const float *__restrict__ xs, const float *__restrict__ ws,
                  const float *__restrict__ bias, void *__restrict__ out_v) {
-    __shared__ int8_t As[2][I8MM_BM * I8MM_ROW];
-    __shared__ int8_t Bs[2][I8MM_BN * I8MM_ROW];
+    __shared__ __align__(128) int8_t As[3][I8MM_BM * I8MM_BK];
+    __shared__ __align__(128) int8_t Bs[3][I8MM_BN * I8MM_BK];
 
     const int tid = threadIdx.x;
-    const int m0 = blockIdx.y * I8MM_BM;
-    const int n0 = blockIdx.x * I8MM_BN;
+    /* 8-row L2 CTA swizzling: keep B tiles hot across 8 concurrent M tiles. */
+    const int num_m = gridDim.y;
+    const int num_n = gridDim.x;
+    const int bid = blockIdx.y * num_n + blockIdx.x;
+    const int group_size = 8 * num_n;
+    const int group_id = bid / group_size;
+    const int first_m = group_id * 8;
+    const int gm_size = (num_m - first_m < 8) ? (num_m - first_m) : 8;
+    const int rem = bid - group_id * group_size;
+    const int bm = first_m + (rem % gm_size);
+    const int bn = rem / gm_size;
+    const int m0 = bm * I8MM_BM;
+    const int n0 = bn * I8MM_BN;
     const int nk = K / I8MM_BK;
+    const int full_m = (m0 + I8MM_BM <= M);
+    const int full_n = (n0 + I8MM_BN <= N);
 
-    /* --- staging ------------------------------------------------------- */
+    /* Each thread copies 2 x 16B for A and 2 x 16B for B per BK=64 stage. */
+    const int lr0 = tid >> 2;
+    const int lr1 = lr0 + 64;
+    const int lc = (tid & 3) << 4;
+    const int sw_off0 = i8mm_swiz(lr0, lc);
+    const int sw_off1 = i8mm_swiz(lr1, lc);
+    const int8_t *A_p0 = A + (size_t)(m0 + lr0 < M ? m0 + lr0 : M - 1) * (size_t)K + lc;
+    const int8_t *A_p1 = A + (size_t)(m0 + lr1 < M ? m0 + lr1 : M - 1) * (size_t)K + lc;
+    const int8_t *B_p0 = B + (size_t)(n0 + lr0 < N ? n0 + lr0 : N - 1) * (size_t)K + lc;
+    const int8_t *B_p1 = B + (size_t)(n0 + lr1 < N ? n0 + lr1 : N - 1) * (size_t)K + lc;
+    const int ok_a0 = (m0 + lr0 < M) ? 16 : 0;
+    const int ok_a1 = (m0 + lr1 < M) ? 16 : 0;
+    const int ok_b0 = (n0 + lr0 < N) ? 16 : 0;
+    const int ok_b1 = (n0 + lr1 < N) ? 16 : 0;
+
     #define I8MM_PREFETCH(stage, kb)                                          \
         do {                                                                  \
-            const int koff = (kb) * I8MM_BK;                                  \
-            _Pragma("unroll")                                                 \
-            for (int i = tid; i < I8MM_BM * 4; i += 256) {                    \
-                const int r = i >> 2, c = (i & 3) * 16;                       \
-                const int gm = m0 + r;                                        \
-                const int ok = gm < M;                                        \
-                const int8_t *src = A + (size_t)(ok ? gm : M - 1) * K + koff + c; \
-                i8mm_cp16(&As[stage][r * I8MM_ROW + c], src, ok ? 16 : 0);    \
+            const size_t koff = (size_t)(kb) * I8MM_BK;                       \
+            if (full_m) {                                                     \
+                i8mm_cp16_full(&As[stage][sw_off0], A_p0 + koff);             \
+                i8mm_cp16_full(&As[stage][sw_off1], A_p1 + koff);             \
+            } else {                                                          \
+                i8mm_cp16(&As[stage][sw_off0], A_p0 + koff, ok_a0);           \
+                i8mm_cp16(&As[stage][sw_off1], A_p1 + koff, ok_a1);           \
             }                                                                 \
-            _Pragma("unroll")                                                 \
-            for (int i = tid; i < I8MM_BN * 4; i += 256) {                    \
-                const int r = i >> 2, c = (i & 3) * 16;                       \
-                const int gn = n0 + r;                                        \
-                const int ok = gn < N;                                        \
-                const int8_t *src = B + (size_t)(ok ? gn : N - 1) * K + koff + c; \
-                i8mm_cp16(&Bs[stage][r * I8MM_ROW + c], src, ok ? 16 : 0);    \
+            if (full_n) {                                                     \
+                i8mm_cp16_full(&Bs[stage][sw_off0], B_p0 + koff);             \
+                i8mm_cp16_full(&Bs[stage][sw_off1], B_p1 + koff);             \
+            } else {                                                          \
+                i8mm_cp16(&Bs[stage][sw_off0], B_p0 + koff, ok_b0);           \
+                i8mm_cp16(&Bs[stage][sw_off1], B_p1 + koff, ok_b1);           \
             }                                                                 \
         } while (0)
 
     #define I8MM_COMMIT() asm volatile("cp.async.commit_group;\n" ::)
     #define I8MM_WAIT(n)  asm volatile("cp.async.wait_group %0;\n" :: "n"(n))
 
+    /* Prologue: prime stages 0 and 1. */
     I8MM_PREFETCH(0, 0);
     I8MM_COMMIT();
+    if (nk > 1) {
+        I8MM_PREFETCH(1, 1);
+        I8MM_COMMIT();
+    }
 
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -9935,6 +9981,27 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
     const int wn = warp & 1;           /* 0..1 -> 64 cols each */
     const int g = lane >> 2;           /* fragment row inside a 16x8 tile */
     const int t = lane & 3;            /* fragment 4-byte column group */
+    const int ld_sub = lane >> 3;      /* 0..3 sub-matrix selector for ldmatrix.x4 */
+    const int ld_rin = lane & 7;       /* 0..7 row within 8x16B sub-matrix */
+
+    /* Precompute swizzled SMEM offsets for A (2 mt x 2 ks) and B (4 nt2 x 2 ks). */
+    const int a_r0 = wm * 32 + ((ld_sub & 1) << 3) + ld_rin;
+    const int a_r1 = a_r0 + 16;
+    const int a_c0 = (ld_sub >> 1) << 4;
+    const int a_c1 = a_c0 + 32;
+    const int a_off[2][2] = {
+        { i8mm_swiz(a_r0, a_c0), i8mm_swiz(a_r1, a_c0) },
+        { i8mm_swiz(a_r0, a_c1), i8mm_swiz(a_r1, a_c1) }
+    };
+    const int b_base_r = wn * 64 + ((ld_sub >> 1) << 3) + ld_rin;
+    const int b_c0 = (ld_sub & 1) << 4;
+    const int b_c1 = b_c0 + 32;
+    int b_off[2][4];
+    #pragma unroll
+    for (int nt2 = 0; nt2 < 4; ++nt2) {
+        b_off[0][nt2] = i8mm_swiz(b_base_r + nt2 * 16, b_c0);
+        b_off[1][nt2] = i8mm_swiz(b_base_r + nt2 * 16, b_c1);
+    }
 
     int32_t acc[2][8][4];
     #pragma unroll
@@ -9944,47 +10011,55 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
             #pragma unroll
             for (int kk = 0; kk < 4; ++kk) acc[i][j][kk] = 0;
 
+    int stage = 0;
     for (int kb = 0; kb < nk; ++kb) {
-        const int stage = kb & 1;
         if (kb + 1 < nk) {
-            I8MM_PREFETCH(stage ^ 1, kb + 1);
-            I8MM_COMMIT();
             I8MM_WAIT(1);
         } else {
             I8MM_WAIT(0);
         }
         __syncthreads();
 
-        const int8_t *Ab = As[stage] + (wm * 32) * I8MM_ROW;
-        const int8_t *Bb = Bs[stage] + (wn * 64) * I8MM_ROW;
+        if (kb + 2 < nk) {
+            int pstage = stage + 2;
+            if (pstage >= 3) pstage -= 3;
+            I8MM_PREFETCH(pstage, kb + 2);
+            I8MM_COMMIT();
+        }
+
+        const int8_t *As_cur = As[stage];
+        const int8_t *Bs_cur = Bs[stage];
+
+        /* Double-buffer ks=0 and ks=1 fragments to overlap ldmatrix with MMA. */
+        uint32_t af0[2][4], af1[2][4];
+        i8mm_ldm4(af0[0][0], af0[0][1], af0[0][2], af0[0][3], &As_cur[a_off[0][0]]);
+        i8mm_ldm4(af0[1][0], af0[1][1], af0[1][2], af0[1][3], &As_cur[a_off[0][1]]);
 
         #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int kof = ks * 32;
-            uint32_t af[2][4];
-            uint32_t bf[8][2];
-            #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const int8_t *r0 = Ab + (mt * 16 + g) * I8MM_ROW + kof;
-                const int8_t *r1 = r0 + 8 * I8MM_ROW;
-                af[mt][0] = *(const uint32_t *)(r0 + t * 4);
-                af[mt][1] = *(const uint32_t *)(r1 + t * 4);
-                af[mt][2] = *(const uint32_t *)(r0 + t * 4 + 16);
-                af[mt][3] = *(const uint32_t *)(r1 + t * 4 + 16);
+        for (int nt2 = 0; nt2 < 4; ++nt2) {
+            uint32_t bf[4];
+            i8mm_ldm4(bf[0], bf[1], bf[2], bf[3], &Bs_cur[b_off[0][nt2]]);
+            if (nt2 == 0) {
+                i8mm_ldm4(af1[0][0], af1[0][1], af1[0][2], af1[0][3], &As_cur[a_off[1][0]]);
+                i8mm_ldm4(af1[1][0], af1[1][1], af1[1][2], af1[1][3], &As_cur[a_off[1][1]]);
             }
-            #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                const int8_t *b0 = Bb + (nt * 8 + g) * I8MM_ROW + kof;
-                bf[nt][0] = *(const uint32_t *)(b0 + t * 4);
-                bf[nt][1] = *(const uint32_t *)(b0 + t * 4 + 16);
-            }
-            #pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
-                #pragma unroll
-                for (int nt = 0; nt < 8; ++nt)
-                    i8mm_mma(acc[mt][nt], af[mt], bf[nt]);
+            i8mm_mma(acc[0][nt2 * 2],     af0[0], &bf[0]);
+            i8mm_mma(acc[0][nt2 * 2 + 1], af0[0], &bf[2]);
+            i8mm_mma(acc[1][nt2 * 2],     af0[1], &bf[0]);
+            i8mm_mma(acc[1][nt2 * 2 + 1], af0[1], &bf[2]);
         }
-        __syncthreads();
+        #pragma unroll
+        for (int nt2 = 0; nt2 < 4; ++nt2) {
+            uint32_t bf[4];
+            i8mm_ldm4(bf[0], bf[1], bf[2], bf[3], &Bs_cur[b_off[1][nt2]]);
+            i8mm_mma(acc[0][nt2 * 2],     af1[0], &bf[0]);
+            i8mm_mma(acc[0][nt2 * 2 + 1], af1[0], &bf[2]);
+            i8mm_mma(acc[1][nt2 * 2],     af1[1], &bf[0]);
+            i8mm_mma(acc[1][nt2 * 2 + 1], af1[1], &bf[2]);
+        }
+
+        stage++;
+        if (stage == 3) stage = 0;
     }
 
     /* --- epilogue: int32 -> C, or scaled+bias F32 straight to out ------- */

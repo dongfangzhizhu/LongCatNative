@@ -63,6 +63,10 @@ typedef struct {
 int  lcat_lora_init(lcat_lora_ctx *ctx, const char *dmd_path,
                     const char *opsd_path, char *error, size_t error_size);
 void lcat_lora_free(lcat_lora_ctx *ctx);
+/* A-2: drop GPU-cached LoRA weights & bf16 activation scratch between segments
+ * (called by lcat_dit_release_cache so 1.5-2.1 GB does not stay pinned in VRAM
+ * while Wan VAE Decoder / Encoder run). */
+void lcat_lora_release_gpu_cache(void);
 int  lcat_lora_set_active(lcat_lora_ctx *ctx, lcat_lora_adapter_id adapter,
                           float strength, char *error, size_t error_size);
 

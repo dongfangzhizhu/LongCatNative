@@ -4659,24 +4659,27 @@ int lcat_cuda_vae_zero_dev(float *d_x, size_t n) {
 }
 
 /* Right/bottom zero pad of a channel-major [C,T,h,w] volume into [C,T,hp,wp].
- * One pass, no host staging. */
+ * One pass, no host staging. Uses size_t so 64-bit Windows (LLP64) never
+ * overflows 32-bit long on high-res or long-clip volumes. */
 __global__ void lcat_vae_pad_hw_kernel(const float *__restrict__ src,
                                        float *__restrict__ dst,
                                        int c, int t, int h, int w,
                                        int hp, int wp) {
-    const long plane = (long)hp * wp;
-    const long total = (long)c * t * plane;
-    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
-         idx += (long)gridDim.x * blockDim.x) {
-        const int x = (int)(idx % wp);
-        long r = idx / wp;
-        const int y = (int)(r % hp);
-        r /= hp;
-        const int f = (int)(r % t);
-        const int ch = (int)(r / t);
+    const size_t plane = (size_t)hp * (size_t)wp;
+    const size_t total = (size_t)c * (size_t)t * plane;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const int x = (int)(idx % (size_t)wp);
+        size_t r = idx / (size_t)wp;
+        const int y = (int)(r % (size_t)hp);
+        r /= (size_t)hp;
+        const int f = (int)(r % (size_t)t);
+        const int ch = (int)(r / (size_t)t);
         float v = 0.0f;
         if (y < h && x < w)
-            v = src[((long)ch * t + f) * (long)h * w + (long)y * w + x];
+            v = src[((size_t)ch * (size_t)t + (size_t)f) * (size_t)h * (size_t)w +
+                    (size_t)y * (size_t)w + (size_t)x];
         dst[idx] = v;
     }
 }
@@ -4686,9 +4689,9 @@ int lcat_cuda_vae_pad_hw_dev(const float *d_src, float *d_dst,
     if (!d_src || !d_dst || c < 1 || t < 1 || h < 1 || w < 1 ||
         hp < h || wp < w)
         return set_error_msg("vae_pad_hw: bad arguments");
-    const long total = (long)c * t * hp * wp;
-    int blocks = (int)((total + 255) / 256);
-    if (blocks > 65535) blocks = 65535;
+    const size_t total = (size_t)c * (size_t)t * (size_t)hp * (size_t)wp;
+    size_t blk = (total + 255) / 256;
+    int blocks = blk > 65535 ? 65535 : (int)blk;
     lcat_vae_pad_hw_kernel<<<blocks, 256>>>(d_src, d_dst, c, t, h, w, hp, wp);
     return set_cuda_error("vae_pad_hw_dev", cudaGetLastError());
 }
@@ -4788,13 +4791,22 @@ __global__ void sol_route_kernel(const float *qc, const float *kc,
                                  const float *kmean, const float *kvar,
                                  float *colmean, float *thr, uint8_t *exact,
                                  int H, int N, float tau, int token_aug,
-                                 int s0, int s1, int sq0, int sq1) {
+                                 int s0, int s1, int sq0, int sq1, int q_off) {
     __shared__ float sqc[SOL_D];
     __shared__ float skmean[SOL_D];
     __shared__ float svar_part[SOL_D];
     __shared__ float sbest[SOL_D];
     __shared__ int sidx[SOL_D];
     int nb = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    if ((nb + 1) * 64 <= q_off) {
+        /* A-4: leading condition query blocks are never consumed by
+         * sol_fa2 / sol_out; zero exact[] cleanly (keeps LCAT_SOL_PROBE valid)
+         * and skip all dot products and token_aug passes. */
+        size_t e0 = sol_eidx(nb, h, 0, H, N);
+        for (int n = tid; n < N; n += (int)blockDim.x) exact[e0 + n] = 0;
+        if (tid == 0) thr[(size_t)nb * H + h] = 0.0f;
+        return;
+    }
     const float log2s = rsqrtf((float)SOL_D) * 1.4426950408889634f;
 
     /* Cache query centroid and kmean in shared memory (eliminates N*128 global loads). */
@@ -4951,6 +4963,9 @@ void sol_fa2_bf16_d128_kernel(const float *__restrict__ dq,
     const int c = lane & 3;
     const int nb = blockIdx.x;
     const int h = blockIdx.y;
+    /* A-4: skip entire leading condition blocks whose rows are all < off.
+     * On Segment 1 (cond_kv=7800) this skips 15.6% of all CTAs immediately. */
+    if ((nb + 1) * 64 <= off) return;
 
     const int q_base = nb * 64 + warp * 16;
     const int row0 = q_base + g;
@@ -5347,10 +5362,12 @@ void lcat_cuda_release_scratch(void) {
     cudaFree(g_sol_sc.kc); cudaFree(g_sol_sc.vc); cudaFree(g_sol_sc.qc);
     cudaFree(g_sol_sc.kmean); cudaFree(g_sol_sc.kvar);
     cudaFree(g_sol_sc.colmean); cudaFree(g_sol_sc.thr); cudaFree(g_sol_sc.exact);
+    cudaFree(g_sol_sc.cnt);
     memset(&g_sol_sc, 0, sizeof(g_sol_sc));
     cudaFree(g_lora_sc.x_bf16); cudaFree(g_lora_sc.h_bf16);
     memset(&g_lora_sc, 0, sizeof(g_lora_sc));
     cudaFree(g_vae_sc.dcol); cudaFree(g_vae_sc.dtmp); cudaFree(g_vae_sc.d_wb);
+    cudaFree(g_vae_sc.d_pre); cudaFree(g_vae_sc.d_yb); cudaFree(g_vae_sc.d_ws);
     memset(&g_vae_sc, 0, sizeof(g_vae_sc));
     cudaFree(g_mt_sc.d_x); cudaFree(g_mt_sc.d_col);
     cudaFree(g_mt_sc.d_mm); cudaFree(g_mt_sc.d_out);
@@ -5382,7 +5399,7 @@ static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
     sol_stats_kernel<<<H, SOL_D>>>(sc->kc, sc->kmean, sc->kvar, H, N);
     sol_route_kernel<<<dim3(N, H), SOL_D>>>(sc->qc, sc->kc, sc->kmean, sc->kvar,
         sc->colmean, sc->thr, sc->exact, H, N, tau, token_aug,
-        sink0, sink1, sink_q0, sink_q1);
+        sink0, sink1, sink_q0, sink_q1, off);
     if (sol_prof) { lcat_cuda_dev_sync(); sp1 = lcat_now_ms();
                     fprintf(stderr, "sol-prof pool+route %6.1f ms\n", sp1 - sp0); }
 
@@ -6796,31 +6813,17 @@ __device__ __forceinline__ void i8mm_mma(int32_t *c, const uint32_t *a,
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-/* P1-2: optional fused epilogue.  The unfused contract stores int32; the
- * fused one applies the row activation scale, the per-column weight scale
- * and bias in the MMA kernel's own writeback, so the separate
- * lcat_i32_scale_kernel pass (and its int32 HBM round trip) disappears. */
-__device__ __forceinline__ void i8mm_store_epilogue(
-    int32_t acc, int row, int col, int M, int N,
-    int32_t *__restrict__ C, const float *__restrict__ xs,
-    const float *__restrict__ ws, const float *__restrict__ bias,
-    float *__restrict__ out, int fused) {
-    if (row >= M || col >= N) return;
-    const size_t idx = (size_t)row * (size_t)N + col;
-    if (!fused) {
-        C[idx] = acc;
-        return;
-    }
-    const float sc = xs[row] * (ws ? ws[col] : 1.0f);
-    out[idx] = (float)acc * sc + (bias ? bias[col] : 0.0f);
-}
-
+/* P1-2 + A-6: compile-time templated fused epilogue.
+ * Eliminates runtime branch & dead pointer register pressure in the MMA loop,
+ * hoists per-row activation scales xs[row0]/xs[row1] outside the nt loop, and
+ * emits vectorized float2 / int2 stores when N is even (every DiT/Audio/Whisper
+ * projection is a multiple of 64). */
+template<bool FUSED>
 __global__ void __launch_bounds__(256, 2)
 lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
                  int32_t *__restrict__ C, int M, int N, int K,
                  const float *__restrict__ xs, const float *__restrict__ ws,
-                 const float *__restrict__ bias, float *__restrict__ out,
-                 int fused) {
+                 const float *__restrict__ bias, float *__restrict__ out) {
     __shared__ int8_t As[2][I8MM_BM * I8MM_ROW];
     __shared__ int8_t Bs[2][I8MM_BN * I8MM_ROW];
 
@@ -6916,21 +6919,90 @@ lcat_i8mm_kernel(const int8_t *__restrict__ A, const int8_t *__restrict__ B,
     }
 
     /* --- epilogue: int32 -> C, or scaled+bias F32 straight to out ------- */
+    const int even_n = ((N & 1) == 0);
     #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
-        #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            const int row0 = m0 + wm * 32 + mt * 16 + g;
-            const int col0 = n0 + wn * 64 + nt * 8 + t * 2;
-            i8mm_store_epilogue(acc[mt][nt][0], row0, col0, M, N,
-                                C, xs, ws, bias, out, fused);
-            i8mm_store_epilogue(acc[mt][nt][1], row0, col0 + 1, M, N,
-                                C, xs, ws, bias, out, fused);
-            const int row1 = row0 + 8;
-            i8mm_store_epilogue(acc[mt][nt][2], row1, col0, M, N,
-                                C, xs, ws, bias, out, fused);
-            i8mm_store_epilogue(acc[mt][nt][3], row1, col0 + 1, M, N,
-                                C, xs, ws, bias, out, fused);
+        const int row0 = m0 + wm * 32 + mt * 16 + g;
+        const int row1 = row0 + 8;
+        const int ok0 = row0 < M;
+        const int ok1 = row1 < M;
+        if constexpr (!FUSED) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int col0 = n0 + wn * 64 + nt * 8 + t * 2;
+                if (col0 >= N) continue;
+                if (ok0) {
+                    int32_t *dst0 = C + (size_t)row0 * (size_t)N + col0;
+                    if (even_n && col0 + 1 < N) {
+                        *reinterpret_cast<int2 *>(dst0) =
+                            make_int2(acc[mt][nt][0], acc[mt][nt][1]);
+                    } else {
+                        dst0[0] = acc[mt][nt][0];
+                        if (col0 + 1 < N) dst0[1] = acc[mt][nt][1];
+                    }
+                }
+                if (ok1) {
+                    int32_t *dst1 = C + (size_t)row1 * (size_t)N + col0;
+                    if (even_n && col0 + 1 < N) {
+                        *reinterpret_cast<int2 *>(dst1) =
+                            make_int2(acc[mt][nt][2], acc[mt][nt][3]);
+                    } else {
+                        dst1[0] = acc[mt][nt][2];
+                        if (col0 + 1 < N) dst1[1] = acc[mt][nt][3];
+                    }
+                }
+            }
+        } else {
+            const float xs0 = ok0 ? xs[row0] : 0.0f;
+            const float xs1 = ok1 ? xs[row1] : 0.0f;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int col0 = n0 + wn * 64 + nt * 8 + t * 2;
+                if (col0 >= N) continue;
+                const int has1 = (col0 + 1 < N);
+                const float w0 = ws ? ws[col0] : 1.0f;
+                const float w1 = (has1 && ws) ? ws[col0 + 1] : 1.0f;
+                if (ok0) {
+                    float *dst0 = out + (size_t)row0 * (size_t)N + col0;
+                    const float sc0 = ws ? (xs0 * w0) : xs0;
+                    float v0 = __fmul_rn((float)acc[mt][nt][0], sc0);
+                    if (bias) v0 = __fadd_rn(v0, bias[col0]);
+                    if (even_n && has1) {
+                        const float sc1 = ws ? (xs0 * w1) : xs0;
+                        float v1 = __fmul_rn((float)acc[mt][nt][1], sc1);
+                        if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
+                        *reinterpret_cast<float2 *>(dst0) = make_float2(v0, v1);
+                    } else {
+                        dst0[0] = v0;
+                        if (has1) {
+                            const float sc1 = ws ? (xs0 * w1) : xs0;
+                            float v1 = __fmul_rn((float)acc[mt][nt][1], sc1);
+                            if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
+                            dst0[1] = v1;
+                        }
+                    }
+                }
+                if (ok1) {
+                    float *dst1 = out + (size_t)row1 * (size_t)N + col0;
+                    const float sc0 = ws ? (xs1 * w0) : xs1;
+                    float v0 = __fmul_rn((float)acc[mt][nt][2], sc0);
+                    if (bias) v0 = __fadd_rn(v0, bias[col0]);
+                    if (even_n && has1) {
+                        const float sc1 = ws ? (xs1 * w1) : xs1;
+                        float v1 = __fmul_rn((float)acc[mt][nt][3], sc1);
+                        if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
+                        *reinterpret_cast<float2 *>(dst1) = make_float2(v0, v1);
+                    } else {
+                        dst1[0] = v0;
+                        if (has1) {
+                            const float sc1 = ws ? (xs1 * w1) : xs1;
+                            float v1 = __fmul_rn((float)acc[mt][nt][3], sc1);
+                            if (bias) v1 = __fadd_rn(v1, bias[col0 + 1]);
+                            dst1[1] = v1;
+                        }
+                    }
+                }
+            }
         }
     }
     #undef I8MM_PREFETCH
@@ -6961,9 +7033,9 @@ int lcat_cuda_dev_gemm_i8_mma(const void *a_i8, int64_t m, int64_t k,
         return set_error_msg("dev_gemm_i8_mma: k must be a multiple of 64");
     dim3 grid((unsigned)((n + I8MM_BN - 1) / I8MM_BN),
               (unsigned)((m + I8MM_BM - 1) / I8MM_BM));
-    lcat_i8mm_kernel<<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
-                                    (int32_t *)acc_i32, (int)m, (int)n, (int)k,
-                                    NULL, NULL, NULL, NULL, 0);
+    lcat_i8mm_kernel<false><<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
+                                           (int32_t *)acc_i32, (int)m, (int)n, (int)k,
+                                           NULL, NULL, NULL, NULL);
     return set_cuda_error("dev_gemm_i8_mma", cudaGetLastError());
 }
 
@@ -6982,9 +7054,9 @@ int lcat_cuda_dev_gemm_i8_mma_fused(const void *a_i8, int64_t m, int64_t k,
         return set_error_msg("dev_gemm_i8_mma_fused: k must be a multiple of 64");
     dim3 grid((unsigned)((n + I8MM_BN - 1) / I8MM_BN),
               (unsigned)((m + I8MM_BM - 1) / I8MM_BM));
-    lcat_i8mm_kernel<<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
-                                    NULL, (int)m, (int)n, (int)k,
-                                    xs, w_scale, bias, out, 1);
+    lcat_i8mm_kernel<true><<<grid, 256>>>((const int8_t *)a_i8, (const int8_t *)b_i8,
+                                          NULL, (int)m, (int)n, (int)k,
+                                          xs, w_scale, bias, out);
     return set_cuda_error("dev_gemm_i8_mma_fused", cudaGetLastError());
 }
 

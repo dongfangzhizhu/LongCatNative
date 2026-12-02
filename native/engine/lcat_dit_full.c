@@ -297,8 +297,8 @@ static size_t dit_act_peak_estimate(int64_t rows, int64_t cond_kv,
                 + (size_t)blk * (size_t)ffn * f32 * 3     /* h1,h3,g */
                 + (size_t)blk * D * f32                   /* f */
                 + (size_t)blk * (size_t)ffn * 2;          /* bf16 scratch */
-    size_t cross = (size_t)rows * D * f32 * 6            /* fn,cq,qn,att,o,x */
-                 + (size_t)rows * D * 2;
+    size_t cross = (size_t)rows * D * f32 * 3            /* x, fn/att, cq/qn/o */
+                 + (size_t)rows * D * 2;                 /* bf16/i8 scratch */
     /* M2-2: the cond stream now runs on the device too, in its own workspace
      * (x,nm,q,k,v,att) plus the per-forward RoPE table.  It runs before the
      * self chain and releases its scratch, so it only matters when the cond
@@ -672,13 +672,19 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
              * So the ceiling goes back to 60%, which is where M1/A3 put it
              * after the same observation.  The M10d reasoning was sound for
              * the shape it was measured on and wrong for the shipped one. */
+            /* A-5: after P0-2 (RoPE 32x + self_attn_dev aliasing) and A-5
+             * (cross_attn_dev aliasing), the non-weight activation peak dropped
+             * from ~11 GB to ~4.75 GB at 49920 tokens.  Reserve `margin`
+             * (act_peak + 2-3 GB) from `min(free_vram, tb * frac)` with a
+             * default ceiling frac=0.85 (~20.4 GB on a 24 GB card, leaving
+             * ~3.6 GB below WDDM paging).  Override with LCAT_DIT_WRES_PCT. */
             uint64_t ceiling = 0;
             {
-                double frac = 0.60;
+                double frac = 0.85;
                 const char *fe = getenv("LCAT_DIT_WRES_PCT");
                 if (fe && *fe) {
                     long v = strtol(fe, NULL, 10);
-                    if (v > 0 && v <= 90) frac = (double)v / 100.0;
+                    if (v > 0 && v <= 95) frac = (double)v / 100.0;
                 }
                 ceiling = tb ? (uint64_t)((double)tb * frac) : 0;
             }
@@ -946,6 +952,7 @@ void lcat_dit_release_cache(void) {
         memset(&g_dit_cache, 0, sizeof(g_dit_cache));
     }
     rope_cache_free();
+    lcat_lora_release_gpu_cache();
     lcat_dit_audio_release_cache();
     lcat_cuda_release_scratch();
 }
@@ -1829,11 +1836,17 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
      * cleared so a later keep=0 free cannot double-release it */
     if (act && act->ptr) { d_x = act->ptr; act->ptr = NULL; own_x = 0; }
     else d_x = lcat_cuda_dev_alloc((size_t)rows * D);
+    /* A-5: reuse non-overlapping activation buffers in cross_attn_dev:
+     *   d_qn  aliases d_cq  (lcat_cuda_dev_rmsnorm is strictly in-place safe)
+     *   d_att aliases d_fn  (d_fn is dead after cross_attn.q + its LoRA delta)
+     *   d_o   aliases d_cq  (d_qn/d_cq is dead after attention)
+     * Cuts cross_attn_dev peak from 6 -> 3 F32 buffers (5.32 -> 2.86 GB at
+     * 49920 tokens).  Only d_fn and d_cq are freed at done:. */
     d_fn = lcat_cuda_dev_alloc((size_t)rows * D);
     d_cq = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_qn = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_att = lcat_cuda_dev_alloc((size_t)rows * D);
-    d_o = lcat_cuda_dev_alloc((size_t)rows * D);
+    d_qn = d_cq;
+    d_att = d_fn;
+    d_o = d_cq;
     if (d_ctx_shared) { d_ctx = d_ctx_shared; }
     else { d_ctx_own = lcat_cuda_dev_alloc((size_t)ctx * D); d_ctx = d_ctx_own; }
     d_ck = lcat_cuda_dev_alloc((size_t)ctx * D);
@@ -1850,7 +1863,7 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
         int64_t scratch_rows = rows > ctx ? rows : ctx;
         scratch = lcat_cuda_dev_alloc_bytes((size_t)scratch_rows * (size_t)D * 2);
     }
-    if (!d_x || !d_fn || !d_cq || !d_qn || !d_att || !d_o || !d_ctx || !d_ck ||
+    if (!d_x || !d_fn || !d_cq || !d_ctx || !d_ck ||
         !d_kn || !d_cv || !d_n3g || !d_n3b || !d_qnw || !d_knw || !scratch) {
         failf(error, size, "cross dev: device OOM");
         goto done;
@@ -1938,8 +1951,8 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
     }
 done:
     if (free_x) lcat_cuda_dev_free(d_x);
+    /* d_qn/d_o alias d_cq and d_att aliases d_fn; free only owning bases. */
     lcat_cuda_dev_free(d_fn); lcat_cuda_dev_free(d_cq);
-    lcat_cuda_dev_free(d_qn); lcat_cuda_dev_free(d_att); lcat_cuda_dev_free(d_o);
     lcat_cuda_dev_free(d_ctx_own); lcat_cuda_dev_free(d_ck); lcat_cuda_dev_free(d_kn);
     lcat_cuda_dev_free(d_cv); lcat_cuda_dev_free(d_n3g); lcat_cuda_dev_free(d_n3b);
     lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
@@ -2536,49 +2549,45 @@ static int block_two_stream(const lcat_st_header *h, int layer,
                      * either direction is silent: skipping a fold drops the
                      * adapter, repeating one applies it twice. */
                     if (dit_i8_enabled() && wpool && wpool->ready) {
-                        const int resident_layer =
-                            wpool->resident.ready && layer >= 0 &&
-                            layer < wpool->resident.count;
-                        /* P0-3: never fold into a resident payload.  It
-                         * outlives the DMD -> OPSD switch, so an in-place
-                         * fold stays applied and the second adapter stacks on
-                         * top of the first (the 7 dB regression of M11i).
-                         * Resident layers keep the lossless bypass delta
-                         * instead; the streaming scratch is re-uploaded from
-                         * the checkpoint before every fold, so folding it is
-                         * safe and free.  The all-or-nothing rule below still
-                         * holds: a layer either folds every module or none. */
-                        int want = 0, i8_folded = 0, i8_fail = 0;
-                        if (!resident_layer) {
-                            for (int i = 0; i < fn; ++i)
-                                if (fold_map[i] >= 0 && devw.i8[i] && devw.sc[i])
-                                    want++;
-                            for (int i = 0; i < fn; ++i) {
-                                if (fold_map[i] < 0 || !devw.i8[i] || !devw.sc[i])
-                                    continue;
-                                if (!lcat_lora_fold_into_i8(
-                                        lora, layer,
-                                        (lcat_lora_module_id)fold_map[i],
-                                        devw.i8[i], devw.sc[i], 0, 0,
-                                        werr, sizeof(werr))) {
-                                    failf(error, size, "L%d lora fold i8: %s",
-                                          layer, werr);
-                                    i8_fail++;
-                                } else {
-                                    i8_folded++;
+                        /* A-3: use the lossless GPU-cached BF16 bypass LoRA
+                         * delta uniformly across all 48 layers in I8 mode.
+                         * Folding only streaming layers made output depend on
+                         * LCAT_DIT_WRES_PCT, added second-quantisation error
+                         * on layers [res..47], and wasted ~1.3 GB VRAM on
+                         * down_f32/up_f32 fold copies.  Keep opt-in
+                         * LCAT_DIT_I8_FOLD=1 only for legacy A/B debugging. */
+                        static int i8_fold_opt = -1;
+                        if (i8_fold_opt < 0) {
+                            const char *e = getenv("LCAT_DIT_I8_FOLD");
+                            i8_fold_opt = (e && (e[0] == '1' || !strcmp(e, "on")));
+                        }
+                        if (i8_fold_opt) {
+                            const int resident_layer =
+                                wpool->resident.ready && layer >= 0 &&
+                                layer < wpool->resident.count;
+                            int want = 0, i8_folded = 0, i8_fail = 0;
+                            if (!resident_layer) {
+                                for (int i = 0; i < fn; ++i)
+                                    if (fold_map[i] >= 0 && devw.i8[i] && devw.sc[i])
+                                        want++;
+                                for (int i = 0; i < fn; ++i) {
+                                    if (fold_map[i] < 0 || !devw.i8[i] || !devw.sc[i])
+                                        continue;
+                                    if (!lcat_lora_fold_into_i8(
+                                            lora, layer,
+                                            (lcat_lora_module_id)fold_map[i],
+                                            devw.i8[i], devw.sc[i], 0, 0,
+                                            werr, sizeof(werr))) {
+                                        failf(error, size, "L%d lora fold i8: %s",
+                                              layer, werr);
+                                        i8_fail++;
+                                    } else {
+                                        i8_folded++;
+                                    }
                                 }
                             }
-                        }
-                        /* All-or-nothing, same reasoning as the bf16 branch:
-                         * dropping the deltas after a partial fold would leave
-                         * some modules with the adapter applied twice and the
-                         * rest not at all. */
-                        if (!i8_fail && want > 0 && i8_folded == want)
-                            dev_lora = NULL;
-                        if (g_dit_prof) {
-                            fprintf(stderr, "dit-lorafold-i8 layer %d (%d/%d)\n",
-                                    layer, i8_folded, want);
-                            fflush(stderr);
+                            if (!i8_fail && want > 0 && i8_folded == want)
+                                dev_lora = NULL;
                         }
                     } else {
                     /* All-or-nothing: a half-folded layer would silently
@@ -3555,9 +3564,11 @@ int lcat_dit_forward(const char *model_path,
         size_t act_peak = dit_act_peak_estimate(noise_len, cond_len,
                                                 LCAT_DIT_FFN, ffn_chunk);
         if (act_peak) {
-            /* +2 GB: the F32 cond cache and the bf16 weight staging pool both
-             * live outside the activation estimate but inside the same card. */
-            g_dit_res_margin = act_peak + 2048ULL * 1024ULL * 1024ULL;
+            /* +2.2 GB (BF16) / +3.2 GB (I8 + 1.1 GB GPU-cached BF16 LoRA):
+             * covers SOL/FA2 scratch, weight staging slots, and LoRA cache
+             * outside the activation peak estimate. */
+            const uint64_t extra_mb = dit_i8_enabled() ? 3200ULL : 2200ULL;
+            g_dit_res_margin = act_peak + extra_mb * 1024ULL * 1024ULL;
             lcat_cuda_pool_enter_sampling(act_peak);
         }
     }

@@ -592,8 +592,11 @@ static int whisper_dev_weight_i8(const lcat_st_header *h, const char *name,
     uint64_t qr = 0, qc = 0;
     memset(wi, 0, sizeof(*wi));
     if (!lcat_st_read_convrot_raw(h, name, &q, &sc, &qr, &qc, NULL, 0) ||
-        (int64_t)qr != nn || (int64_t)qc != kk)
+        (int64_t)qr != nn || (int64_t)qc != kk) {
+        free(q);
+        free(sc);
         return 0; /* not ConvRot int8: caller uses the ordinary path */
+    }
     wi->q = lcat_cuda_dev_alloc_bytes((size_t)(qr * qc));
     wi->sc = lcat_cuda_dev_alloc((size_t)qr);
     int ok = wi->q && wi->sc &&

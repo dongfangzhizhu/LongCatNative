@@ -235,6 +235,10 @@ static void lora_gpu_cache_clear(void) {
     }
 }
 
+void lcat_lora_release_gpu_cache(void) {
+    lora_gpu_cache_clear();
+}
+
 /* Bind the cache to the current (ctx, adapter).  Switching adapters drops the
  * whole set; within one adapter every layer stays resident. */
 static void lora_cache_use(const lcat_lora_ctx *ctx) {

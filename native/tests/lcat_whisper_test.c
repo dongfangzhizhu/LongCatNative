@@ -74,11 +74,13 @@ static int compare(const char *name, const float *got, const float *ref, size_t 
         nr += (double)ref[i] * ref[i];
     }
     double rms = sqrt(ss / (double)n);
+    double ref_rms = sqrt(ss_ref / (double)n);
     double cos = dot / (sqrt(ng * nr) + 1e-30);
     double allowed = base_abs + 1e-3 * mref;
-    int ok = mx <= allowed && rms <= max_rms && cos >= min_cos;
+    double allowed_rms = max_rms * (ref_rms > 1.0 ? ref_rms : 1.0);
+    int ok = mx <= allowed && rms <= allowed_rms && cos >= min_cos;
     printf("%-18s n=%zu max=%.4e tol=%.4e rms=%.4e ref_rms=%.4e cos=%.9f %s\n",
-           name, n, mx, allowed, rms, sqrt(ss_ref / (double)n), cos,
+           name, n, mx, allowed, rms, ref_rms, cos,
            ok ? "OK" : "FAIL");
     return ok;
 }

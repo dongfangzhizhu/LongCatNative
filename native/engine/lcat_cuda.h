@@ -190,6 +190,12 @@ int lcat_cuda_dev_cast_bf16(void *dst_bf16, const float *src, size_t n);
 int lcat_cuda_dev_gemm_bf16(const void *a_bf16, int64_t m, int64_t k,
                             const void *w, int64_t n, const float *bias,
                             float *out);
+/* C-3: FP16 Tensor Core GEMM (F32 accum) against checkpoint-layout [n,k] FP16
+ * weights (zero CPU transpose, 8x finer mantissa than BF16). */
+int lcat_cuda_dev_cast_f16(void *dst_f16, const float *src, size_t n);
+int lcat_cuda_dev_gemm_f16_nt(const void *a_f16, int64_t m, int64_t k,
+                              const void *w_nk_f16, int64_t n,
+                              const float *bias, float *out);
 int lcat_cuda_dev_lora_fold_bf16(void *w_bf16, int64_t in_dim, int64_t out_dim,
                                  const void *down_bf16, int64_t rank,
                                  const void *up_bf16, float scale);

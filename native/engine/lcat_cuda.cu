@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <limits.h>
 #include <math.h>
@@ -1464,8 +1465,17 @@ __device__ __forceinline__ int fa_swizzle(int row, int col) {
     return (row << 7) | (col ^ ((row & 7) << 3));
 }
 
+__device__ __forceinline__ int fa_swizzle64(int row, int col) {
+    return (row << 6) | (col ^ ((row & 7) << 3));
+}
+
 __device__ __forceinline__ uint32_t fa_pack_bf16x2(float a, float b) {
     __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t *>(&v);
+}
+
+__device__ __forceinline__ uint32_t fa_pack_f16x2(float a, float b) {
+    __half2 v = __floats2half2_rn(a, b);
     return *reinterpret_cast<const uint32_t *>(&v);
 }
 
@@ -1503,6 +1513,19 @@ __device__ __forceinline__ void fa_mma_m16n8k16_bf16(
     float c0, float c1, float c2, float c3) {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+}
+__device__ __forceinline__ void fa_mma_m16n8k16_f16(
+    float &d0, float &d1, float &d2, float &d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
         : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
@@ -1832,6 +1855,324 @@ void lcat_fa2_bf16_d128_kernel(const float *__restrict__ dq,
 #endif
 }
 
+/* C-3: SM80+ FP16 FlashAttention-2 for head_dim == 64 (Whisper large-v3:
+ * 20 heads x 64 dim, T=1500).  Uses FP16 MMA with F32 accum (10-bit mantissa,
+ * 8x finer than BF16) and 16 KB shared memory per CTA. */
+__global__ void lcat_fa2_pack_kv_d64_kernel(const float *__restrict__ src_k,
+                                            const float *__restrict__ src_v,
+                                            __half *__restrict__ dst_k,
+                                            __half *__restrict__ dst_v,
+                                            int batch, int kseq, int heads) {
+    int64_t total_vec = (int64_t)batch * kseq * heads * 16; /* 64 / 4 */
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total_vec;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        int d4 = (int)(idx & 15);
+        int64_t rest = idx >> 4;
+        int h = (int)(rest % heads);
+        rest /= heads;
+        int t = (int)(rest % kseq);
+        int b = (int)(rest / kseq);
+        int64_t dst_off = (((int64_t)b * heads + h) * kseq + t) * 64 + d4 * 4;
+        float4 fk = reinterpret_cast<const float4 *>(src_k)[idx];
+        float4 fv = reinterpret_cast<const float4 *>(src_v)[idx];
+        uint2 pk, pv;
+        pk.x = fa_pack_f16x2(fk.x, fk.y);
+        pk.y = fa_pack_f16x2(fk.z, fk.w);
+        pv.x = fa_pack_f16x2(fv.x, fv.y);
+        pv.y = fa_pack_f16x2(fv.z, fv.w);
+        *reinterpret_cast<uint2 *>(dst_k + dst_off) = pk;
+        *reinterpret_cast<uint2 *>(dst_v + dst_off) = pv;
+    }
+}
+
+__device__ __forceinline__ void fa_load_tile64_async(
+    __half *smem, const __half *head_ptr,
+    int k_base, int kseq, int tid) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int chunk = tid + i * 128;
+        int r = chunk >> 3;
+        int c8 = chunk & 7;
+        __half *dst = smem + fa_swizzle64(r, c8 << 3);
+        int row = k_base + r;
+        if (row < kseq) {
+            fa_cp_async16(dst, head_ptr + (int64_t)row * 64 + (c8 << 3));
+        } else {
+            *reinterpret_cast<uint4 *>(dst) = make_uint4(0, 0, 0, 0);
+        }
+    }
+    fa_cp_async_commit();
+#endif
+}
+
+__global__ __launch_bounds__(128, 4)
+void lcat_fa2_f16_d64_kernel(const float *__restrict__ dq,
+                             const __half *__restrict__ dk_f16,
+                             const __half *__restrict__ dv_f16,
+                             float *__restrict__ dout,
+                             int seq, int kseq, int heads, int causal) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ __align__(128) __half sK[64 * 64];
+    __shared__ __align__(128) __half sV[64 * 64];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    const int qb = blockIdx.x;
+    const int h = blockIdx.y;
+    const int b = blockIdx.z;
+
+    const int q_base = qb * 64 + warp * 16;
+    const int row0 = q_base + g;
+    const int row1 = q_base + g + 8;
+
+    const __half *k_head = dk_f16 + ((int64_t)b * heads + h) * kseq * 64;
+    const __half *v_head = dv_f16 + ((int64_t)b * heads + h) * kseq * 64;
+
+    const int klimit = causal ? min(kseq, (qb + 1) * 64) : kseq;
+    const int n_kv = (klimit + 63) >> 6;
+    if (n_kv <= 0) {
+        if (row0 < seq) {
+            float *o0 = dout + (((int64_t)b * seq + row0) * heads + h) * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                int col = nt * 8 + c * 2;
+                o0[col] = 0.0f; o0[col + 1] = 0.0f;
+            }
+        }
+        if (row1 < seq) {
+            float *o1 = dout + (((int64_t)b * seq + row1) * heads + h) * 64;
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                int col = nt * 8 + c * 2;
+                o1[col] = 0.0f; o1[col + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    fa_load_tile64_async(sK, k_head, 0, kseq, tid);
+
+    uint32_t q_reg[4][4];
+    const float *q0_ptr = (row0 < seq) ? (dq + (((int64_t)b * seq + row0) * heads + h) * 64) : nullptr;
+    const float *q1_ptr = (row1 < seq) ? (dq + (((int64_t)b * seq + row1) * heads + h) * 64) : nullptr;
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        int col0 = ks * 16 + c * 2;
+        int col1 = col0 + 8;
+        if (q0_ptr) {
+            float2 v0 = *reinterpret_cast<const float2 *>(q0_ptr + col0);
+            float2 v1 = *reinterpret_cast<const float2 *>(q0_ptr + col1);
+            q_reg[ks][0] = fa_pack_f16x2(v0.x, v0.y);
+            q_reg[ks][2] = fa_pack_f16x2(v1.x, v1.y);
+        } else {
+            q_reg[ks][0] = 0u;
+            q_reg[ks][2] = 0u;
+        }
+        if (q1_ptr) {
+            float2 v0 = *reinterpret_cast<const float2 *>(q1_ptr + col0);
+            float2 v1 = *reinterpret_cast<const float2 *>(q1_ptr + col1);
+            q_reg[ks][1] = fa_pack_f16x2(v0.x, v0.y);
+            q_reg[ks][3] = fa_pack_f16x2(v1.x, v1.y);
+        } else {
+            q_reg[ks][1] = 0u;
+            q_reg[ks][3] = 0u;
+        }
+    }
+
+    float o_acc[8][4];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f;
+        o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
+    }
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;
+
+    const float scale_log2 = 0.125f * 1.4426950408889634f; /* 1/sqrt(64) * log2(e) */
+    const int ld_sub = lane >> 3;
+    const int ld_rin = lane & 7;
+
+    for (int kb = 0; kb < n_kv; ++kb) {
+        const int k_base = kb * 64;
+        fa_cp_async_wait_all();
+        __syncthreads();
+
+        fa_load_tile64_async(sV, v_head, k_base, kseq, tid);
+
+        uint32_t p_reg[4][4];
+        const int skip_warp = causal && (k_base > q_base + 15);
+        if (!skip_warp) {
+            float s_acc[8][4];
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f;
+                s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f;
+            }
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int k_col = ks * 16 + ((ld_sub & 1) << 3);
+                #pragma unroll
+                for (int nt2 = 0; nt2 < 4; ++nt2) {
+                    const int s_row = nt2 * 16 + ((ld_sub >> 1) << 3) + ld_rin;
+                    uint32_t b0, b1, b2, b3;
+                    fa_ldmatrix_x4(b0, b1, b2, b3, &sK[fa_swizzle64(s_row, k_col)]);
+                    fa_mma_m16n8k16_f16(
+                        s_acc[nt2 * 2][0], s_acc[nt2 * 2][1],
+                        s_acc[nt2 * 2][2], s_acc[nt2 * 2][3],
+                        q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                        b0, b1,
+                        s_acc[nt2 * 2][0], s_acc[nt2 * 2][1],
+                        s_acc[nt2 * 2][2], s_acc[nt2 * 2][3]);
+                    fa_mma_m16n8k16_f16(
+                        s_acc[nt2 * 2 + 1][0], s_acc[nt2 * 2 + 1][1],
+                        s_acc[nt2 * 2 + 1][2], s_acc[nt2 * 2 + 1][3],
+                        q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
+                        b2, b3,
+                        s_acc[nt2 * 2 + 1][0], s_acc[nt2 * 2 + 1][1],
+                        s_acc[nt2 * 2 + 1][2], s_acc[nt2 * 2 + 1][3]);
+                }
+            }
+
+            const int need_mask = causal || (k_base + 64 > kseq);
+            float rm0 = -INFINITY, rm1 = -INFINITY;
+            if (!need_mask) {
+                #pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    s_acc[nt][0] *= scale_log2; s_acc[nt][1] *= scale_log2;
+                    s_acc[nt][2] *= scale_log2; s_acc[nt][3] *= scale_log2;
+                    rm0 = fmaxf(rm0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+                    rm1 = fmaxf(rm1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+                }
+            } else {
+                #pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    int col0 = k_base + nt * 8 + c * 2;
+                    int col1 = col0 + 1;
+                    s_acc[nt][0] = (col0 < kseq && (!causal || col0 <= row0)) ? (s_acc[nt][0] * scale_log2) : -INFINITY;
+                    s_acc[nt][1] = (col1 < kseq && (!causal || col1 <= row0)) ? (s_acc[nt][1] * scale_log2) : -INFINITY;
+                    s_acc[nt][2] = (col0 < kseq && (!causal || col0 <= row1)) ? (s_acc[nt][2] * scale_log2) : -INFINITY;
+                    s_acc[nt][3] = (col1 < kseq && (!causal || col1 <= row1)) ? (s_acc[nt][3] * scale_log2) : -INFINITY;
+                    rm0 = fmaxf(rm0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+                    rm1 = fmaxf(rm1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+                }
+            }
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 1));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffff, rm1, 2));
+
+            if (rm0 > -1e30f) {
+                float m0_new = fmaxf(m0, rm0);
+                float corr0 = (m0 > -1e30f) ? exp2f(m0 - m0_new) : 0.0f;
+                l0 *= corr0;
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    o_acc[d][0] *= corr0;
+                    o_acc[d][1] *= corr0;
+                }
+                m0 = m0_new;
+            }
+            if (rm1 > -1e30f) {
+                float m1_new = fmaxf(m1, rm1);
+                float corr1 = (m1 > -1e30f) ? exp2f(m1 - m1_new) : 0.0f;
+                l1 *= corr1;
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    o_acc[d][2] *= corr1;
+                    o_acc[d][3] *= corr1;
+                }
+                m1 = m1_new;
+            }
+
+            float rl0 = 0.0f, rl1 = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                float p00 = (m0 > -1e30f) ? exp2f(s_acc[2 * ks][0] - m0) : 0.0f;
+                float p01 = (m0 > -1e30f) ? exp2f(s_acc[2 * ks][1] - m0) : 0.0f;
+                float p02 = (m0 > -1e30f) ? exp2f(s_acc[2 * ks + 1][0] - m0) : 0.0f;
+                float p03 = (m0 > -1e30f) ? exp2f(s_acc[2 * ks + 1][1] - m0) : 0.0f;
+                float p10 = (m1 > -1e30f) ? exp2f(s_acc[2 * ks][2] - m1) : 0.0f;
+                float p11 = (m1 > -1e30f) ? exp2f(s_acc[2 * ks][3] - m1) : 0.0f;
+                float p12 = (m1 > -1e30f) ? exp2f(s_acc[2 * ks + 1][2] - m1) : 0.0f;
+                float p13 = (m1 > -1e30f) ? exp2f(s_acc[2 * ks + 1][3] - m1) : 0.0f;
+                rl0 += (p00 + p01) + (p02 + p03);
+                rl1 += (p10 + p11) + (p12 + p13);
+                p_reg[ks][0] = fa_pack_f16x2(p00, p01);
+                p_reg[ks][1] = fa_pack_f16x2(p10, p11);
+                p_reg[ks][2] = fa_pack_f16x2(p02, p03);
+                p_reg[ks][3] = fa_pack_f16x2(p12, p13);
+            }
+            rl0 += __shfl_xor_sync(0xffffffff, rl0, 1);
+            rl0 += __shfl_xor_sync(0xffffffff, rl0, 2);
+            rl1 += __shfl_xor_sync(0xffffffff, rl1, 1);
+            rl1 += __shfl_xor_sync(0xffffffff, rl1, 2);
+            l0 += rl0;
+            l1 += rl1;
+        }
+
+        fa_cp_async_wait_all();
+        __syncthreads();
+
+        if (kb + 1 < n_kv) {
+            fa_load_tile64_async(sK, k_head, (kb + 1) * 64, kseq, tid);
+        }
+
+        if (!skip_warp) {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int v_row = ks * 16 + ((ld_sub & 1) << 3) + ld_rin;
+                #pragma unroll
+                for (int nt2 = 0; nt2 < 4; ++nt2) {
+                    const int v_col = nt2 * 16 + ((ld_sub >> 1) << 3);
+                    uint32_t b0, b1, b2, b3;
+                    fa_ldmatrix_x4_trans(b0, b1, b2, b3, &sV[fa_swizzle64(v_row, v_col)]);
+                    fa_mma_m16n8k16_f16(
+                        o_acc[nt2 * 2][0], o_acc[nt2 * 2][1],
+                        o_acc[nt2 * 2][2], o_acc[nt2 * 2][3],
+                        p_reg[ks][0], p_reg[ks][1], p_reg[ks][2], p_reg[ks][3],
+                        b0, b1,
+                        o_acc[nt2 * 2][0], o_acc[nt2 * 2][1],
+                        o_acc[nt2 * 2][2], o_acc[nt2 * 2][3]);
+                    fa_mma_m16n8k16_f16(
+                        o_acc[nt2 * 2 + 1][0], o_acc[nt2 * 2 + 1][1],
+                        o_acc[nt2 * 2 + 1][2], o_acc[nt2 * 2 + 1][3],
+                        p_reg[ks][0], p_reg[ks][1], p_reg[ks][2], p_reg[ks][3],
+                        b2, b3,
+                        o_acc[nt2 * 2 + 1][0], o_acc[nt2 * 2 + 1][1],
+                        o_acc[nt2 * 2 + 1][2], o_acc[nt2 * 2 + 1][3]);
+                }
+            }
+        }
+    }
+
+    const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    if (row0 < seq) {
+        float *o0 = dout + (((int64_t)b * seq + row0) * heads + h) * 64;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int col = nt * 8 + c * 2;
+            float2 v = make_float2(o_acc[nt][0] * inv0, o_acc[nt][1] * inv0);
+            *reinterpret_cast<float2 *>(o0 + col) = v;
+        }
+    }
+    if (row1 < seq) {
+        float *o1 = dout + (((int64_t)b * seq + row1) * heads + h) * 64;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int col = nt * 8 + c * 2;
+            float2 v = make_float2(o_acc[nt][2] * inv1, o_acc[nt][3] * inv1);
+            *reinterpret_cast<float2 *>(o1 + col) = v;
+        }
+    }
+#endif
+}
+
 /* M8q: the core used to cudaMalloc/free ~900 MB of scratch on every call.
  * A 48-layer forward calls it 48 times, so keep one grow-only scratch set
  * for the process.  Every consumer is on the same stream and the buffers are
@@ -1882,10 +2223,41 @@ static int attn_fa2_batched_core(int64_t batch, int64_t seq, int64_t kseq,
     return finish_kernel();
 }
 
+static int attn_fa2_d64_batched_core(int64_t batch, int64_t seq, int64_t kseq,
+                                     int64_t heads, int causal,
+                                     const float *dq, const float *dk,
+                                     const float *dv, float *dout) {
+    if (batch <= 0 || seq <= 0 || kseq <= 0 || heads <= 0 ||
+        batch > 65535 || seq > INT_MAX || kseq > INT_MAX || heads > 65535)
+        return set_error_msg("attn_fa2_d64: unsupported shape");
+    if (causal && kseq != seq)
+        return set_error_msg("attn_fa2_d64: causal needs k == q");
+    const size_t kv_elems = (size_t)batch * (size_t)kseq * (size_t)heads * 64;
+    attn_tc_scratch *sc = &g_attn_sc;
+    if (!attn_sc_reserve((void **)&sc->k, &sc->k_cap,
+                         kv_elems * sizeof(__half), "cudaMalloc(fa2_d64 k)") ||
+        !attn_sc_reserve((void **)&sc->v, &sc->v_cap,
+                         kv_elems * sizeof(__half), "cudaMalloc(fa2_d64 v)"))
+        return 0;
+    {
+        int64_t vecs = (int64_t)batch * kseq * heads * 16;
+        int blocks = (int)((vecs + 255) / 256);
+        if (blocks > 65535) blocks = 65535;
+        lcat_fa2_pack_kv_d64_kernel<<<blocks, 256>>>(
+            dk, dv, (__half *)sc->k, (__half *)sc->v,
+            (int)batch, (int)kseq, (int)heads);
+    }
+    dim3 grid((unsigned int)((seq + 63) / 64), (unsigned int)heads, (unsigned int)batch);
+    lcat_fa2_f16_d64_kernel<<<grid, 128>>>(
+        dq, (const __half *)sc->k, (const __half *)sc->v, dout,
+        (int)seq, (int)kseq, (int)heads, causal);
+    return finish_kernel();
+}
+
 /* Core of the bf16 tensor-core attention.  q/k/v are F32 on the device in the
  * [seq, heads, dim] layout and the result is written to `dout` in the same
- * layout.  Uses fused SM89 FlashAttention-2 when dim == 128 (0 HBM S/P
- * traffic, single launch) and keeps the cuBLAS tiled path as fallback. */
+ * layout.  Uses fused SM89 FlashAttention-2 when dim == 128 or dim == 64 (0
+ * HBM S/P traffic, single launch) and keeps the cuBLAS tiled path as fallback. */
 static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
                             int64_t dim, int causal, const float *dq,
                             const float *dk, const float *dv, float *dout) {
@@ -1897,6 +2269,10 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
     if (dim == 128 && attn_fa2_enabled() && heads <= 65535) {
         return attn_fa2_batched_core(1, seq, kseq, heads, dim, causal,
                                      dq, dk, dv, dout);
+    }
+    if (dim == 64 && attn_fa2_enabled() && heads <= 65535) {
+        return attn_fa2_d64_batched_core(1, seq, kseq, heads, causal,
+                                         dq, dk, dv, dout);
     }
     tc_trace("attn_tc enter seq=%lld kseq=%lld heads=%lld dim=%lld causal=%d\n",
              (long long)seq, (long long)kseq, (long long)heads, (long long)dim,
@@ -6416,6 +6792,51 @@ int lcat_cuda_dev_cast_bf16(void *dst_bf16, const float *src, size_t n) {
         return set_error_msg("dev_cast_bf16: bad arguments");
     launch_f32_to_bf16(src, (__nv_bfloat16 *)dst_bf16, (int64_t)n);
     return set_cuda_error("dev_cast_bf16", cudaGetLastError());
+}
+
+__global__ void lcat_f32_to_f16_kernel(const float *__restrict__ src,
+                                       __half *__restrict__ dst, int64_t n) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        dst[i] = __float2half_rn(src[i]);
+    }
+}
+
+int lcat_cuda_dev_cast_f16(void *dst_f16, const float *src, size_t n) {
+    if (!dst_f16 || !src || !n)
+        return set_error_msg("dev_cast_f16: bad arguments");
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    lcat_f32_to_f16_kernel<<<blocks, 256>>>(src, (__half *)dst_f16, (int64_t)n);
+    return set_cuda_error("dev_cast_f16", cudaGetLastError());
+}
+
+int lcat_cuda_dev_gemm_f16_nt(const void *a_f16, int64_t m, int64_t k,
+                              const void *w_nk_f16, int64_t n,
+                              const float *bias, float *out) {
+    if (!a_f16 || !w_nk_f16 || !out || m <= 0 || k <= 0 || n <= 0)
+        return set_error_msg("dev_gemm_f16_nt: bad arguments");
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+    const float alpha = 1.0f, beta = 0.0f;
+    /* Row-major Out[m,n] = A[m,k] @ W[n,k]^T  <=>  col-major Out^T[n,m] =
+     * W^T[n,k] @ A^T[k,m].  W stored [n,k] row-major is [k,n] col-major, so
+     * CUBLAS_OP_T gives [n,k] without any host transpose. */
+    if (!set_cublas_error("cublasGemmEx(dev_gemm_f16_nt)",
+            cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         (int)n, (int)m, (int)k, &alpha,
+                         w_nk_f16, CUDA_R_16F, (int)k,
+                         a_f16, CUDA_R_16F, (int)k,
+                         &beta, out, CUDA_R_32F, (int)n,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)))
+        return 0;
+    if (bias) {
+        int64_t total = m * n;
+        if (total <= INT_MAX)
+            lcat_add_bias_kernel<<<(int)((total + 255) / 256), 256>>>(
+                out, bias, out, (int)total, (int)n);
+    }
+    return 1;
 }
 
 int lcat_cuda_dev_gemm_bf16(const void *a_bf16, int64_t m, int64_t k,

@@ -144,6 +144,14 @@ int lcat_cuda_dev_lora_bf16_add_pre(const void *xb, int64_t r, int64_t id,
 int lcat_cuda_dev_cast_bf16(void *dst, const float *src, size_t n) {
     (void)dst; (void)src; (void)n; return 0;
 }
+int lcat_cuda_dev_cast_f16(void *dst, const float *src, size_t n) {
+    (void)dst; (void)src; (void)n; return 0;
+}
+int lcat_cuda_dev_gemm_f16_nt(const void *a, int64_t m, int64_t k,
+                              const void *w, int64_t n, const float *b,
+                              float *o) {
+    (void)a; (void)m; (void)k; (void)w; (void)n; (void)b; (void)o; return 0;
+}
 int lcat_cuda_dev_attention_bias(const float *dq, const float *dk,
                                  const float *dv, const float *d_bias,
                                  const uint8_t *d_mask, int64_t seq,

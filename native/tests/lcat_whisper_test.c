@@ -1,10 +1,40 @@
 /* I1: Whisper large-v3 encoder smoke + ComfyUI F32 alignment test. */
 #include "lcat_whisper.h"
+#include "lcat_cuda.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static double whisper_test_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+static int write_f32(const char *dir, const char *name, const float *p, size_t n) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t wrote = fwrite(p, sizeof(float), n, f);
+    fclose(f);
+    return wrote == n;
+}
+
+static void whisper_test_mem(const char *tag, uint64_t *free_bytes,
+                             uint64_t *total_bytes) {
+    if (!lcat_cuda_mem_info(free_bytes, total_bytes)) {
+        printf("MEM %s: %s\n", tag, lcat_cuda_last_error());
+        return;
+    }
+    printf("MEM %s free=%llu MiB total_used=%llu MiB\n",
+           tag,
+           (unsigned long long)(*free_bytes >> 20),
+           (unsigned long long)((*total_bytes - *free_bytes) >> 20));
+}
 
 #define WH_TEST_TOKENS 1500
 #define WH_TEST_DIM    1280
@@ -68,11 +98,32 @@ int main(int argc, char **argv) {
     audio.ndim = 2; audio.shape[0] = 2; audio.shape[1] = 48000;
     if (!read_f32(dir, "audio", &audio.data, 2 * 48000)) return 1;
 
+    printf("model=%s layers=%d LCAT_WHISPER_I8MMA=%s LCAT_WHISPER_WDEQ=%s\n",
+           model, layers,
+           getenv("LCAT_WHISPER_I8MMA") ? getenv("LCAT_WHISPER_I8MMA") : "0",
+           getenv("LCAT_WHISPER_WDEQ") ? getenv("LCAT_WHISPER_WDEQ") : "1");
+
+    uint64_t free_before = 0, total_before = 0;
+    uint64_t free_after = 0, total_after = 0;
+    lcat_cuda_dev_sync();
+    whisper_test_mem("before", &free_before, &total_before);
+
     lcat_whisper_options opts = { layers };
     lcat_f32_tensor out = {0}, all = {0};
     char error[1024] = {0};
+    double t0 = whisper_test_ms();
     int ok = lcat_whisper_encode(model, &audio, 16000, &opts, &out, &all,
                                  error, sizeof(error));
+    lcat_cuda_dev_sync();
+    double t1 = whisper_test_ms();
+    whisper_test_mem("after", &free_after, &total_after);
+    int64_t used_delta = (int64_t)((total_after - free_after) -
+                                  (total_before - free_before));
+    printf("PERF encode_ms=%.1f cuda_used_delta=%lld MiB "
+           "pool_live=%llu MiB pool_sampling_peak=%llu MiB\n",
+           t1 - t0, (long long)(used_delta >> 20),
+           (unsigned long long)(lcat_cuda_pool_live_bytes() >> 20),
+           (unsigned long long)(lcat_cuda_pool_sampling_peak() >> 20));
     if (!ok) { printf("encode failed: %s\n", error); free(audio.data); return 1; }
 
     int pass = 1;
@@ -100,6 +151,16 @@ int main(int argc, char **argv) {
            (long long)out.shape[0], (long long)out.shape[1], (long long)out.shape[2],
            (long long)all.shape[0], (long long)all.shape[1], (long long)all.shape[2]);
     printf("%s\n", pass ? "ALL PASS" : "SOME FAIL");
+    const char *dump = getenv("LCAT_WHISPER_TEST_DUMP");
+    if (dump) {
+        size_t n_all = 1;
+        for (int i = 0; i < all.ndim; ++i) n_all *= (size_t)all.shape[i];
+        size_t n_out = 1;
+        for (int i = 0; i < out.ndim; ++i) n_out *= (size_t)out.shape[i];
+        printf("DUMP %s all=%d out=%d\n", dump,
+               write_f32(dump, "all", all.data, n_all),
+               write_f32(dump, "out", out.data, n_out));
+    }
     lcat_f32_free(&out); lcat_f32_free(&all); free(audio.data);
     return pass ? 0 : 1;
 }

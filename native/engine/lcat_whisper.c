@@ -514,6 +514,42 @@ static double whisper_now_ms(void) {
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
 }
 
+/* LCAT_WHISPER_MEMPROF=1 samples device used-memory at layer boundaries and
+ * immediately after each weight upload, so the peak includes the transient
+ * per-layer F32/int8 weight.  It reports the delta from the first sample,
+ * which remains meaningful when another process shares the GPU. */
+static int whisper_memprof_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("LCAT_WHISPER_MEMPROF");
+        cached = (v && (v[0] == '1' || !strcmp(v, "on"))) ? 1 : 0;
+    }
+    return cached;
+}
+
+static uint64_t g_whisper_mem_base = 0, g_whisper_mem_peak = 0;
+
+static void whisper_mem_probe(int reset) {
+    uint64_t free_bytes = 0, total_bytes = 0, used = 0;
+    if (!whisper_memprof_enabled()) return;
+    if (!lcat_cuda_mem_info(&free_bytes, &total_bytes)) return;
+    used = total_bytes > free_bytes ? total_bytes - free_bytes : 0;
+    if (reset || !g_whisper_mem_base) {
+        g_whisper_mem_base = used;
+        g_whisper_mem_peak = used;
+        return;
+    }
+    if (used > g_whisper_mem_peak) g_whisper_mem_peak = used;
+}
+
+static void whisper_mem_report(void) {
+    if (!whisper_memprof_enabled() || !g_whisper_mem_base) return;
+    printf("WHISPER_MEM base=%llu MiB peak=%llu MiB peak_delta=%llu MiB\n",
+           (unsigned long long)(g_whisper_mem_base >> 20),
+           (unsigned long long)(g_whisper_mem_peak >> 20),
+           (unsigned long long)((g_whisper_mem_peak - g_whisper_mem_base) >> 20));
+}
+
 static int whisper_wdeq_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -523,30 +559,87 @@ static int whisper_wdeq_enabled(void) {
     return cached;
 }
 
+/* M11h + P1-2: the ConvRot int8 payload can be consumed directly by the
+ * hand-written mma.sync kernel instead of being dequantised back to F32 and
+ * run through a non-Tensor-Core cublasSgemm.  The activation takes the matching
+ * Hadamard rotation via rotquant, and the fused epilogue applies row scale,
+ * per-column weight scale and bias in the kernel's own writeback.  Dimensions
+ * are Whisper's 1280 / 5120, both divisible by 256 (rotquant) and 64 (i8mm).
+ * Default off; the fp16 reference checkpoint has no ConvRot payload and keeps
+ * the ordinary F32 path. */
+static int whisper_i8mma_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("LCAT_WHISPER_I8MMA");
+        cached = (v && (v[0] == '1' || !strcmp(v, "on"))) ? 1 : 0;
+    }
+    return cached;
+}
+
+/* Stage one ConvRot Linear as [n,k] int8 + [n] scale, no dequantisation.
+ * Returns 0 when the tensor is not an I8 ConvRot payload (e.g. the fp16
+ * reference checkpoint), so the caller can fall back to the F32 path. */
+typedef struct {
+    void *q;
+    float *sc;
+} whisper_i8w;
+
+static int whisper_dev_weight_i8(const lcat_st_header *h, const char *name,
+                                 int64_t kk, int64_t nn, whisper_i8w *wi,
+                                 char *error, size_t size) {
+    int8_t *q = NULL;
+    float *sc = NULL;
+    uint64_t qr = 0, qc = 0;
+    memset(wi, 0, sizeof(*wi));
+    if (!lcat_st_read_convrot_raw(h, name, &q, &sc, &qr, &qc, NULL, 0) ||
+        (int64_t)qr != nn || (int64_t)qc != kk)
+        return 0; /* not ConvRot int8: caller uses the ordinary path */
+    wi->q = lcat_cuda_dev_alloc_bytes((size_t)(qr * qc));
+    wi->sc = lcat_cuda_dev_alloc((size_t)qr);
+    int ok = wi->q && wi->sc &&
+             lcat_cuda_dev_upload_bytes(wi->q, q, (size_t)(qr * qc)) &&
+             lcat_cuda_dev_upload(wi->sc, sc, (size_t)qr);
+    free(q);
+    free(sc);
+    if (!ok) {
+        if (wi->q) lcat_cuda_dev_free((float *)wi->q);
+        if (wi->sc) lcat_cuda_dev_free(wi->sc);
+        memset(wi, 0, sizeof(*wi));
+        failf(error, size, "%s: convrot i8 upload: %s", name,
+              lcat_cuda_last_error());
+        return 0;
+    }
+    whisper_mem_probe(0);
+    return 1;
+}
+
+/* Upload just a Linear's bias; k_proj has none, which is not an error. */
+static int whisper_dev_bias_for(const lcat_st_header *h, const char *name,
+                                float **d_b, char *error, size_t size) {
+    char bname[512];
+    size_t len = strlen(name);
+    if (len > 7 && !strcmp(name + len - 7, ".weight"))
+        snprintf(bname, sizeof(bname), "%.*s.bias", (int)(len - 7), name);
+    else
+        snprintf(bname, sizeof(bname), "%s.bias", name);
+    *d_b = NULL;
+    if (!lcat_st_find(h, bname)) return 1;
+    lcat_f32_tensor b = {0};
+    if (!load_f32(h, bname, &b, error, size)) return 0;
+    *d_b = whisper_dev_bias(&b);
+    lcat_f32_free(&b);
+    if (!*d_b) {
+        failf(error, size, "%s: bias upload failed", name);
+        return 0;
+    }
+    return 1;
+}
+
 static int whisper_dev_weight(const lcat_st_header *h, const char *name,
                               int64_t kk, int64_t nn, float **d_w,
                               float **d_b, char *error, size_t size) {
     *d_w = NULL; *d_b = NULL;
-
-    /* bias: k_proj has none, which load_linear reports as b.data == NULL */
-    {
-        char bname[512];
-        size_t len = strlen(name);
-        if (len > 7 && !strcmp(name + len - 7, ".weight"))
-            snprintf(bname, sizeof(bname), "%.*s.bias", (int)(len - 7), name);
-        else
-            snprintf(bname, sizeof(bname), "%s.bias", name);
-        if (lcat_st_find(h, bname)) {
-            lcat_f32_tensor b = {0};
-            if (!load_f32(h, bname, &b, error, size)) return 0;
-            *d_b = whisper_dev_bias(&b);
-            lcat_f32_free(&b);
-            if (!*d_b) {
-                failf(error, size, "%s: bias upload failed", name);
-                return 0;
-            }
-        }
-    }
+    if (!whisper_dev_bias_for(h, name, d_b, error, size)) return 0;
 
     /* ConvRot int8: keep the payload quantised across PCIe, dequantise on GPU */
     {
@@ -575,6 +668,7 @@ static int whisper_dev_weight(const lcat_st_header *h, const char *name,
                 return 0;
             }
             *d_w = d_ww;
+            whisper_mem_probe(0);
             return 1;
         }
         free(q); free(sc);
@@ -603,6 +697,7 @@ static int whisper_dev_weight(const lcat_st_header *h, const char *name,
         *d_w = lcat_cuda_dev_alloc((size_t)(kk * nn));
         if (*d_w && lcat_cuda_dev_upload(*d_w, w.data, (size_t)(kk * nn))) ok = 1;
         else if (*d_w) { lcat_cuda_dev_free(*d_w); *d_w = NULL; }
+        if (ok) whisper_mem_probe(0);
         lcat_f32_free(&w);
         if (!ok && *d_b) { lcat_cuda_dev_free(*d_b); *d_b = NULL; }
         if (!ok) failf(error, size, "%s: weight upload failed", name);
@@ -623,7 +718,24 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
     const size_t act = rows * dim;
     float *d_x = NULL, *d_norm = NULL, *d_q = NULL, *d_k = NULL, *d_v = NULL;
     float *d_att = NULL, *d_proj = NULL, *d_a = NULL, *d_ffn = NULL;
+    int8_t *d_qi8 = NULL;   /* P1-2: shared rotquant activation buffer */
+    float *d_xs = NULL;     /* per-row activation scales */
     int ok = 0;
+    const int use_i8mma = whisper_i8mma_enabled();
+    whisper_mem_probe(1);
+
+    /* Largest activation is [rows, ff] (fc1 input is [rows, dim], fc2 input
+     * is [rows, ff]); one buffer serves every Linear in the stack. */
+    if (use_i8mma) {
+        size_t maxk = ff > dim ? ff : dim;
+        d_qi8 = (int8_t *)lcat_cuda_dev_alloc_bytes(rows * maxk);
+        d_xs = lcat_cuda_dev_alloc(rows);
+        if (!d_qi8 || !d_xs) {
+            failf(error, size, "whisper dev: i8mma scratch alloc failed: %s",
+                  lcat_cuda_last_error());
+            goto cleanup;
+        }
+    }
 
     d_x = lcat_cuda_dev_alloc(act);
     d_norm = lcat_cuda_dev_alloc(act);
@@ -685,13 +797,43 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
             int rok_;                                                           \
             snprintf(p_, sizeof(p_), "model.encoder.layers.%d.%s.weight",        \
                      layer, (suffix));                                          \
-            rok_ = whisper_dev_weight(h, p_, (int64_t)(kk), (int64_t)(nn),       \
-                                      (float **)&d_w, &d_b, error, size) &&      \
-                   lcat_cuda_dev_linear((xdev), (int64_t)rows, (int64_t)(kk),    \
-                                        (const float *)d_w, (int64_t)(nn),       \
-                                        d_b, (od));                              \
-            if (d_w) { lcat_cuda_dev_free((float *)d_w); d_w = NULL; }           \
-            if (d_b) { lcat_cuda_dev_free(d_b); d_b = NULL; }                    \
+            if (use_i8mma) {                                                    \
+                whisper_i8w iw_;                                                \
+                rok_ = whisper_dev_bias_for(h, p_, &d_b, error, size) &&         \
+                       whisper_dev_weight_i8(h, p_, (int64_t)(kk), (int64_t)(nn),\
+                                             &iw_, error, size);                 \
+                if (rok_) {                                                     \
+                    /* Quantised weight stays [n,k]; activation gets the       \
+                     * matching Hadamard rotation and the kernel folds in      \
+                     * both scales + bias.  No F32 weight ever hits the GPU. */  \
+                    rok_ = lcat_cuda_dev_rotquant((xdev), (int64_t)rows,          \
+                                                  (int64_t)(kk), d_qi8, d_xs) &&  \
+                           lcat_cuda_dev_gemm_i8_mma_fused(                      \
+                               d_qi8, (int64_t)rows, (int64_t)(kk), iw_.q,       \
+                               (int64_t)(nn), d_xs, iw_.sc, d_b, (od));          \
+                    if (iw_.q) lcat_cuda_dev_free((float *)iw_.q);               \
+                    if (iw_.sc) lcat_cuda_dev_free(iw_.sc);                      \
+                } else {                                                        \
+                    /* fp16 checkpoint (no ConvRot payload): use the F32 path. */\
+                    if (d_b) { lcat_cuda_dev_free(d_b); d_b = NULL; }            \
+                    error[0] = 0;                                               \
+                    rok_ = whisper_dev_weight(h, p_, (int64_t)(kk), (int64_t)(nn),\
+                                              (float **)&d_w, &d_b, error, size) &&\
+                           lcat_cuda_dev_linear(                                \
+                               (xdev), (int64_t)rows, (int64_t)(kk),            \
+                               (const float *)d_w, (int64_t)(nn), d_b, (od));    \
+                    if (d_w) { lcat_cuda_dev_free((float *)d_w); d_w = NULL; }   \
+                }                                                               \
+                if (d_b) { lcat_cuda_dev_free(d_b); d_b = NULL; }                \
+            } else {                                                            \
+                rok_ = whisper_dev_weight(h, p_, (int64_t)(kk), (int64_t)(nn),   \
+                                          (float **)&d_w, &d_b, error, size) &&  \
+                       lcat_cuda_dev_linear((xdev), (int64_t)rows, (int64_t)(kk),\
+                                            (const float *)d_w, (int64_t)(nn),   \
+                                            d_b, (od));                          \
+                if (d_w) { lcat_cuda_dev_free((float *)d_w); d_w = NULL; }       \
+                if (d_b) { lcat_cuda_dev_free(d_b); d_b = NULL; }                \
+            }                                                                   \
             if (!rok_) {                                                        \
                 failf(error, size, "layer %d %s: %s", layer, (suffix),           \
                       lcat_cuda_last_error());                                  \
@@ -768,6 +910,7 @@ static int whisper_layers_dev(const lcat_st_header *h, int layers,
                     "rest %6.1f\n", layer, tot, t_lin, t_attn, t_misc);
             t_lin = t_attn = t_misc = 0.0;
         }
+        whisper_mem_probe(0);
         continue;
 
 layer_cleanup:
@@ -828,6 +971,8 @@ layer_cleanup:
     ok = 1;
 
 cleanup:
+    lcat_cuda_dev_free((float *)d_qi8);
+    lcat_cuda_dev_free(d_xs);
     lcat_cuda_dev_free(d_x);
     lcat_cuda_dev_free(d_norm);
     lcat_cuda_dev_free(d_q);
@@ -838,6 +983,7 @@ cleanup:
     lcat_cuda_dev_free(d_a);
     lcat_cuda_dev_free(d_ffn);
     if (!ok) lcat_f32_free(out);
+    whisper_mem_report();
     return ok;
 }
 

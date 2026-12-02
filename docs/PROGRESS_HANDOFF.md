@@ -302,3 +302,41 @@ lcat_audio_test / lcat_j5_test
   15~18 ms，但需实测）；
 - 是否把 `LCAT_I8_FUSED` 转正为默认，必须等 I8 的精度方案解决后决定；
 - 端到端 `rep1/rep2`、PSNR/SSIM、峰值显存。
+
+---
+
+## 9. Whisper fp16 vs int8_convrot 专用 W8A8（已实现，组件级 A/B 完成）
+
+### 9.1 改动
+
+- `native/engine/lcat_whisper.c`：新增 `LCAT_WHISPER_I8MMA`（默认 0）控制的
+  int8_convrot 专用路径。`DEV_LIN` 在该路径下直接上传 `[n,k] int8 + [n] scale`，
+  不物化 F32 权重；激活由 `lcat_cuda_dev_rotquant()` 旋转并量化，
+  `lcat_cuda_dev_gemm_i8_mma_fused()` 在 MMA 写回时融合 `xs×ws+bias`。
+  fp16 checkpoint 没有 ConvRot payload，自动回退原 F32 路径。
+- `LCAT_WHISPER_MEMPROF=1`：在层边界与权重上传后采样 `cudaMemGetInfo`，输出
+  相对首次采样的峰值显存增量。
+- `native/tests/lcat_whisper_test.c`：新增 encode 同步计时、CUDA 显存前后值、
+  池化 scratch 统计，以及 `LCAT_WHISPER_TEST_DUMP` 全量输出导出。
+
+### 9.2 已做的组件级验证
+
+- 1 层：fp16 与 int8 dequant+F32 均 `ALL PASS`；W8A8 `SOME FAIL`
+  （`l0_out` max 2.6097e-02 / rms 2.3119e-03 / cos 0.999989017）。
+- 32 层热缓存：fp16 / dequant+F32 `ALL PASS`，final cos 0.999999711；
+  W8A8 `SOME FAIL`，final max 4.7735e+00 / rms 3.2036e-02 /
+  cos 0.999141109。
+- 直接导出对比 W8A8 vs dequant+F32：`x0` 逐位相同，`l0_out` max 2.6101e-02，
+  `final` max 4.7699e+00，与对 fp16 参考的误差一致 → 是量化激活的固有误差，
+  不是接线错误。
+- 显存峰值增量：fp16 / dequant+F32 均 150 MiB，W8A8 132 MiB（-18 MiB / -12%）。
+- 分层 GEMM 三次平均：fp16 390.5 ms、dequant+F32 375.3 ms、W8A8 339.2 ms；
+  W8A8 的 Linear 快 9.6–13.1%，但 32 层整链只快约 2–4%。
+- 首轮 6.8–6.9 s 是权重文件冷读，性能取热缓存 rep2/rep3。
+
+### 9.3 决策与未完成
+
+- W8A8 路径保持 opt-in，不作为默认；它验证了专用优化可行，但未过现有数值门禁。
+- 完整数据、表格与命令见 `docs/PERF_ALIGNMENT_PLAN.md` §54。
+- 端到端 `rep1/rep2`、PSNR/SSIM、空载 GPU A/B 仍待做；不要把本轮组件级数字
+  当成完整视频生成收益。

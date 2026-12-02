@@ -3978,3 +3978,122 @@ Linear，每个都「上传激活 → F32 SGEMM → 下载结果」。
 设备化的价值在长 prompt（seq=512 时乒乓是 2.8 GB）和更干净的代码结构；要真正
 把冷态压到 1.5 s，需要让 4.6 GB int8 权重常驻或缓存反量化结果，那是显存决策，
 不是代码搬运。（GPU 仍在共享，数字待空载复测。）
+
+## 54. Whisper fp16 vs int8_convrot：效果 / 显存 / 性能 A/B（组件级，非端到端）
+
+### 54.1 问题与路径定义
+
+用户要求比较：
+
+- `whisper_large_v3_encoder_fp16.safetensors`
+- `whisper_large_v3_encoder_int8_convrot.safetensors`
+
+并明确禁止把 int8_convrot 走成 ComfyUI 当前那种「GPU 反量化回 F32 + 普通
+`cublasSgemm`」的未优化方式。因此这里对比三条路径：
+
+| 编号 | checkpoint | 权重消费方式 | 开关 |
+|---|---|---|---|
+| A | fp16 | 无 ConvRot payload，.load_f32 后上传 F32 + `lcat_cuda_dev_linear` | `LCAT_WHISPER_I8MMA=0` |
+| B | int8_convrot | raw int8 上传 → GPU 上 `lcat_cuda_convrot_dequantize_f32_into` → F32 SGEMM（基线，仅作对照） | `LCAT_WHISPER_I8MMA=0 LCAT_WHISPER_WDEQ=1` |
+| C | int8_convrot | raw int8 + per-row scale **不反量化**；激活走 `lcat_cuda_dev_rotquant`；`lcat_cuda_dev_gemm_i8_mma_fused` 在 MMA 写回时融合 `xs×ws+bias` | `LCAT_WHISPER_I8MMA=1` |
+
+C 才是用户要求的 int8_convrot 专用优化路径；B 是被排除的对照基线。C 默认关闭，
+因为当前数值门禁未通过（见 54.4）。
+
+实现落点：`native/engine/lcat_whisper.c` 新增 `whisper_i8mma_enabled()`、
+`whisper_i8w`、`whisper_dev_weight_i8()`、`whisper_dev_bias_for()`；`DEV_LIN`
+宏在 W8A8 分支里直接上传 int8 权重和 scale，不再让 F32 权重进入 GPU。
+`LCAT_WHISPER_MEMPROF=1` 会在层边界和权重上传后采样显存峰值；
+`native/tests/lcat_whisper_test.c` 增加 encode 墙钟计时、CUDA 显存前后值和
+`LCAT_WHISPER_TEST_DUMP` 输出导出。
+
+### 54.2 测量条件
+
+- 机器 RTX 4090 24 GB；测试开始时另有 PID 70640 占用约 5.9 GB，随后释放。
+  这里的 `WHISPER_MEM` 用「进程内相对基线」统计，按进程隔离共享 GPU 影响。
+- `lcat_whisper_test`，`WHISPER_LAYERS=32`，输入为 `h7_ref/audio.bin`，
+  参考为 `h7_ref/x0.bin` / `l*.bin` / `final.bin`。
+- 首轮全部命中冷文件缓存，A/B/C 分别为 6907 / 6782 / 1196 ms；A/B 的
+  6.8–6.9 s 是权重文件冷读，不是算子差异。表中性能取热缓存 rep2/rep3。
+- 分层统计用 `LCAT_WHISPER_PROF=1`，该模式每层同步，只用于比较算子分项，
+  不代表最优端到端延迟。
+
+### 54.3 效果（32 层，热缓存）
+
+| 路径 | x0 | final | l31_out | 结论 |
+|---|---|---|---|---|
+| A fp16 | max 2.3003e-03, cos 0.999999998 | max 1.9896e-01, tol 2.7199e-01, rms 5.8760e-04, cos 0.999999711 | max 2.7911e-01, tol 1.3651e+00, rms 6.4141e-04, cos 0.999999992 | **ALL PASS** |
+| B int8 dequant+F32 | 与 A 完全相同 | 与 A 完全相同 | 与 A 完全相同 | **ALL PASS** |
+| C int8 W8A8 专用 | 与 A 完全相同 | max 4.7735e+00, tol 2.7199e-01, rms 3.2036e-02, cos 0.999141109 | max 4.9781e+00, tol 1.3651e+00, rms 3.0403e-02, cos 0.999982639 | **SOME FAIL** |
+
+1 层结论一致：A/B 的 `l0_out` max 1.9654e-03 / cos 0.999999996 OK；
+C 的 `l0_out` max 2.6097e-02 / rms 2.3119e-03 / cos 0.999989017 FAIL。
+
+为了排除「C 接线错误」的可能，用 `LCAT_WHISPER_TEST_DUMP` 导出 B 和 C 的
+全部层输出后直接相减：
+
+```text
+x0      max=0.000000e+00 rms=0.000000e+00 cos=1.000000000
+l0_out  max=2.610147e-02 rms=2.311044e-03 cos=0.999989024
+l31_out max=4.975311e+00 rms=3.032139e-02 cos=0.999982730
+final   max=4.769898e+00 rms=3.190181e-02 cos=0.999148316
+```
+
+C 与 B 的差异和 C 与 fp16 参考的差异几乎相同，说明误差来自**激活 int8 量化
+本身**（`rotquant` 逐行 scale），不是设备链、scale 或 Hadamard 方向接错。
+`rotquant` 的 1/16 归一化与 ConvRot 反量化权重一致（见 §39.2 / §39.3），
+这里不是那个已知坑的复现。
+
+### 54.4 显存
+
+`WHISPER_MEM peak_delta` 是从进入 `whisper_layers_dev()` 到峰值之间的设备
+显存增量；`cuda_used_delta` 是 encode 结束、设备 buffer 回到池后的净增量。
+
+| 路径 | 权重文件 | 峰值显存增量 | encode 后净增 | 说明 |
+|---|---:|---:|---:|---|
+| A fp16 | 646,390,100 B (~616 MiB) | 150 MiB | 164 MiB | load_f32 后按 F32 上传，逐层释放 |
+| B int8 dequant+F32 | 646,390,100 B (~616 MiB) | 150 MiB | 164 MiB | 上传 1 B/元素 int8，再在 GPU 物化 4 B/元素 F32 |
+| C int8 W8A8 | 646,390,100 B (~616 MiB) | **132 MiB** | **146 MiB** | 只上传 int8 + 每行 scale，无 F32 权重物化 |
+
+C 比 A/B 少约 **18 MiB 峰值（-12%）**。绝对值不大是因为 Whisper encoder 一次
+只保留一层权重，显存主要由常驻激活占据（1500×1280 / 1500×5120 的多个 F32
+buffer）；收益来自消掉逐层 F32 权重临时量。三个 checkpoint 文件大小相同，
+因此「模型文件大小」不能代表运行时显存。
+
+### 54.5 性能
+
+热缓存 32 层整体墙钟（含文件读取、mel 前端、attention、D2H）：
+
+| 路径 | encode_ms rep2 / rep3 | 备注 |
+|---|---:|---|
+| A fp16 | 1181.2 / 1170.4 | B 的对照 |
+| B int8 dequant+F32 | 1225.6 / 1197.9 | 与 A 基本持平，没有体现 int8 优势 |
+| C int8 W8A8 | 1196.2 / 1186.1 | 与 B 接近，I/O 与 attention 掩盖了 GEMM 收益 |
+
+拆开分层统计（3 次平均，单位 ms）：
+
+| 路径 | 32 层 total | Linear 合计 | Attention 合计 |
+|---|---:|---:|---:|
+| A fp16 | 1005.0 | 390.5 | 568.7 |
+| B int8 dequant+F32 | 983.7 | 375.3 | 567.0 |
+| C int8 W8A8 | 964.2 | **339.2** | 585.6 |
+
+C 的 Linear 比 B 快 **9.6%**（375.3 → 339.2），比 A 快 **13.1%**
+（390.5 → 339.2）；这是专用 int8 MMA + 融合 epilogue 带来的真实算子收益。
+但 attention 在 C 上多约 18.6 ms（可能是测量抖动或共享 GPU 干扰），
+把整体收益压到约 2–4%。因此结论是：**W8A8 路径确实加速了投影 GEMM，
+但在这个 32 层 Whisper encoder 里还不足以显著改变端到端耗时。**
+
+### 54.6 结论与决策
+
+1. **效果优先**：fp16 checkpoint 和 int8_convrot 的 dequant+F32 路径都通过现有
+   门禁，且数值一致；int8_convrot 专用 W8A8 路径未通过，主要失败在 `final`
+   （cos 0.999141 < 0.99999，max 4.77 > tol 0.27）。
+2. **显存**：专用 W8A8 峰值少 18 MiB（-12%），方向正确但幅度有限。
+3. **性能**：专用 W8A8 的 Linear 分项快 9.6–13.1%，整链只快 2–4%；
+   ComfyUI 当前 dequant+F32 路径在这台机器上相对 fp16 没有可测收益。
+4. **决策**：C 保持 opt-in（`LCAT_WHISPER_I8MMA=1`），不设为默认。它证明
+   int8_convrot 专用算子路径可用且有算子级收益，但在放宽 Whisper 数值门禁
+   或通过下游视频 PSNR/SSIM 证明可接受之前，不能替代 fp16 / dequant 路径。
+5. 本轮是组件级 A/B，不是完整视频生成性能测试；端到端 rep1/rep2、PSNR/SSIM
+   与空载 GPU 复测仍然待做。

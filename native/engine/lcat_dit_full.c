@@ -97,6 +97,7 @@ static double g_dit_rms_ms = 0.0;    /* q/k rmsnorm + RoPE */
 
 static int dit_dev_enabled(void);    /* defined below the weight-pool helpers */
 static int dit_i8_enabled(void);     /* M11h: W8A8 path, defined with the chains */
+static int dit_bf16_act_enabled(void); /* C-1: native BF16 backbone activations */
 static int dev_act_prep(const float *x, int64_t rows, int64_t k, void *scratch,
                         float *xs);
 static int dev_linear_prepped(void *scratch, int64_t rows, int64_t k,
@@ -288,26 +289,24 @@ static const char *const lcat_devw_names[LCAT_DIT_DEVW_COUNT] = {
 static size_t dit_act_peak_estimate(int64_t rows, int64_t cond_kv,
                                     int64_t ffn, int chunk) {
     if (rows <= 0) return 0;
-    const size_t D = LCAT_DIT_DIM, f32 = sizeof(float);
+    const size_t D = LCAT_DIT_DIM;
+    const int bf16 = dit_bf16_act_enabled();
+    const int i8 = dit_i8_enabled();
+    const size_t eb = bf16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t sc_b = bf16 ? (i8 ? 1u : 0u) : 2u;
     const int64_t blk = (chunk > 0 && chunk < rows) ? chunk : rows;
-    size_t self_ = (size_t)rows * D * f32 * 3            /* x, nm/att, q/o */
-                 + (size_t)(rows + cond_kv) * D * f32 * 2 /* kall,vall */
-                 + (size_t)rows * D * 2;                  /* bf16 scratch */
-    size_t ffnc = (size_t)rows * D * f32                 /* nm (+x when owned) */
-                + (size_t)blk * (size_t)ffn * f32 * 3     /* h1,h3,g */
-                + (size_t)blk * D * f32                   /* f */
-                + (size_t)blk * (size_t)ffn * 2;          /* bf16 scratch */
-    size_t cross = (size_t)rows * D * f32 * 3            /* x, fn/att, cq/qn/o */
-                 + (size_t)rows * D * 2;                 /* bf16/i8 scratch */
-    /* M2-2: the cond stream now runs on the device too, in its own workspace
-     * (x,nm,q,k,v,att) plus the per-forward RoPE table.  It runs before the
-     * self chain and releases its scratch, so it only matters when the cond
-     * stream is the biggest chain -- but leaving it out would over-state the
-     * free VRAM the residency budget may hand to I8 weights, and on segment 1
-     * (cond 7800) that is ~1 GB. */
-    size_t condc = (size_t)cond_kv * D * f32 * 6         /* workspace */
-                 + (size_t)cond_kv * LCAT_DIT_HEAD_DIM * f32 * 2 /* d_pe_cond */
-                 + (size_t)cond_kv * D * 2;              /* bf16 scratch */
+    size_t self_ = (size_t)rows * D * eb * 3            /* x, nm/att, q/o */
+                 + (size_t)(rows + cond_kv) * D * eb * 2 /* kall,vall */
+                 + (size_t)rows * D * sc_b;              /* scratch */
+    size_t ffnc = (size_t)rows * D * eb * 2             /* x + nm */
+                + (size_t)blk * (size_t)ffn * eb * 3     /* h1,h3,g */
+                + (size_t)blk * D * eb                   /* f */
+                + (size_t)blk * (size_t)ffn * sc_b;      /* scratch */
+    size_t cross = (size_t)rows * D * eb * 3            /* x, fn/att, cq/qn/o */
+                 + (size_t)rows * D * sc_b;              /* scratch */
+    size_t condc = (size_t)cond_kv * D * eb * 6         /* workspace */
+                 + (size_t)cond_kv * LCAT_DIT_HEAD_DIM * sizeof(float) * 2 /* d_pe_cond */
+                 + (size_t)cond_kv * D * sc_b;           /* scratch */
     size_t peak = self_ > ffnc ? self_ : ffnc;
     if (cross > peak) peak = cross;
     if (condc > peak) peak = condc;
@@ -680,7 +679,7 @@ static int dev_resident_init(const lcat_st_header *h, int num_layers,
              * ~3.6 GB below WDDM paging).  Override with LCAT_DIT_WRES_PCT. */
             uint64_t ceiling = 0;
             {
-                double frac = 0.85;
+                double frac = dit_bf16_act_enabled() ? 0.88 : 0.85;
                 const char *fe = getenv("LCAT_DIT_WRES_PCT");
                 if (fe && *fe) {
                     long v = strtol(fe, NULL, 10);
@@ -1574,7 +1573,166 @@ void lcat_dit_cache_free(lcat_dit_cond_cache *cache) {
 typedef struct {
     float *ptr;
     int keep;
+    int is_bf16;   /* C-1: 1 when ptr points to [rows, D] __nv_bfloat16 */
 } lcat_dev_act;
+
+static int dit_bf16_act_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_DIT_BF16_ACT");
+        const char *ae = getenv("LCAT_DIT_ATTN");
+        const char *ge = getenv("LCAT_DIT_GEMM");
+        if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) v = 0;
+        else if ((ae && (!strcmp(ae, "f32") || !strcmp(ae, "0"))) ||
+                 (ge && (!strcmp(ge, "f32") || !strcmp(ge, "0")))) v = 0;
+        else v = 1;
+    }
+    return v;
+}
+
+static uint16_t dit_f32_to_bf16_rn(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t bias = 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)((u + bias) >> 16);
+}
+
+static float dit_bf16_to_f32(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static int dev_upload_bf16_from_f32(void *d_bf16, const float *host_f32, size_t n) {
+    if (!d_bf16 || !host_f32 || !n) return 0;
+    if (n <= 65536u) {
+        uint16_t *tmp = (uint16_t *)malloc(n * sizeof(uint16_t));
+        if (!tmp) return 0;
+        for (size_t i = 0; i < n; ++i) tmp[i] = dit_f32_to_bf16_rn(host_f32[i]);
+        int ok = lcat_cuda_dev_upload_bytes(d_bf16, tmp, n * sizeof(uint16_t));
+        free(tmp);
+        return ok;
+    }
+    const size_t chunk = 4u * 1024u * 1024u; /* 16 MB F32 staging */
+    size_t stage_n = n < chunk ? n : chunk;
+    float *d_stage = lcat_cuda_dev_alloc(stage_n);
+    if (!d_stage) return 0;
+    int ok = 1;
+    uint16_t *dst = (uint16_t *)d_bf16;
+    for (size_t off = 0; off < n && ok; off += stage_n) {
+        size_t cnt = (n - off) < stage_n ? (n - off) : stage_n;
+        ok = lcat_cuda_dev_upload(d_stage, host_f32 + off, cnt) &&
+             lcat_cuda_dev_cast_bf16(dst + off, d_stage, cnt);
+    }
+    lcat_cuda_dev_free(d_stage);
+    return ok;
+}
+
+static int dev_download_f32_from_bf16(float *host_f32, const void *d_bf16, size_t n) {
+    if (!host_f32 || !d_bf16 || !n) return 0;
+    if (n <= 65536u) {
+        uint16_t *tmp = (uint16_t *)malloc(n * sizeof(uint16_t));
+        if (!tmp) return 0;
+        int ok = lcat_cuda_dev_download_bytes(tmp, d_bf16, n * sizeof(uint16_t));
+        if (ok) {
+            for (size_t i = 0; i < n; ++i) host_f32[i] = dit_bf16_to_f32(tmp[i]);
+        }
+        free(tmp);
+        return ok;
+    }
+    const size_t chunk = 4u * 1024u * 1024u; /* 16 MB F32 staging */
+    size_t stage_n = n < chunk ? n : chunk;
+    float *d_stage = lcat_cuda_dev_alloc(stage_n);
+    if (!d_stage) return 0;
+    int ok = 1;
+    const uint16_t *src = (const uint16_t *)d_bf16;
+    for (size_t off = 0; off < n && ok; off += stage_n) {
+        size_t cnt = (n - off) < stage_n ? (n - off) : stage_n;
+        ok = lcat_cuda_dev_widen_bf16(d_stage, src + off, cnt) &&
+             lcat_cuda_dev_download(host_f32 + off, d_stage, cnt);
+    }
+    lcat_cuda_dev_free(d_stage);
+    return ok;
+}
+
+static int dev_act_pull_to_host(float *host_dst, lcat_dev_act *act, size_t elems) {
+    if (!act || !act->ptr) return 1;
+    int ok = act->is_bf16
+        ? dev_download_f32_from_bf16(host_dst, act->ptr, elems)
+        : lcat_cuda_dev_download(host_dst, act->ptr, elems);
+    lcat_cuda_dev_free(act->ptr);
+    act->ptr = NULL;
+    act->is_bf16 = 0;
+    return ok;
+}
+
+static int dev_act_prep_bf16(const void *x_bf16, int64_t rows, int64_t k,
+                             void *scratch_i8, float *xs) {
+    if (dit_i8_enabled() && xs)
+        return lcat_cuda_dev_rotquant_bf16(x_bf16, rows, k, scratch_i8, xs);
+    return 1; /* already BF16: zero cast needed */
+}
+
+static int dev_linear_prepped_bf16(const void *a_src, int64_t rows, int64_t k,
+                                   void *w_bf16, const void *w_i8,
+                                   const float *w_scale, int64_t n,
+                                   const float *bias, float *xs,
+                                   void *out_bf16) {
+    if (w_i8 && w_scale && dit_i8_enabled()) {
+        static int fused = -1;
+        if (fused < 0) {
+            const char *e = getenv("LCAT_I8_FUSED");
+            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+        }
+        if (fused)
+            return lcat_cuda_dev_gemm_i8_mma_fused_bf16(
+                a_src, rows, k, w_i8, n, xs, w_scale, bias, out_bf16);
+        void *acc = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)n * sizeof(int32_t));
+        if (!acc) return 0;
+        int ok = lcat_cuda_dev_gemm_i8_mma(a_src, rows, k, w_i8, n, acc) &&
+                 lcat_cuda_dev_scale_i32_bf16(acc, xs, w_scale, bias, rows, n, out_bf16);
+        lcat_cuda_dev_free((float *)acc);
+        return ok;
+    }
+    return lcat_cuda_dev_gemm_bf16_out(a_src, rows, k, w_bf16, n, bias, out_bf16);
+}
+
+static int dev_linear_bf16(const void *x_bf16, int64_t rows, int64_t k,
+                           void *w_bf16, const void *w_i8,
+                           const float *w_scale, int64_t n,
+                           const float *bias, void *out_bf16,
+                           void *scratch_i8) {
+    if (w_i8 && w_scale && dit_i8_enabled()) {
+        float *axs = dev_xs(rows);
+        if (!axs) return 0;
+        return dev_act_prep_bf16(x_bf16, rows, k, scratch_i8, axs) &&
+               dev_linear_prepped_bf16(scratch_i8, rows, k, NULL, w_i8, w_scale,
+                                       n, bias, axs, out_bf16);
+    }
+    return lcat_cuda_dev_gemm_bf16_out(x_bf16, rows, k, w_bf16, n, bias, out_bf16);
+}
+
+static int lora_group2_bf16(const lcat_lora_ctx *lora, int layer,
+                            lcat_lora_module_id m0, lcat_lora_module_id m1,
+                            const void *x_bf16, int64_t rows,
+                            void *o0, void *o1, char *error, size_t size) {
+    if (!lora || lora->active < 0) return 1;
+    return lcat_lora_delta_dev_bf16_io(lora, layer, m0, x_bf16, rows, o0, error, size) &&
+           lcat_lora_delta_dev_bf16_io(lora, layer, m1, x_bf16, rows, o1, error, size);
+}
+
+static int lora_group3_bf16(const lcat_lora_ctx *lora, int layer,
+                            lcat_lora_module_id m0, lcat_lora_module_id m1,
+                            lcat_lora_module_id m2, const void *x_bf16,
+                            int64_t rows, void *o0, void *o1, void *o2,
+                            char *error, size_t size) {
+    if (!lora || lora->active < 0) return 1;
+    return lcat_lora_delta_dev_bf16_io(lora, layer, m0, x_bf16, rows, o0, error, size) &&
+           lcat_lora_delta_dev_bf16_io(lora, layer, m1, x_bf16, rows, o1, error, size) &&
+           lcat_lora_delta_dev_bf16_io(lora, layer, m2, x_bf16, rows, o2, error, size);
+}
 
 /* M8s: fused LayerNorm + adaLN + SwiGLU FFN, entirely device-resident.
  *
@@ -1587,6 +1745,138 @@ typedef struct {
  *
  * Numerically this is the same op sequence the device path already ran, only
  * without the host hop, so results stay bit-identical. */
+static int ffn_dev_run_normed_bf16(lcat_f32_tensor *x, lcat_dev_act *act,
+                                   const float *ln_gain, const float *ln_bias,
+                                   const float *ada_scale, const float *ada_shift,
+                                   const float *gate, int chunk,
+                                   const lcat_dev_weights *dw, int64_t ffn,
+                                   const lcat_lora_ctx *lora, int layer,
+                                   char *error, size_t size) {
+    const int64_t rows = x->shape[0];
+    if (rows <= 0) return 0;
+    const int64_t blk = chunk > 0 && chunk < rows ? chunk : rows;
+    const int use_i8_w13 = dit_i8_enabled() && dw->i8[8] && dw->sc[8] && dw->i8[10] && dw->sc[10];
+    const int use_i8_w2 = dit_i8_enabled() && dw->i8[9] && dw->sc[9];
+    const int has_lora = (!g_dit_nolora && lora && lora->active >= 0);
+    const int need_g16 = !use_i8_w2 || has_lora;
+    const int need_scratch = use_i8_w13 || use_i8_w2;
+
+    void *d_x = NULL, *d_nm = NULL, *d_h1 = NULL, *d_h3 = NULL, *d_g16 = NULL;
+    void *d_f = NULL, *d_scratch = NULL;
+    float *d_gate = NULL, *d_scale = NULL, *d_shift = NULL, *d_gain = NULL, *d_bias = NULL;
+    int ok = 0, own_x = 1, free_x = 1;
+
+    if (act && act->ptr && act->is_bf16) {
+        d_x = act->ptr; act->ptr = NULL; act->is_bf16 = 0; own_x = 0;
+    } else if (act && act->ptr) {
+        /* Defensive: convert incoming F32 handoff to BF16 once. */
+        d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * LCAT_DIT_DIM * 2);
+        if (!d_x || !lcat_cuda_dev_cast_bf16(d_x, act->ptr, (size_t)rows * LCAT_DIT_DIM)) {
+            lcat_cuda_dev_free(act->ptr); act->ptr = NULL;
+            failf(error, size, "ffn bf16: cast incoming x"); goto done;
+        }
+        lcat_cuda_dev_free(act->ptr); act->ptr = NULL; own_x = 0;
+    } else {
+        d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * LCAT_DIT_DIM * 2);
+    }
+    d_nm = lcat_cuda_dev_alloc_bytes((size_t)rows * LCAT_DIT_DIM * 2);
+    d_gate = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
+    d_scale = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
+    d_shift = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
+    d_h1 = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
+    d_h3 = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
+    if (need_g16) d_g16 = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn * 2);
+    d_f = lcat_cuda_dev_alloc_bytes((size_t)blk * LCAT_DIT_DIM * 2);
+    if (need_scratch) d_scratch = lcat_cuda_dev_alloc_bytes((size_t)blk * (size_t)ffn);
+    if (!d_x || !d_nm || !d_gate || !d_scale || !d_shift || !d_h1 || !d_h3 ||
+        !d_f || (need_g16 && !d_g16) || (need_scratch && !d_scratch)) {
+        failf(error, size, "ffn bf16: device OOM"); goto done;
+    }
+    if (ln_gain && ln_bias) {
+        d_gain = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
+        d_bias = lcat_cuda_dev_alloc((size_t)LCAT_DIT_DIM);
+        if (!d_gain || !d_bias) { failf(error, size, "ffn bf16: OOM norm"); goto done; }
+    }
+    if ((own_x && !dev_upload_bf16_from_f32(d_x, x->data, (size_t)rows * LCAT_DIT_DIM)) ||
+        !lcat_cuda_dev_upload(d_gate, gate, (size_t)LCAT_DIT_DIM) ||
+        !lcat_cuda_dev_upload(d_scale, ada_scale, (size_t)LCAT_DIT_DIM) ||
+        !lcat_cuda_dev_upload(d_shift, ada_shift, (size_t)LCAT_DIT_DIM) ||
+        (d_gain && !lcat_cuda_dev_upload(d_gain, ln_gain, (size_t)LCAT_DIT_DIM)) ||
+        (d_bias && !lcat_cuda_dev_upload(d_bias, ln_bias, (size_t)LCAT_DIT_DIM))) {
+        failf(error, size, "ffn bf16 upload: %s", lcat_cuda_last_error()); goto done;
+    }
+    if (!lcat_cuda_dev_layernorm_affine_bf16(d_x, d_gain, d_bias, d_scale, d_shift,
+                                             rows, LCAT_DIT_DIM, d_nm)) {
+        failf(error, size, "ffn bf16 norm: %s", lcat_cuda_last_error()); goto done;
+    }
+    for (int64_t start = 0; start < rows; start += blk) {
+        const int64_t count = rows - start < blk ? rows - start : blk;
+        const uint16_t *xs = (const uint16_t *)d_nm + start * LCAT_DIT_DIM;
+        uint16_t *ys = (uint16_t *)d_x + start * LCAT_DIT_DIM;
+        float *axs = use_i8_w13 || use_i8_w2 ? dev_xs(count) : NULL;
+        if ((use_i8_w13 || use_i8_w2) && !axs) {
+            failf(error, size, "ffn bf16: xs OOM"); goto done;
+        }
+        const void *a13 = use_i8_w13 ? d_scratch : (const void *)xs;
+        if ((use_i8_w13 && !lcat_cuda_dev_rotquant_bf16(xs, count, LCAT_DIT_DIM, d_scratch, axs)) ||
+            !dev_linear_prepped_bf16(a13, count, LCAT_DIT_DIM, dw->w1, dw->i8[8],
+                                     dw->sc[8], ffn, NULL, axs, d_h1) ||
+            !dev_linear_prepped_bf16(a13, count, LCAT_DIT_DIM, dw->w3, dw->i8[10],
+                                     dw->sc[10], ffn, NULL, axs, d_h3) ||
+            (has_lora && !lora_group2_bf16(lora, layer, LCAT_LORA_FFN_W1,
+                                           LCAT_LORA_FFN_W3, xs, count,
+                                           d_h1, d_h3, error, size))) {
+            failf(error, size, "ffn bf16 w13: %s", lcat_cuda_last_error()); goto done;
+        }
+        if (use_i8_w2) {
+            if (!lcat_cuda_dev_swiglu_rotquant_bf16(d_h1, d_h3, count, ffn,
+                                                    d_scratch, axs,
+                                                    has_lora ? d_g16 : NULL) ||
+                !dev_linear_prepped_bf16(d_scratch, count, ffn, NULL, dw->i8[9],
+                                         dw->sc[9], LCAT_DIT_DIM, NULL, axs, d_f) ||
+                (has_lora && !lcat_lora_delta_dev_bf16_io(lora, layer,
+                                                          LCAT_LORA_FFN_W2, d_g16,
+                                                          count, d_f, error, size))) {
+                failf(error, size, "ffn bf16 w2 i8: %s", lcat_cuda_last_error()); goto done;
+            }
+        } else {
+            if (!lcat_cuda_dev_silu_mul_bf16_io(d_h1, d_h3, count * ffn, d_g16) ||
+                !lcat_cuda_dev_gemm_bf16_out(d_g16, count, ffn, dw->w2,
+                                             LCAT_DIT_DIM, NULL, d_f) ||
+                (has_lora && !lcat_lora_delta_dev_bf16_io(lora, layer,
+                                                          LCAT_LORA_FFN_W2, d_g16,
+                                                          count, d_f, error, size))) {
+                failf(error, size, "ffn bf16 w2: %s", lcat_cuda_last_error()); goto done;
+            }
+        }
+        if (!lcat_cuda_dev_gated_residual_bf16(ys, d_f, d_gate,
+                                               count * LCAT_DIT_DIM, LCAT_DIT_DIM)) {
+            failf(error, size, "ffn bf16 gate: %s", lcat_cuda_last_error()); goto done;
+        }
+    }
+    if ((!(act && act->keep) || g_dit_fine) && !lcat_cuda_dev_sync()) {
+        failf(error, size, "ffn bf16 sync: %s", lcat_cuda_last_error()); goto done;
+    }
+    if (act && act->keep) {
+        act->ptr = (float *)d_x;
+        act->is_bf16 = 1;
+        free_x = 0;
+    } else if (!dev_download_f32_from_bf16(x->data, d_x, (size_t)rows * LCAT_DIT_DIM)) {
+        failf(error, size, "ffn bf16 download: %s", lcat_cuda_last_error()); goto done;
+    }
+    ok = 1;
+done:
+    if (free_x) lcat_cuda_dev_free((float *)d_x);
+    lcat_cuda_dev_free((float *)d_nm);
+    lcat_cuda_dev_free(d_gate); lcat_cuda_dev_free(d_scale);
+    lcat_cuda_dev_free(d_shift); lcat_cuda_dev_free(d_gain);
+    lcat_cuda_dev_free(d_bias);
+    lcat_cuda_dev_free((float *)d_h1); lcat_cuda_dev_free((float *)d_h3);
+    lcat_cuda_dev_free((float *)d_g16); lcat_cuda_dev_free((float *)d_f);
+    lcat_cuda_dev_free((float *)d_scratch);
+    return ok;
+}
+
 static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
                               const float *ln_gain, const float *ln_bias,
                               const float *ada_scale, const float *ada_shift,
@@ -1594,6 +1884,10 @@ static int ffn_dev_run_normed(lcat_f32_tensor *x, lcat_dev_act *act,
                               const lcat_dev_weights *dw, int64_t ffn,
                               const lcat_lora_ctx *lora, int layer,
                               char *error, size_t size) {
+    if (dit_bf16_act_enabled())
+        return ffn_dev_run_normed_bf16(x, act, ln_gain, ln_bias, ada_scale,
+                                       ada_shift, gate, chunk, dw, ffn, lora,
+                                       layer, error, size);
     const int64_t rows = x->shape[0];
     if (rows <= 0) return 0;
     const int64_t blk = chunk > 0 && chunk < rows ? chunk : rows;
@@ -1830,6 +2124,155 @@ static int dev_linear_prepped(void *scratch, int64_t rows, int64_t k,
  * 511 MB activations crossing PCIe twice each at 31k tokens.  The attention
  * here already runs the F32 kernel, so no tensor-core variant is needed and
  * the whole chain can stay resident.  Returns 0 so the caller can fall back. */
+static int cross_attn_bf16_dev(lcat_f32_tensor *x_noise,
+                               const lcat_f32_tensor *context,
+                               const void *d_ctx_shared_bf16,
+                               const lcat_f32_tensor *n3g, const lcat_f32_tensor *n3b,
+                               const lcat_f32_tensor *cqw, const lcat_f32_tensor *cqb,
+                               const lcat_f32_tensor *ckw, const lcat_f32_tensor *ckb,
+                               const lcat_f32_tensor *cvw, const lcat_f32_tensor *cvb,
+                               const lcat_f32_tensor *cow, const lcat_f32_tensor *cob,
+                               const lcat_f32_tensor *cqn, const lcat_f32_tensor *ckn,
+                               const lcat_lora_ctx *lora, int layer,
+                               const lcat_dev_weights *devw, lcat_dev_act *act,
+                               char *error, size_t size) {
+    const int64_t rows = x_noise->shape[0], ctx = context->shape[0];
+    const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    if (rows <= 0 || ctx <= 0 || HD != 128) return 0;
+
+    void *d_x = NULL, *d_fn = NULL, *d_cq = NULL, *d_ctx_own = NULL;
+    const void *d_ctx = NULL;
+    void *d_ck = NULL, *d_cv = NULL, *scratch = NULL;
+    float *d_n3g = NULL, *d_n3b = NULL, *d_qnw = NULL, *d_knw = NULL;
+    void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
+    const void *wq8 = NULL, *wk8 = NULL, *wv8 = NULL, *wo8 = NULL;
+    const float *sq8 = NULL, *sk8 = NULL, *sv8 = NULL, *so8 = NULL;
+    int ok = 0, own_x = 1, free_x = 1;
+    const int use_i8 = dit_i8_enabled();
+
+    if (act && act->ptr && act->is_bf16) {
+        d_x = act->ptr; act->ptr = NULL; act->is_bf16 = 0; own_x = 0;
+    } else if (act && act->ptr) {
+        d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+        if (!d_x || !lcat_cuda_dev_cast_bf16(d_x, act->ptr, (size_t)rows * D)) {
+            lcat_cuda_dev_free(act->ptr); act->ptr = NULL;
+            failf(error, size, "cross bf16: cast x"); goto done;
+        }
+        lcat_cuda_dev_free(act->ptr); act->ptr = NULL; own_x = 0;
+    } else {
+        d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    }
+    /* Non-overlapping BF16 aliases: d_qn=d_cq, d_att=d_fn, d_o=d_cq, d_kn=d_ck. */
+    d_fn = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    d_cq = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    void *d_qn = d_cq, *d_att = d_fn, *d_o = d_cq;
+    if (d_ctx_shared_bf16) { d_ctx = d_ctx_shared_bf16; }
+    else { d_ctx_own = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2); d_ctx = d_ctx_own; }
+    d_ck = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2);
+    d_cv = lcat_cuda_dev_alloc_bytes((size_t)ctx * D * 2);
+    d_n3g = lcat_cuda_dev_alloc((size_t)D);
+    d_n3b = lcat_cuda_dev_alloc((size_t)D);
+    d_qnw = lcat_cuda_dev_alloc((size_t)HD);
+    d_knw = lcat_cuda_dev_alloc((size_t)HD);
+    if (use_i8) {
+        int64_t sr = rows > ctx ? rows : ctx;
+        scratch = lcat_cuda_dev_alloc_bytes((size_t)sr * (size_t)D);
+    }
+    if (!d_x || !d_fn || !d_cq || !d_ctx || !d_ck || !d_cv ||
+        !d_n3g || !d_n3b || !d_qnw || !d_knw || (use_i8 && !scratch)) {
+        failf(error, size, "cross bf16: device OOM"); goto done;
+    }
+    if (devw) {
+        wq = devw->cq; wk = devw->ck; wv = devw->cv; wo = devw->co;
+        wq8 = devw->i8[4]; wk8 = devw->i8[5]; wv8 = devw->i8[6]; wo8 = devw->i8[7];
+        sq8 = devw->sc[4]; sk8 = devw->sc[5]; sv8 = devw->sc[6]; so8 = devw->sc[7];
+    } else {
+        wq = lcat_cuda_dev_weight_bf16(cqw->data, cqw->shape[0], cqw->shape[1]);
+        wk = lcat_cuda_dev_weight_bf16(ckw->data, ckw->shape[0], ckw->shape[1]);
+        wv = lcat_cuda_dev_weight_bf16(cvw->data, cvw->shape[0], cvw->shape[1]);
+        wo = lcat_cuda_dev_weight_bf16(cow->data, cow->shape[0], cow->shape[1]);
+    }
+    if (!(wq || wq8) || !(wk || wk8) || !(wv || wv8) || !(wo || wo8)) {
+        failf(error, size, "cross bf16: weight upload failed"); goto done;
+    }
+    if ((own_x && !dev_upload_bf16_from_f32(d_x, x_noise->data, (size_t)rows * D)) ||
+        (d_ctx_own && !dev_upload_bf16_from_f32(d_ctx_own, context->data, (size_t)ctx * D)) ||
+        !lcat_cuda_dev_upload(d_n3g, n3g->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_n3b, n3b->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_qnw, cqn->data, (size_t)HD) ||
+        !lcat_cuda_dev_upload(d_knw, ckn->data, (size_t)HD)) {
+        failf(error, size, "cross bf16 upload: %s", lcat_cuda_last_error()); goto done;
+    }
+    {
+        float *d_cqb = lcat_cuda_dev_alloc((size_t)D);
+        float *d_ckb = lcat_cuda_dev_alloc((size_t)D);
+        float *d_cvb = lcat_cuda_dev_alloc((size_t)D);
+        float *d_cob = lcat_cuda_dev_alloc((size_t)D);
+        int bias_ok = d_cqb && d_ckb && d_cvb && d_cob &&
+                      lcat_cuda_dev_upload(d_cqb, cqb->data, (size_t)D) &&
+                      lcat_cuda_dev_upload(d_ckb, ckb->data, (size_t)D) &&
+                      lcat_cuda_dev_upload(d_cvb, cvb->data, (size_t)D) &&
+                      lcat_cuda_dev_upload(d_cob, cob->data, (size_t)D);
+        if (!bias_ok) {
+            failf(error, size, "cross bf16: bias upload failed");
+            lcat_cuda_dev_free(d_cqb); lcat_cuda_dev_free(d_ckb);
+            lcat_cuda_dev_free(d_cvb); lcat_cuda_dev_free(d_cob);
+            goto done;
+        }
+        float *cxs = use_i8 ? dev_xs(ctx) : NULL;
+        ok = lcat_cuda_dev_layernorm_bf16(d_x, d_n3g, d_n3b, rows, D, d_fn) &&
+             dev_linear_bf16(d_fn, rows, D, wq, wq8, sq8, D, d_cqb, d_cq, scratch);
+        if (ok) {
+            if (use_i8 && wk8 && sk8 && wv8 && sv8) {
+                ok = cxs != NULL &&
+                     lcat_cuda_dev_rotquant_bf16(d_ctx, ctx, D, scratch, cxs) &&
+                     dev_linear_prepped_bf16(scratch, ctx, D, NULL, wk8, sk8, D, d_ckb, cxs, d_ck) &&
+                     dev_linear_prepped_bf16(scratch, ctx, D, NULL, wv8, sv8, D, d_cvb, cxs, d_cv);
+            } else {
+                ok = dev_linear_bf16(d_ctx, ctx, D, wk, wk8, sk8, D, d_ckb, d_ck, scratch) &&
+                     dev_linear_bf16(d_ctx, ctx, D, wv, wv8, sv8, D, d_cvb, d_cv, scratch);
+            }
+        }
+        if (ok && lora && lora->active >= 0) {
+            ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_CROSS_ATTN_Q,
+                                             d_fn, rows, d_cq, error, size) &&
+                 lora_group2_bf16(lora, layer, LCAT_LORA_CROSS_ATTN_K,
+                                  LCAT_LORA_CROSS_ATTN_V, d_ctx, ctx,
+                                  d_ck, d_cv, error, size);
+        }
+        if (ok) {
+            ok = lcat_cuda_dev_rmsnorm_bf16(d_cq, d_qnw, rows * H, HD, d_qn) &&
+                 lcat_cuda_dev_rmsnorm_bf16(d_ck, d_knw, ctx * H, HD, d_ck) &&
+                 lcat_cuda_attention_tc_bf16_dev(d_qn, d_ck, d_cv, rows, ctx, H, HD, 0, d_att) &&
+                 dev_linear_bf16(d_att, rows, D, wo, wo8, so8, D, d_cob, d_o, scratch) &&
+                 lcat_cuda_dev_add_bf16(d_x, d_o, rows * D) &&
+                 ((act && act->keep && !g_dit_fine) ? 1 : lcat_cuda_dev_sync());
+        }
+        if (ok && act && act->keep) {
+            act->ptr = (float *)d_x;
+            act->is_bf16 = 1;
+            free_x = 0;
+        } else if (ok) {
+            ok = dev_download_f32_from_bf16(x_noise->data, d_x, (size_t)rows * D);
+        }
+        if (!ok) failf(error, size, "cross bf16 compute: %s", lcat_cuda_last_error());
+        lcat_cuda_dev_free(d_cqb); lcat_cuda_dev_free(d_ckb);
+        lcat_cuda_dev_free(d_cvb); lcat_cuda_dev_free(d_cob);
+    }
+done:
+    if (free_x) lcat_cuda_dev_free((float *)d_x);
+    lcat_cuda_dev_free((float *)d_fn); lcat_cuda_dev_free((float *)d_cq);
+    lcat_cuda_dev_free((float *)d_ctx_own); lcat_cuda_dev_free((float *)d_ck);
+    lcat_cuda_dev_free((float *)d_cv); lcat_cuda_dev_free(d_n3g);
+    lcat_cuda_dev_free(d_n3b); lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
+    lcat_cuda_dev_free((float *)scratch);
+    if (!devw) {
+        lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
+        lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    }
+    return ok;
+}
+
 static int cross_attn_dev(lcat_f32_tensor *x_noise,
                           const lcat_f32_tensor *context,
                           const float *d_ctx_shared,
@@ -1842,6 +2285,11 @@ static int cross_attn_dev(lcat_f32_tensor *x_noise,
                           const lcat_lora_ctx *lora, int layer,
                           const lcat_dev_weights *devw, lcat_dev_act *act,
                           char *error, size_t size) {
+    if (dit_bf16_act_enabled())
+        return cross_attn_bf16_dev(x_noise, context, (const void *)d_ctx_shared,
+                                   n3g, n3b, cqw, cqb, ckw, ckb, cvw, cvb,
+                                   cow, cob, cqn, ckn, lora, layer, devw, act,
+                                   error, size);
     const int64_t rows = x_noise->shape[0], ctx = context->shape[0];
     const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
     if (rows <= 0 || ctx <= 0 || HD > 128) return 0;
@@ -2016,6 +2464,161 @@ done:
  *
  * Returns 0 (with the pool untouched) when the device weights or the RoPE
  * table are unavailable, so the caller can fall back to the host path. */
+static int cond_attn_bf16_dev(lcat_f32_tensor *x_cond, int cond_len,
+                              const float *d_pe_cond, int ref_len,
+                              lcat_dev_act *act,
+                              const lcat_f32_tensor *qb, const lcat_f32_tensor *kb,
+                              const lcat_f32_tensor *vb, const lcat_f32_tensor *ob,
+                              const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
+                              float *const *m_cond,
+                              const lcat_lora_ctx *lora, int layer,
+                              const lcat_dev_weights *devw,
+                              lcat_dit_cond_cache *cache,
+                              lcat_f32_tensor *kc_out, lcat_f32_tensor *vc_out,
+                              char *error, size_t size) {
+    const int64_t rows = cond_len, D = LCAT_DIT_DIM;
+    const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    if (rows <= 0 || x_cond->shape[0] != rows || HD != 128) return 0;
+    if (!d_pe_cond || !devw || !(devw->sq || devw->i8[0]) ||
+        !(devw->sk || devw->i8[1]) || !(devw->sv || devw->i8[2]) ||
+        !(devw->so || devw->i8[3]))
+        return 0;
+    if ((!cache && (!kc_out || !vc_out)) ||
+        !qb || !kb || !vb || !ob || !qn || !kn) return 0;
+
+    const int use_i8 = dit_i8_enabled();
+    void *d_x = NULL;
+    int own_x = 1, free_x = 1;
+    if (act && act->ptr && act->is_bf16) {
+        d_x = act->ptr; act->ptr = NULL; act->is_bf16 = 0; own_x = 0;
+    } else if (act && act->ptr) {
+        d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+        if (!d_x || !lcat_cuda_dev_cast_bf16(d_x, act->ptr, (size_t)rows * D)) {
+            lcat_cuda_dev_free(act->ptr); act->ptr = NULL;
+            failf(error, size, "cond bf16: cast x"); return 0;
+        }
+        lcat_cuda_dev_free(act->ptr); act->ptr = NULL; own_x = 0;
+    } else {
+        d_x = lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    }
+    uint16_t *ws = (uint16_t *)lcat_cuda_dev_alloc_bytes((size_t)rows * D * 5 * 2);
+    void *scratch = use_i8 ? lcat_cuda_dev_alloc_bytes((size_t)rows * D) : NULL;
+    float *d_qb = lcat_cuda_dev_alloc((size_t)D);
+    float *d_kb = lcat_cuda_dev_alloc((size_t)D);
+    float *d_vb = lcat_cuda_dev_alloc((size_t)D);
+    float *d_ob = lcat_cuda_dev_alloc((size_t)D);
+    float *d_qnw = lcat_cuda_dev_alloc((size_t)HD);
+    float *d_knw = lcat_cuda_dev_alloc((size_t)HD);
+    float *d_m0 = lcat_cuda_dev_alloc((size_t)D);
+    float *d_m1 = lcat_cuda_dev_alloc((size_t)D);
+    float *d_gate = lcat_cuda_dev_alloc((size_t)D);
+    int ok = 0;
+
+    if (!d_x || !ws || (use_i8 && !scratch) || !d_qb || !d_kb || !d_vb || !d_ob ||
+        !d_qnw || !d_knw || !d_m0 || !d_m1 || !d_gate) {
+        failf(error, size, "cond bf16: device OOM"); goto done;
+    }
+    {
+        uint16_t *d_nm = ws;
+        uint16_t *d_q = ws + (size_t)rows * D;
+        uint16_t *d_k = ws + (size_t)rows * D * 2;
+        uint16_t *d_v = ws + (size_t)rows * D * 3;
+        uint16_t *d_att = ws + (size_t)rows * D * 4;
+        if ((own_x && !dev_upload_bf16_from_f32(d_x, x_cond->data, (size_t)rows * D)) ||
+            !lcat_cuda_dev_upload(d_m0, m_cond[0], (size_t)D) ||
+            !lcat_cuda_dev_upload(d_m1, m_cond[1], (size_t)D) ||
+            !lcat_cuda_dev_upload(d_gate, m_cond[2], (size_t)D) ||
+            !lcat_cuda_dev_upload(d_qb, qb->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_kb, kb->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_vb, vb->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_ob, ob->data, (size_t)D) ||
+            !lcat_cuda_dev_upload(d_qnw, qn->data, (size_t)HD) ||
+            !lcat_cuda_dev_upload(d_knw, kn->data, (size_t)HD)) {
+            failf(error, size, "cond bf16 upload: %s", lcat_cuda_last_error()); goto done;
+        }
+        float *axs = use_i8 ? dev_xs(rows) : NULL;
+        const void *aqkv = use_i8 ? scratch : (const void *)d_nm;
+        ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm) &&
+             (!use_i8 || (axs && lcat_cuda_dev_rotquant_bf16(d_nm, rows, D, scratch, axs))) &&
+             dev_linear_prepped_bf16(aqkv, rows, D, devw->sq, devw->i8[0], devw->sc[0], D, d_qb, axs, d_q) &&
+             dev_linear_prepped_bf16(aqkv, rows, D, devw->sk, devw->i8[1], devw->sc[1], D, d_kb, axs, d_k) &&
+             dev_linear_prepped_bf16(aqkv, rows, D, devw->sv, devw->i8[2], devw->sc[2], D, d_vb, axs, d_v);
+        if (ok && lora && lora->active >= 0) {
+            ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                                  LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
+                                  d_nm, rows, d_q, d_k, d_v, error, size);
+        }
+        if (ok)
+            ok = lcat_cuda_dev_rmsnorm_bf16(d_q, d_qnw, rows * H, HD, d_q) &&
+                 lcat_cuda_dev_rmsnorm_bf16(d_k, d_knw, rows * H, HD, d_k) &&
+                 lcat_cuda_dev_apply_rope_heads_bf16(d_q, d_k, d_pe_cond,
+                                                     d_pe_cond + rows * LCAT_DIT_HEAD_DIM,
+                                                     rows, D, LCAT_DIT_HEAD_DIM, 1, 1);
+        if (!ok) { failf(error, size, "cond bf16 qkv: %s", lcat_cuda_last_error()); goto done; }
+        {
+            const int64_t segs_a[2] = {0, ref_len};
+            const int64_t segs_b[2] = {ref_len, cond_len};
+            for (int s = 0; s < 2 && ok; ++s) {
+                const int64_t a = segs_a[s], b = segs_b[s];
+                if (b <= a) continue;
+                ok = lcat_cuda_attention_tc_bf16_dev(d_q + a * D, d_k + a * D,
+                                                     d_v + a * D, b - a, b - a,
+                                                     H, HD, 0, d_att + a * D);
+            }
+        }
+        if (!ok) { failf(error, size, "cond bf16 attn: %s", lcat_cuda_last_error()); goto done; }
+        ok = dev_linear_bf16(d_att, rows, D, devw->so, devw->i8[3], devw->sc[3], D, d_ob, d_nm, scratch);
+        if (ok && lora && lora->active >= 0)
+            ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_SELF_ATTN_O,
+                                             d_att, rows, d_nm, error, size);
+        if (!ok) { failf(error, size, "cond bf16 oproj: %s", lcat_cuda_last_error()); goto done; }
+        ok = lcat_cuda_dev_gated_residual_bf16(d_x, d_nm, d_gate, rows * D, D) &&
+             lcat_cuda_dev_sync();
+        if (!ok) { failf(error, size, "cond bf16 residual: %s", lcat_cuda_last_error()); goto done; }
+        {
+            lcat_f32_tensor kh = {0}, vh = {0};
+            kh.ndim = vh.ndim = 3;
+            kh.shape[0] = vh.shape[0] = rows;
+            kh.shape[1] = vh.shape[1] = H;
+            kh.shape[2] = vh.shape[2] = HD;
+            kh.data = (float *)malloc((size_t)rows * D * sizeof(float));
+            vh.data = (float *)malloc((size_t)rows * D * sizeof(float));
+            if (!kh.data || !vh.data ||
+                (!(act && act->keep) &&
+                 !dev_download_f32_from_bf16(x_cond->data, d_x, (size_t)rows * D)) ||
+                !dev_download_f32_from_bf16(kh.data, d_k, (size_t)rows * D) ||
+                !dev_download_f32_from_bf16(vh.data, d_v, (size_t)rows * D)) {
+                free(kh.data); free(vh.data);
+                failf(error, size, "cond bf16 download: %s", lcat_cuda_last_error());
+                goto done;
+            }
+            if (cache) {
+                if (!lcat_dit_cache_put(cache, layer, &kh, &vh)) {
+                    free(kh.data); free(vh.data);
+                    failf(error, size, "cond bf16: cond_cache store failed");
+                    goto done;
+                }
+                free(kh.data); free(vh.data);
+            } else {
+                *kc_out = kh;
+                *vc_out = vh;
+            }
+        }
+        if (act && act->keep) { act->ptr = (float *)d_x; act->is_bf16 = 1; free_x = 0; }
+        ok = 1;
+    }
+done:
+    if (free_x) lcat_cuda_dev_free((float *)d_x);
+    lcat_cuda_dev_free((float *)ws);
+    lcat_cuda_dev_free((float *)scratch);
+    lcat_cuda_dev_free(d_qb); lcat_cuda_dev_free(d_kb);
+    lcat_cuda_dev_free(d_vb); lcat_cuda_dev_free(d_ob);
+    lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
+    lcat_cuda_dev_free(d_m0); lcat_cuda_dev_free(d_m1);
+    lcat_cuda_dev_free(d_gate);
+    return ok;
+}
+
 static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
                          const float *d_pe_cond, int ref_len,
                          lcat_dev_act *act,
@@ -2026,7 +2629,12 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
                          const lcat_lora_ctx *lora, int layer,
                          const lcat_dev_weights *devw,
                          lcat_dit_cond_cache *cache,
+                         lcat_f32_tensor *kc_out, lcat_f32_tensor *vc_out,
                          char *error, size_t size) {
+    if (dit_bf16_act_enabled())
+        return cond_attn_bf16_dev(x_cond, cond_len, d_pe_cond, ref_len, act,
+                                  qb, kb, vb, ob, qn, kn, m_cond, lora, layer,
+                                  devw, cache, kc_out, vc_out, error, size);
     const int64_t rows = cond_len, D = LCAT_DIT_DIM;
     const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
     if (rows <= 0 || x_cond->shape[0] != rows || HD > 128) return 0;
@@ -2036,7 +2644,8 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
         !(devw->sk || devw->i8[1]) || !(devw->sv || devw->i8[2]) ||
         !(devw->so || devw->i8[3]))
         return 0;
-    if (!cache || !qb || !kb || !vb || !ob || !qn || !kn) return 0;
+    if ((!cache && (!kc_out || !vc_out)) ||
+        !qb || !kb || !vb || !ob || !qn || !kn) return 0;
 
     /* x | nm(+o) | q | k | v | att
      * M8z: d_x is no longer part of this workspace.  The cond activation is
@@ -2144,13 +2753,18 @@ static int cond_attn_dev(lcat_f32_tensor *x_cond, int cond_len,
                 failf(error, size, "cond dev download: %s", lcat_cuda_last_error());
                 goto done;
             }
-            /* cache_put takes ownership (and clears) kh/vh in F32 mode */
-            if (!lcat_dit_cache_put(cache, layer, &kh, &vh)) {
+            if (cache) {
+                /* cache_put takes ownership (and clears) kh/vh in F32 mode */
+                if (!lcat_dit_cache_put(cache, layer, &kh, &vh)) {
+                    free(kh.data); free(vh.data);
+                    failf(error, size, "cond dev: cond_cache store failed");
+                    goto done;
+                }
                 free(kh.data); free(vh.data);
-                failf(error, size, "cond dev: cond_cache store failed");
-                goto done;
+            } else {
+                *kc_out = kh;
+                *vc_out = vh;
             }
-            free(kh.data); free(vh.data);
         }
         if (act && act->keep) { act->ptr = d_x; free_x = 0; }
         ok = 1;
@@ -2174,6 +2788,233 @@ done:
  * still shuttling 511 MB activations across PCIe once per op; the attention
  * itself runs the same bf16 tensor-core core, now with device operands.
  * Returns 0 so the caller can fall back to the host path. */
+static int self_attn_bf16_dev(lcat_f32_tensor *x_noise, int noise_len,
+                              lcat_dev_act *act,
+                              float *const *m_noise,
+                              const lcat_f32_tensor *qw, const lcat_f32_tensor *qb,
+                              const lcat_f32_tensor *kw, const lcat_f32_tensor *kb,
+                              const lcat_f32_tensor *vw, const lcat_f32_tensor *vb,
+                              const lcat_f32_tensor *ow, const lcat_f32_tensor *ob,
+                              const lcat_f32_tensor *qn, const lcat_f32_tensor *kn,
+                              const float *d_pe_noise,
+                              const lcat_f32_tensor *kc, const lcat_f32_tensor *vc,
+                              const uint16_t *kc_bf, const uint16_t *vc_bf,
+                              int cond_kv_in,
+                              int ref_len, int ref_mask_a, int ref_mask_b,
+                              const float *speaker_masks, int mask_speakers,
+                              int frame_tokens, lcat_f32_tensor *attn_map_out,
+                              const lcat_sol_attn_options *sol, float sigma,
+                              const lcat_lora_ctx *lora, int layer,
+                              const lcat_dev_weights *devw,
+                              char *error, size_t size) {
+    const int64_t rows = noise_len, D = LCAT_DIT_DIM;
+    const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    const int64_t cond_kv = (kc_bf && vc_bf && cond_kv_in > 0) ? cond_kv_in
+                          : (kc && kc->data) ? kc->shape[0] : 0;
+    const int64_t total_kv = rows + cond_kv;
+    if (rows <= 0 || x_noise->shape[0] != rows || HD != 128) return 0;
+
+    const int use_i8 = dit_i8_enabled();
+    uint16_t *d_x = NULL, *d_nm = NULL, *d_q = NULL;
+    uint16_t *d_kall = NULL, *d_vall = NULL;
+    uint16_t *d_att = NULL, *d_o = NULL, *d_k = NULL, *d_v = NULL;
+    float *d_gate = NULL, *d_qb = NULL, *d_kb = NULL, *d_vb = NULL, *d_ob = NULL;
+    float *d_qnw = NULL, *d_knw = NULL, *d_m0 = NULL, *d_m1 = NULL;
+    void *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL;
+    const void *wq8 = NULL, *wk8 = NULL, *wv8 = NULL, *wo8 = NULL;
+    const float *sq8 = NULL, *sk8 = NULL, *sv8 = NULL, *so8 = NULL;
+    void *scratch = NULL;
+    int ok = 0, own_x = 1, free_x = 1;
+    double t_proj0 = g_dit_fine ? dit_now_ms() : 0.0;
+
+    if (act && act->ptr && act->is_bf16) {
+        d_x = (uint16_t *)act->ptr; act->ptr = NULL; act->is_bf16 = 0; own_x = 0;
+    } else if (act && act->ptr) {
+        d_x = (uint16_t *)lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+        if (!d_x || !lcat_cuda_dev_cast_bf16(d_x, act->ptr, (size_t)rows * D)) {
+            lcat_cuda_dev_free(act->ptr); act->ptr = NULL;
+            failf(error, size, "self bf16: cast x"); goto done;
+        }
+        lcat_cuda_dev_free(act->ptr); act->ptr = NULL; own_x = 0;
+    } else {
+        d_x = (uint16_t *)lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    }
+    d_nm = (uint16_t *)lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    d_q = (uint16_t *)lcat_cuda_dev_alloc_bytes((size_t)rows * D * 2);
+    d_kall = (uint16_t *)lcat_cuda_dev_alloc_bytes((size_t)total_kv * D * 2);
+    d_vall = (uint16_t *)lcat_cuda_dev_alloc_bytes((size_t)total_kv * D * 2);
+    d_att = d_nm;
+    d_o = d_q;
+    if (d_kall) d_k = d_kall + cond_kv * D;
+    if (d_vall) d_v = d_vall + cond_kv * D;
+    d_gate = lcat_cuda_dev_alloc((size_t)D);
+    d_qb = lcat_cuda_dev_alloc((size_t)D);
+    d_kb = lcat_cuda_dev_alloc((size_t)D);
+    d_vb = lcat_cuda_dev_alloc((size_t)D);
+    d_ob = lcat_cuda_dev_alloc((size_t)D);
+    d_qnw = lcat_cuda_dev_alloc((size_t)HD);
+    d_knw = lcat_cuda_dev_alloc((size_t)HD);
+    d_m0 = lcat_cuda_dev_alloc((size_t)D);
+    d_m1 = lcat_cuda_dev_alloc((size_t)D);
+    if (use_i8) scratch = lcat_cuda_dev_alloc_bytes((size_t)rows * D);
+    if (!d_x || !d_nm || !d_q || !d_k || !d_v || !d_kall || !d_vall ||
+        !d_gate || !d_qb || !d_kb || !d_vb || !d_ob || !d_qnw || !d_knw ||
+        !d_m0 || !d_m1 || (use_i8 && !scratch)) {
+        failf(error, size, "self bf16: device OOM"); goto done;
+    }
+    if (devw) {
+        wq = devw->sq; wk = devw->sk; wv = devw->sv; wo = devw->so;
+        wq8 = devw->i8[0]; wk8 = devw->i8[1]; wv8 = devw->i8[2]; wo8 = devw->i8[3];
+        sq8 = devw->sc[0]; sk8 = devw->sc[1]; sv8 = devw->sc[2]; so8 = devw->sc[3];
+    } else {
+        wq = lcat_cuda_dev_weight_bf16(qw->data, qw->shape[0], qw->shape[1]);
+        wk = lcat_cuda_dev_weight_bf16(kw->data, kw->shape[0], kw->shape[1]);
+        wv = lcat_cuda_dev_weight_bf16(vw->data, vw->shape[0], vw->shape[1]);
+        wo = lcat_cuda_dev_weight_bf16(ow->data, ow->shape[0], ow->shape[1]);
+    }
+    if (!(wq || wq8) || !(wk || wk8) || !(wv || wv8) || !(wo || wo8)) {
+        failf(error, size, "self bf16: weight upload failed"); goto done;
+    }
+    if (!d_pe_noise) {
+        failf(error, size, "self bf16: no device RoPE table"); goto done;
+    }
+    const float *d_cos = d_pe_noise;
+    const float *d_sin = d_pe_noise + rows * LCAT_DIT_HEAD_DIM;
+    if ((own_x && !dev_upload_bf16_from_f32(d_x, x_noise->data, (size_t)rows * D)) ||
+        !lcat_cuda_dev_upload(d_gate, m_noise[2], (size_t)D) ||
+        !lcat_cuda_dev_upload(d_m0, m_noise[0], (size_t)D) ||
+        !lcat_cuda_dev_upload(d_m1, m_noise[1], (size_t)D) ||
+        !lcat_cuda_dev_upload(d_qb, qb->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_kb, kb->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_vb, vb->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_ob, ob->data, (size_t)D) ||
+        !lcat_cuda_dev_upload(d_qnw, qn->data, (size_t)HD) ||
+        !lcat_cuda_dev_upload(d_knw, kn->data, (size_t)HD)) {
+        failf(error, size, "self bf16 upload: %s", lcat_cuda_last_error()); goto done;
+    }
+    float *axs = use_i8 ? dev_xs(rows) : NULL;
+    if (use_i8 && !axs) { failf(error, size, "self bf16: scale buffer"); goto done; }
+    const void *aqkv = use_i8 ? scratch : (const void *)d_nm;
+    ok = lcat_cuda_dev_layernorm_affine_bf16(d_x, NULL, NULL, d_m1, d_m0, rows, D, d_nm) &&
+         (!use_i8 || lcat_cuda_dev_rotquant_bf16(d_nm, rows, D, scratch, axs)) &&
+         dev_linear_prepped_bf16(aqkv, rows, D, wq, wq8, sq8, D, d_qb, axs, d_q) &&
+         dev_linear_prepped_bf16(aqkv, rows, D, wk, wk8, sk8, D, d_kb, axs, d_k) &&
+         dev_linear_prepped_bf16(aqkv, rows, D, wv, wv8, sv8, D, d_vb, axs, d_v);
+    if (g_dit_fine) {
+        lcat_cuda_dev_sync();
+        g_dit_qkv_ms += dit_now_ms() - t_proj0;
+        t_proj0 = dit_now_ms();
+    }
+    if (ok && lora && lora->active >= 0) {
+        ok = lora_group3_bf16(lora, layer, LCAT_LORA_SELF_ATTN_Q,
+                              LCAT_LORA_SELF_ATTN_K, LCAT_LORA_SELF_ATTN_V,
+                              d_nm, rows, d_q, d_k, d_v, error, size);
+    }
+    if (ok)
+        ok = lcat_cuda_dev_rmsnorm_bf16(d_q, d_qnw, rows * H, HD, d_q) &&
+             lcat_cuda_dev_rmsnorm_bf16(d_k, d_knw, rows * H, HD, d_k) &&
+             lcat_cuda_dev_apply_rope_heads_bf16(d_q, d_k, d_cos, d_sin, rows, D,
+                                                 LCAT_DIT_HEAD_DIM, 1, 1);
+    if (g_dit_fine) {
+        lcat_cuda_dev_sync();
+        g_dit_rms_ms += dit_now_ms() - t_proj0;
+        t_proj0 = dit_now_ms();
+    }
+    if (!ok) { failf(error, size, "self bf16 qkv: %s", lcat_cuda_last_error()); goto done; }
+    if (cond_kv > 0) {
+        if (kc_bf && vc_bf) {
+            /* C-1: zero-copy direct H2D straight into BF16 d_kall/d_vall! */
+            const size_t bytes = (size_t)cond_kv * D * sizeof(uint16_t);
+            ok = lcat_cuda_dev_upload_bytes(d_kall, kc_bf, bytes) &&
+                 lcat_cuda_dev_upload_bytes(d_vall, vc_bf, bytes);
+        } else {
+            ok = dev_upload_bf16_from_f32(d_kall, kc->data, (size_t)cond_kv * D) &&
+                 dev_upload_bf16_from_f32(d_vall, vc->data, (size_t)cond_kv * D);
+        }
+    }
+    if (!ok) { failf(error, size, "self bf16 kv: %s", lcat_cuda_last_error()); goto done; }
+    if (speaker_masks && mask_speakers > 0 && frame_tokens > 0 &&
+        frame_tokens <= total_kv && attn_map_out) {
+        if (!lcat_cuda_attention_speaker_map_bf16_dev(
+                d_q, d_kall, speaker_masks, rows, frame_tokens, H, HD,
+                mask_speakers, attn_map_out)) {
+            failf(error, size, "self bf16 speaker_map: %s", lcat_cuda_last_error());
+            goto done;
+        }
+        dump_dit("speaker_attn_map", attn_map_out);
+    }
+    if (ref_mask_a >= 0 && ref_mask_b > ref_mask_a && ref_mask_b <= rows) {
+        struct { int64_t qa, qb, ka, kb; } parts[3] = {
+            {0, ref_mask_a, 0, total_kv},
+            {ref_mask_a, ref_mask_b, ref_len, total_kv},
+            {ref_mask_b, rows, 0, total_kv}
+        };
+        for (int p = 0; p < 3 && ok; ++p) {
+            int64_t qa = parts[p].qa, qb = parts[p].qb;
+            int64_t ka = parts[p].ka, kb = parts[p].kb;
+            if (qb <= qa) continue;
+            ok = lcat_cuda_attention_tc_bf16_dev(d_q + qa * D,
+                                                 d_kall + ka * D,
+                                                 d_vall + ka * D,
+                                                 qb - qa, kb - ka, H, HD, 0,
+                                                 d_att + qa * D);
+        }
+        if (!ok) { failf(error, size, "self bf16 refmask: %s", lcat_cuda_last_error()); goto done; }
+    } else if (lcat_sol_attn_should_use(sol, layer, sigma, (int)total_kv)) {
+        lcat_sol_attn_options sopt = *sol;
+        const int sink1 = (int)((cond_kv + LCAT_SOL_BLOCK - 1) / LCAT_SOL_BLOCK);
+        sopt.sink_block0 = 0;
+        sopt.sink_block1 = sink1;
+        ok = lcat_cuda_sol_attn_bf16_dev(d_q, d_kall, d_vall, (int)total_kv, (int)H,
+                                         sopt.tau, sopt.token_aug, sopt.sink_block0,
+                                         sopt.sink_block1, sopt.sink_q0, sopt.sink_q1,
+                                         (int)cond_kv, d_att);
+        if (!ok) { failf(error, size, "self bf16 sol: %s", lcat_cuda_last_error()); goto done; }
+    } else {
+        ok = lcat_cuda_attention_tc_bf16_dev(d_q, d_kall, d_vall, rows, total_kv,
+                                             H, HD, 0, d_att);
+    }
+    if (g_dit_fine) {
+        lcat_cuda_dev_sync();
+        g_dit_attn_ms += dit_now_ms() - t_proj0;
+        t_proj0 = dit_now_ms();
+    }
+    ok = ok && dev_linear_bf16(d_att, rows, D, wo, wo8, so8, D, d_ob, d_o, scratch);
+    if (g_dit_fine) {
+        lcat_cuda_dev_sync();
+        g_dit_proj_ms += dit_now_ms() - t_proj0;
+    }
+    if (ok && lora && lora->active >= 0)
+        ok = lcat_lora_delta_dev_bf16_io(lora, layer, LCAT_LORA_SELF_ATTN_O,
+                                         d_att, rows, d_o, error, size);
+    if (ok) {
+        ok = lcat_cuda_dev_gated_residual_bf16(d_x, d_o, d_gate, rows * D, D) &&
+             ((act && act->keep && !g_dit_fine) ? 1 : lcat_cuda_dev_sync());
+        if (ok && act && act->keep) {
+            act->ptr = (float *)d_x;
+            act->is_bf16 = 1;
+            free_x = 0;
+        } else if (ok) {
+            ok = dev_download_f32_from_bf16(x_noise->data, d_x, (size_t)rows * D);
+        }
+    }
+    if (!ok) failf(error, size, "self bf16 attn: %s", lcat_cuda_last_error());
+done:
+    if (free_x) lcat_cuda_dev_free((float *)d_x);
+    lcat_cuda_dev_free((float *)d_nm); lcat_cuda_dev_free((float *)d_q);
+    lcat_cuda_dev_free((float *)d_kall); lcat_cuda_dev_free((float *)d_vall);
+    lcat_cuda_dev_free(d_gate);
+    lcat_cuda_dev_free(d_qb); lcat_cuda_dev_free(d_kb); lcat_cuda_dev_free(d_vb);
+    lcat_cuda_dev_free(d_ob); lcat_cuda_dev_free(d_qnw); lcat_cuda_dev_free(d_knw);
+    lcat_cuda_dev_free(d_m0); lcat_cuda_dev_free(d_m1);
+    lcat_cuda_dev_free((float *)scratch);
+    if (!devw) {
+        lcat_cuda_dev_free((float *)wq); lcat_cuda_dev_free((float *)wk);
+        lcat_cuda_dev_free((float *)wv); lcat_cuda_dev_free((float *)wo);
+    }
+    return ok;
+}
+
 static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                          lcat_dev_act *act,
                          float *const *m_noise,
@@ -2193,6 +3034,14 @@ static int self_attn_dev(lcat_f32_tensor *x_noise, int noise_len,
                          const lcat_lora_ctx *lora, int layer,
                          const lcat_dev_weights *devw,
                          char *error, size_t size) {
+    if (dit_bf16_act_enabled())
+        return self_attn_bf16_dev(x_noise, noise_len, act, m_noise,
+                                  qw, qb, kw, kb, vw, vb, ow, ob, qn, kn,
+                                  d_pe_noise, kc, vc, kc_bf, vc_bf, cond_kv_in,
+                                  ref_len, ref_mask_a, ref_mask_b,
+                                  speaker_masks, mask_speakers, frame_tokens,
+                                  attn_map_out, sol, sigma, lora, layer, devw,
+                                  error, size);
     const int64_t rows = noise_len, D = LCAT_DIT_DIM;
     const int64_t H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
     const int64_t cond_kv = (kc_bf && vc_bf && cond_kv_in > 0) ? cond_kv_in
@@ -2719,7 +3568,7 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         cond_dev_enabled_v = !(ce && (!strcmp(ce, "0") || !strcmp(ce, "off")));
     }
     int cond_dev_ok = cond_dev_enabled_v && dit_dev_enabled() && devw_ok &&
-                      cache && d_pe_cond && cond_len > 0 &&
+                      d_pe_cond && cond_len > 0 &&
                       !getenv("LCAT_DIT_DUMP");
     int need_host_self = !devw_ok ||
                          (cond_len > 0 && !cache_hit && !cond_dev_ok);
@@ -2755,19 +3604,17 @@ static int block_two_stream(const lcat_st_header *h, int layer,
         int cond_dev_done = cond_dev_ok &&
             cond_attn_dev(x_cond, cond_len, d_pe_cond, ref_len, cond_act,
                           &qb, &kb, &vb, &ob, &qn, &kn, m_cond,
-                          dev_lora, layer, &devw, cache, error, size);
+                          dev_lora, layer, &devw, cache,
+                          &kc_local, &vc_local, error, size);
         if (cond_dev_done) {
             if (g_dit_fine) g_dit_cond_ms += dit_now_ms() - t_cond0;
             goto cond_stream_done;
         }
         /* M8z: a failed device chain may still hold the handed-off cond
          * activation; pull it back so the host fallback below sees it. */
-        if (cond_act && cond_act->ptr) {
-            lcat_cuda_dev_download(x_cond->data, cond_act->ptr,
-                                   (size_t)cond_len * LCAT_DIT_DIM);
-            lcat_cuda_dev_free(cond_act->ptr);
-            cond_act->ptr = NULL;
-        }
+        if (cond_act && cond_act->ptr)
+            dev_act_pull_to_host(x_cond->data, cond_act,
+                                 (size_t)cond_len * LCAT_DIT_DIM);
         CALL(lcat_cuda_layernorm_f32(x_cond, NULL, NULL, LCAT_DIT_EPS, &normed), "norm1 cond");
         dump_dit("c_norm", &normed);
         CALL(lcat_cuda_affine_f32(&normed, m_cond[1], m_cond[0], &ada), "adaLN cond");
@@ -2876,12 +3723,9 @@ cond_stream_done:
             dump_dit("noise_after_attn", x_noise);
             goto self_done;
         }
-        if (act->ptr) {
-            lcat_cuda_dev_download(x_noise->data, act->ptr,
-                                   (size_t)noise_len * LCAT_DIT_DIM);
-            lcat_cuda_dev_free(act->ptr);
-            act->ptr = NULL;
-        }
+        if (act->ptr)
+            dev_act_pull_to_host(x_noise->data, act,
+                                 (size_t)noise_len * LCAT_DIT_DIM);
         if (devw_ok) {
             /* M8j: device weights are authoritative (their host F32 twins were
              * skipped); a device failure cannot fall back.  LCAT_DIT_WDEQ=0
@@ -3092,12 +3936,9 @@ self_done:
         }
         /* The chain that consumed the resident activation is gone: pull it back
          * before the host fallback reads x_noise, and release the buffer. */
-        if (act->ptr) {
-            lcat_cuda_dev_download(x_noise->data, act->ptr,
-                                   (size_t)noise_len * LCAT_DIT_DIM);
-            lcat_cuda_dev_free(act->ptr);
-            act->ptr = NULL;
-        }
+        if (act->ptr)
+            dev_act_pull_to_host(x_noise->data, act,
+                                 (size_t)noise_len * LCAT_DIT_DIM);
         if (devw_ok) {
             failf(error, size, "L%d cross dev failed with device weights: %s",
                   layer, lcat_cuda_last_error());
@@ -3185,12 +4026,20 @@ cross_done:
                         }
                         free(q_pos); free(k_pos);
                     }
-                    if (pos_ok)
-                        audio_done = lcat_dit_audio_block_dev(
-                            h, layer, &aw, act->ptr, (int)noise_len, frames,
-                            frame_tokens, d_audio, d_audio_null, ntok,
-                            audio_strength, d_e, d_qpos, d_kpos,
-                            error, size);
+                    if (pos_ok) {
+                        if (act->is_bf16)
+                            audio_done = lcat_dit_audio_block_bf16_dev(
+                                h, layer, &aw, (void *)act->ptr, (int)noise_len,
+                                frames, frame_tokens, d_audio, d_audio_null,
+                                ntok, audio_strength, d_e, d_qpos, d_kpos,
+                                error, size);
+                        else
+                            audio_done = lcat_dit_audio_block_dev(
+                                h, layer, &aw, act->ptr, (int)noise_len, frames,
+                                frame_tokens, d_audio, d_audio_null, ntok,
+                                audio_strength, d_e, d_qpos, d_kpos,
+                                error, size);
+                    }
                     lcat_cuda_dev_free(d_qpos);
                     lcat_cuda_dev_free(d_kpos);
                     lcat_cuda_dev_free(d_e_own);
@@ -3278,12 +4127,12 @@ cross_done:
         if (g_dit_fine) g_dit_ffn_ms += dit_now_ms() - ffn0;
         /* A failed device chain may still hold the resident activation; pull it
          * back so the host fallback below sees the right x_noise. */
-        if (act->ptr) {
-            lcat_cuda_dev_download(x_noise->data, act->ptr,
-                                   (size_t)noise_len * LCAT_DIT_DIM);
-            lcat_cuda_dev_free(act->ptr);
-            act->ptr = NULL;
-        }
+        if (act->ptr)
+            dev_act_pull_to_host(x_noise->data, act,
+                                 (size_t)noise_len * LCAT_DIT_DIM);
+        if (cond_len > 0 && cond_act && cond_act->ptr)
+            dev_act_pull_to_host(x_cond->data, cond_act,
+                                 (size_t)cond_len * LCAT_DIT_DIM);
         if (devw_ok) {
             failf(error, size, "L%d ffn dev failed with device weights: %s",
                   layer, lcat_cuda_last_error());
@@ -3588,10 +4437,12 @@ int lcat_dit_forward(const char *model_path,
         size_t act_peak = dit_act_peak_estimate(noise_len, cond_len,
                                                 LCAT_DIT_FFN, ffn_chunk);
         if (act_peak) {
-            /* +2.2 GB (BF16) / +3.2 GB (I8 + 1.1 GB GPU-cached BF16 LoRA):
-             * covers SOL/FA2 scratch, weight staging slots, and LoRA cache
-             * outside the activation peak estimate. */
-            const uint64_t extra_mb = dit_i8_enabled() ? 3200ULL : 2200ULL;
+            /* C-1: BF16 activations cut per-layer working set in half while
+             * keeping contiguous packed asc->k/v (818 MB at 49920 tokens) for
+             * peak FA2/SOL L2 locality. */
+            const uint64_t extra_mb = dit_bf16_act_enabled()
+                ? (dit_i8_enabled() ? 2600ULL : 1800ULL)
+                : (dit_i8_enabled() ? 3200ULL : 2200ULL);
             g_dit_res_margin = act_peak + extra_mb * 1024ULL * 1024ULL;
             lcat_cuda_pool_enter_sampling(act_peak);
         }
@@ -3964,10 +4815,18 @@ int lcat_dit_forward(const char *model_path,
     /* Upload constant text embeddings and noise time embedding ONCE per forward. */
     if (dit_dev_enabled() && t2.data && t2.shape[0] > 0) {
         size_t t2n = (size_t)t2.shape[0] * (size_t)LCAT_DIT_DIM;
-        d_t2_buf = lcat_cuda_dev_alloc(t2n);
-        if (d_t2_buf && !lcat_cuda_dev_upload(d_t2_buf, t2.data, t2n)) {
-            lcat_cuda_dev_free(d_t2_buf);
-            d_t2_buf = NULL;
+        if (dit_bf16_act_enabled()) {
+            d_t2_buf = (float *)lcat_cuda_dev_alloc_bytes(t2n * 2);
+            if (d_t2_buf && !dev_upload_bf16_from_f32(d_t2_buf, t2.data, t2n)) {
+                lcat_cuda_dev_free(d_t2_buf);
+                d_t2_buf = NULL;
+            }
+        } else {
+            d_t2_buf = lcat_cuda_dev_alloc(t2n);
+            if (d_t2_buf && !lcat_cuda_dev_upload(d_t2_buf, t2.data, t2n)) {
+                lcat_cuda_dev_free(d_t2_buf);
+                d_t2_buf = NULL;
+            }
         }
         d_e_noise_buf = lcat_cuda_dev_alloc((size_t)LCAT_DIT_ADALN);
         if (d_e_noise_buf && !lcat_cuda_dev_upload(d_e_noise_buf, e_noise, (size_t)LCAT_DIT_ADALN)) {

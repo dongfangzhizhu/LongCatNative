@@ -779,9 +779,8 @@ static int audio_chunk_dev(const float *d_q, const float *d_af, int nframes,
         return 0;
     }
     /* modulated_norm(a, norm1, scale, shift): LayerNorm without affine. */
-    if (!lcat_cuda_dev_layernorm(s->proj, NULL, NULL, q_rows, D, d_out) ||
-        !lcat_cuda_dev_affine(d_out, a_scale, a_shift, q_rows * D, D,
-                              d_out)) {
+    if (!lcat_cuda_dev_layernorm_affine(s->proj, NULL, NULL, a_scale, a_shift,
+                                        q_rows, D, d_out)) {
         failf(error, error_size, "audio_block_dev: modulation: %s",
               lcat_cuda_last_error());
         return 0;
@@ -960,6 +959,297 @@ int lcat_dit_audio_block_dev(const lcat_st_header *h, int layer,
             } else if (!lcat_cuda_dev_gated_residual(xf, s->y, a_gate,
                                                      q_rows * D, D)) {
                 failf(error, error_size, "audio_block_dev: frames %d..%d gate: %s",
+                      f0, f0 + nf, lcat_cuda_last_error());
+                goto done;
+            }
+        }
+        ok = 1;
+    }
+done:
+    lcat_f32_free(&pqn); lcat_f32_free(&pkn);
+    lcat_f32_free(&pnxg); lcat_f32_free(&pnxb);
+    lcat_f32_free(&pqb); lcat_f32_free(&pkvb);
+    lcat_f32_free(&ppb); lcat_f32_free(&pmb);
+    return ok;
+}
+
+/* C-1: BF16-in / BF16-out linear helper for audio block. */
+static int ads_linear_bf16(const void *x_bf16, int64_t rows, int64_t k,
+                           const void *w_bf16, const void *w_i8,
+                           const float *w_s, int64_t n, const float *bias,
+                           void *out_bf16, char *error, size_t error_size) {
+    audio_dev_scratch *s = &g_ads;
+    if (!w_i8 || !w_s) {
+        return lcat_cuda_dev_gemm_bf16_out(x_bf16, rows, k, w_bf16, n, bias,
+                                           out_bf16);
+    }
+    if (!ads_reserve((void **)&s->xs, &s->xs_cap, (size_t)rows * sizeof(float),
+                     "int8 scales", error, error_size))
+        return 0;
+    if (!lcat_cuda_dev_rotquant_bf16(x_bf16, rows, k, s->xcast, s->xs))
+        return 0;
+    static int fused = -1;
+    if (fused < 0) {
+        const char *e = getenv("LCAT_I8_FUSED");
+        fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+    }
+    if (fused)
+        return lcat_cuda_dev_gemm_i8_mma_fused_bf16(
+            s->xcast, rows, k, w_i8, n, s->xs, w_s, bias, out_bf16);
+    /* Unfused path: temporary i32 accumulator sized to rows*n*4 bytes. */
+    void *acc = lcat_cuda_dev_alloc_bytes((size_t)rows * (size_t)n * sizeof(int32_t));
+    if (!acc) return 0;
+    int ok = lcat_cuda_dev_gemm_i8_mma(s->xcast, rows, k, w_i8, n, acc) &&
+             lcat_cuda_dev_scale_i32_bf16(acc, s->xs, w_s, bias, rows, n, out_bf16);
+    lcat_cuda_dev_free((float *)acc);
+    return ok;
+}
+
+static int audio_chunk_bf16_dev(const void *d_q_bf16, const float *d_af,
+                                int nframes, int hw, int tokens,
+                                const lcat_dit_audio_dev_w *w,
+                                const float *pkn, const float *pkvb,
+                                const float *ppb, const float *d_kpos,
+                                const float *a_scale, const float *a_shift,
+                                void *d_out_bf16, char *error,
+                                size_t error_size) {
+    audio_dev_scratch *s = &g_ads;
+    const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    const int64_t q_rows = (int64_t)nframes * (int64_t)hw;
+    const int64_t k_rows = (int64_t)nframes * (int64_t)tokens;
+    /* Cast tiny [k_rows, 768] F32 audio tokens -> BF16 (or rotquant directly). */
+    if (w->kv_w8 && w->kv_s) {
+        if (!ads_reserve((void **)&s->xs, &s->xs_cap,
+                         (size_t)k_rows * sizeof(float), "audio kv xs",
+                         error, error_size) ||
+            !lcat_cuda_dev_rotquant(d_af, k_rows, AUDIO_DIM, s->xcast, s->xs)) {
+            failf(error, error_size, "audio_block_bf16: kv rotquant: %s",
+                  lcat_cuda_last_error());
+            return 0;
+        }
+        static int fused = -1;
+        if (fused < 0) {
+            const char *e = getenv("LCAT_I8_FUSED");
+            fused = (e && (e[0] == '1' || !strcmp(e, "on")));
+        }
+        int kv_ok = 0;
+        if (fused) {
+            kv_ok = lcat_cuda_dev_gemm_i8_mma_fused_bf16(
+                s->xcast, k_rows, AUDIO_DIM, w->kv_w8, 2 * D, s->xs, w->kv_s,
+                pkvb, s->kv);
+        } else {
+            void *acc = lcat_cuda_dev_alloc_bytes((size_t)k_rows * (size_t)(2 * D) * sizeof(int32_t));
+            kv_ok = acc &&
+                    lcat_cuda_dev_gemm_i8_mma(s->xcast, k_rows, AUDIO_DIM,
+                                              w->kv_w8, 2 * D, acc) &&
+                    lcat_cuda_dev_scale_i32_bf16(acc, s->xs, w->kv_s, pkvb,
+                                                 k_rows, 2 * D, s->kv);
+            lcat_cuda_dev_free((float *)acc);
+        }
+        if (!kv_ok) {
+            failf(error, error_size, "audio_block_bf16: kv i8: %s",
+                  lcat_cuda_last_error());
+            return 0;
+        }
+    } else {
+        if (!lcat_cuda_dev_cast_bf16(s->xcast, d_af,
+                                     (size_t)k_rows * (size_t)AUDIO_DIM) ||
+            !lcat_cuda_dev_gemm_bf16_out(s->xcast, k_rows, AUDIO_DIM,
+                                         w->kv_w, 2 * D, pkvb, s->kv)) {
+            failf(error, error_size, "audio_block_bf16: kv: %s",
+                  lcat_cuda_last_error());
+            return 0;
+        }
+    }
+    if (!lcat_cuda_dev_split_kv_bf16(s->kv, s->k, s->v, k_rows, D) ||
+        !lcat_cuda_dev_rmsnorm_bf16(s->k, pkn, k_rows * H, HD, s->k)) {
+        failf(error, error_size, "audio_block_bf16: k split/norm: %s",
+              lcat_cuda_last_error());
+        return 0;
+    }
+    if (d_kpos && !lcat_cuda_dev_rope_1d_batched_bf16(s->k, d_kpos, nframes,
+                                                      tokens, (int)H, (int)HD)) {
+        failf(error, error_size, "audio_block_bf16: k rope: %s",
+              lcat_cuda_last_error());
+        return 0;
+    }
+    if (!lcat_cuda_attention_tc_batched_bf16_dev(d_q_bf16, s->k, s->v, nframes,
+                                                 hw, tokens, H, HD, 0, s->att)) {
+        failf(error, error_size, "audio_block_bf16: attention: %s",
+              lcat_cuda_last_error());
+        return 0;
+    }
+    if (!ads_linear_bf16(s->att, q_rows, D, w->proj_w, w->proj_w8, w->proj_s,
+                         D, ppb, s->proj, error, error_size)) {
+        failf(error, error_size, "audio_block_bf16: proj: %s",
+              lcat_cuda_last_error());
+        return 0;
+    }
+    if (!lcat_cuda_dev_layernorm_affine_bf16(s->proj, NULL, NULL, a_scale,
+                                             a_shift, q_rows, D, d_out_bf16)) {
+        failf(error, error_size, "audio_block_bf16: modulation: %s",
+              lcat_cuda_last_error());
+        return 0;
+    }
+    return 1;
+}
+
+int lcat_dit_audio_block_bf16_dev(const lcat_st_header *h, int layer,
+                                  const lcat_dit_audio_dev_w *w,
+                                  void *d_x_bf16, int noise_len, int frames,
+                                  int hw, const float *d_audio,
+                                  const float *d_audio_null, int tokens,
+                                  float strength, const float *d_e512,
+                                  const float *d_qpos, const float *d_kpos,
+                                  char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!h || !d_x_bf16 || !w ||
+        !(w->q_w || w->q_w8) || !(w->kv_w || w->kv_w8) ||
+        !(w->proj_w || w->proj_w8) || !(w->mod_w || w->mod_w8) ||
+        !d_audio || !d_e512 || frames <= 0 || hw <= 0 || tokens <= 0 ||
+        noise_len != frames * hw) {
+        failf(error, error_size, "audio_block_bf16: bad arguments");
+        return 0;
+    }
+    const int64_t D = LCAT_DIT_DIM, H = LCAT_DIT_HEADS, HD = LCAT_DIT_HEAD_DIM;
+    int chunk_frames = 8192 / hw;
+    if (chunk_frames < 1) chunk_frames = 1;
+    if (chunk_frames > frames) chunk_frames = frames;
+    const size_t chunk_q_rows = (size_t)chunk_frames * (size_t)hw;
+    const size_t chunk_k_rows = (size_t)chunk_frames * (size_t)tokens;
+    const size_t row_bytes = chunk_q_rows * (size_t)D * sizeof(uint16_t);
+    const size_t xcast_q = chunk_q_rows * (size_t)D; /* i8 bytes */
+    const size_t xcast_k = chunk_k_rows * (size_t)AUDIO_DIM * sizeof(uint16_t);
+    const size_t xcast_bytes = xcast_q > xcast_k ? xcast_q : xcast_k;
+    const size_t kv_bytes = chunk_k_rows * (size_t)2 * D * sizeof(uint16_t);
+    const size_t k_bytes = chunk_k_rows * (size_t)D * sizeof(uint16_t);
+    audio_dev_scratch *s = &g_ads;
+
+    if (!ads_reserve((void **)&s->xn, &s->xn_cap, row_bytes, "xn",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->q, &s->q_cap, row_bytes, "q",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->kv, &s->kv_cap, kv_bytes, "kv",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->k, &s->k_cap, k_bytes, "k",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->v, &s->v_cap, k_bytes, "v",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->att, &s->att_cap, row_bytes, "att",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->proj, &s->proj_cap, row_bytes, "proj",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->y, &s->y_cap, row_bytes, "y",
+                     error, error_size) ||
+        (d_audio_null && !ads_reserve((void **)&s->yn, &s->yn_cap, row_bytes, "yn",
+                                      error, error_size)) ||
+        !ads_reserve((void **)&s->xcast, &s->xcast_cap, xcast_bytes, "gemm lhs",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->es, &s->es_cap,
+                     (size_t)LCAT_DIT_ADALN * sizeof(float), "e512",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->mod, &s->mod_cap,
+                     (size_t)3 * D * sizeof(float), "modulation",
+                     error, error_size) ||
+        !ads_reserve((void **)&s->par, &s->par_cap,
+                     (size_t)ADS_PAR_FLOATS * sizeof(float), "params",
+                     error, error_size))
+        return 0;
+
+    lcat_f32_tensor pqn = {0}, pkn = {0}, pnxg = {0}, pnxb = {0};
+    lcat_f32_tensor pqb = {0}, pkvb = {0}, ppb = {0}, pmb = {0};
+    char prefix[64], name[256];
+    int ok = 0;
+    snprintf(prefix, sizeof(prefix), "blocks.%d.", layer);
+#define APAR(suffix, var) do {                                              \
+        snprintf(name, sizeof(name), "%s%s", prefix, (suffix));             \
+        if (!load_f32(h, name, &(var), error, error_size, 0)) goto done;    \
+    } while (0)
+    APAR("audio_cross_attn.q_norm.weight", pqn);
+    APAR("audio_cross_attn.k_norm.weight", pkn);
+    APAR("norm_x.weight", pnxg);
+    APAR("norm_x.bias", pnxb);
+    APAR("audio_cross_attn.q_linear.bias", pqb);
+    APAR("audio_cross_attn.kv_linear.bias", pkvb);
+    APAR("audio_cross_attn.proj.bias", ppb);
+    APAR("audio_modulation.1.bias", pmb);
+#undef APAR
+
+    {
+        float host_par[ADS_PAR_FLOATS];
+        float *hp = host_par;
+        memcpy(hp, pqn.data, 128 * sizeof(float)); hp += 128;
+        memcpy(hp, pkn.data, 128 * sizeof(float)); hp += 128;
+        memcpy(hp, pnxg.data, (size_t)D * sizeof(float)); hp += D;
+        memcpy(hp, pnxb.data, (size_t)D * sizeof(float)); hp += D;
+        memcpy(hp, pqb.data, (size_t)D * sizeof(float)); hp += D;
+        memcpy(hp, pkvb.data, (size_t)2 * D * sizeof(float)); hp += 2 * D;
+        memcpy(hp, ppb.data, (size_t)D * sizeof(float)); hp += D;
+        memcpy(hp, pmb.data, (size_t)3 * D * sizeof(float));
+        if (!lcat_cuda_dev_upload(s->par, host_par, (size_t)ADS_PAR_FLOATS)) {
+            failf(error, error_size, "audio_block_bf16: param upload: %s",
+                  lcat_cuda_last_error());
+            goto done;
+        }
+        float *d_pqn = s->par, *d_pkn = s->par + 128;
+        float *d_pnxg = s->par + 256;
+        float *d_pnxb = d_pnxg + D;
+        float *d_pqb = d_pnxb + D;
+        float *d_pkvb = d_pqb + D;
+        float *d_ppb = d_pkvb + 2 * D;
+        float *d_pmb = d_ppb + D;
+
+        if (!lcat_cuda_dev_silu(d_e512, LCAT_DIT_ADALN, s->es) ||
+            !ads_linear(s->es, 1, LCAT_DIT_ADALN, w->mod_w, w->mod_w8,
+                        w->mod_s, 3 * D, d_pmb, s->mod, error, error_size)) {
+            failf(error, error_size, "audio_block_bf16: modulation: %s",
+                  lcat_cuda_last_error());
+            goto done;
+        }
+        const float *a_shift = s->mod;
+        const float *a_scale = s->mod + D;
+        const float *a_gate = s->mod + 2 * D;
+
+        for (int f0 = 0; f0 < frames; f0 += chunk_frames) {
+            int nf = frames - f0 < chunk_frames ? frames - f0 : chunk_frames;
+            int64_t q_rows = (int64_t)nf * (int64_t)hw;
+            uint16_t *xf = (uint16_t *)d_x_bf16 + (size_t)f0 * (size_t)hw * (size_t)D;
+            const float *af = d_audio + (size_t)f0 * (size_t)tokens * AUDIO_DIM;
+            if (!lcat_cuda_dev_layernorm_bf16(xf, d_pnxg, d_pnxb, q_rows, D, s->xn) ||
+                !ads_linear_bf16(s->xn, q_rows, D, w->q_w, w->q_w8, w->q_s, D,
+                                 d_pqb, s->q, error, error_size) ||
+                !lcat_cuda_dev_rmsnorm_bf16(s->q, d_pqn, q_rows * H, HD, s->q)) {
+                failf(error, error_size, "audio_block_bf16: frames %d..%d q: %s",
+                      f0, f0 + nf, lcat_cuda_last_error());
+                goto done;
+            }
+            if (d_qpos &&
+                !lcat_cuda_dev_rope_1d_batched_bf16(s->q, d_qpos + (size_t)f0 * hw,
+                                                    1, q_rows, (int)H, (int)HD)) {
+                failf(error, error_size, "audio_block_bf16: frames %d..%d q rope: %s",
+                      f0, f0 + nf, lcat_cuda_last_error());
+                goto done;
+            }
+            if (!audio_chunk_bf16_dev(s->q, af, nf, hw, tokens, w, d_pkn, d_pkvb,
+                                      d_ppb, d_kpos, a_scale, a_shift, s->y,
+                                      error, error_size))
+                goto done;
+            if (d_audio_null) {
+                const float *anf = d_audio_null + (size_t)f0 * (size_t)tokens * AUDIO_DIM;
+                if (!audio_chunk_bf16_dev(s->q, anf, nf, hw, tokens, w, d_pkn,
+                                          d_pkvb, d_ppb, d_kpos, a_scale,
+                                          a_shift, s->yn, error, error_size))
+                    goto done;
+                if (!lcat_cuda_dev_lerp_bf16(s->yn, s->y, strength, q_rows * D) ||
+                    !lcat_cuda_dev_gated_residual_bf16(xf, s->yn, a_gate,
+                                                       q_rows * D, D)) {
+                    failf(error, error_size, "audio_block_bf16: frames %d..%d gate: %s",
+                          f0, f0 + nf, lcat_cuda_last_error());
+                    goto done;
+                }
+            } else if (!lcat_cuda_dev_gated_residual_bf16(xf, s->y, a_gate,
+                                                          q_rows * D, D)) {
+                failf(error, error_size, "audio_block_bf16: frames %d..%d gate: %s",
                       f0, f0 + nf, lcat_cuda_last_error());
                 goto done;
             }

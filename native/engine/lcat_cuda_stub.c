@@ -157,6 +157,9 @@ int lcat_cuda_dev_lora_bf16_add_pre(const void *xb, int64_t r, int64_t id,
 int lcat_cuda_dev_cast_bf16(void *dst, const float *src, size_t n) {
     (void)dst; (void)src; (void)n; return 0;
 }
+int lcat_cuda_dev_widen_bf16(float *dst, const void *src, size_t n) {
+    (void)dst; (void)src; (void)n; return 0;
+}
 int lcat_cuda_dev_cast_f16(void *dst, const float *src, size_t n) {
     (void)dst; (void)src; (void)n; return 0;
 }
@@ -533,4 +536,105 @@ int lcat_cuda_vae_memcpy_bytes_dev(void *d_dst, const void *d_src,
 }
 int lcat_cuda_vae_memset_zero_dev(void *d_dst, size_t bytes) {
     (void)d_dst; (void)bytes; return 0;
+}
+int lcat_cuda_dev_gemm_bf16_out(const void *a, int64_t m, int64_t k,
+                                const void *w, int64_t n, const float *b,
+                                void *o) {
+    (void)a; (void)m; (void)k; (void)w; (void)n; (void)b; (void)o; return 0;
+}
+int lcat_cuda_dev_rotquant_bf16(const void *x, int64_t m, int64_t k, void *q,
+                                float *xs) {
+    (void)x; (void)m; (void)k; (void)q; (void)xs; return 0;
+}
+int lcat_cuda_dev_swiglu_rotquant_bf16(const void *a, const void *b, int64_t m,
+                                       int64_t k, void *q, float *xs, void *o) {
+    (void)a; (void)b; (void)m; (void)k; (void)q; (void)xs; (void)o; return 0;
+}
+int lcat_cuda_dev_gemm_i8_mma_fused_bf16(const void *a, int64_t m, int64_t k,
+                                         const void *b, int64_t n,
+                                         const float *xs, const float *ws,
+                                         const float *bi, void *o) {
+    (void)a; (void)m; (void)k; (void)b; (void)n; (void)xs; (void)ws;
+    (void)bi; (void)o; return 0;
+}
+int lcat_cuda_dev_scale_i32_bf16(const void *a, const float *xs,
+                                 const float *ws, const float *bi,
+                                 int64_t m, int64_t n, void *o) {
+    (void)a; (void)xs; (void)ws; (void)bi; (void)m; (void)n; (void)o; return 0;
+}
+int lcat_cuda_dev_lora_bf16_add_bf16_out(const void *x, int64_t r, int64_t id,
+                                         const void *dn, int64_t rk,
+                                         const void *up, int64_t od,
+                                         float sc, void *o) {
+    (void)x; (void)r; (void)id; (void)dn; (void)rk; (void)up; (void)od;
+    (void)sc; (void)o; return 0;
+}
+int lcat_cuda_dev_layernorm_bf16(const void *x, const float *g, const float *b,
+                                 int64_t r, int64_t d, void *o) {
+    (void)x; (void)g; (void)b; (void)r; (void)d; (void)o; return 0;
+}
+int lcat_cuda_dev_layernorm_affine_bf16(const void *x, const float *g,
+                                        const float *b, const float *s,
+                                        const float *sh, int64_t r, int64_t d,
+                                        void *o) {
+    (void)x; (void)g; (void)b; (void)s; (void)sh; (void)r; (void)d; (void)o;
+    return 0;
+}
+int lcat_cuda_dev_rmsnorm_bf16(const void *x, const float *g, int64_t r,
+                               int64_t d, void *o) {
+    (void)x; (void)g; (void)r; (void)d; (void)o; return 0;
+}
+int lcat_cuda_dev_apply_rope_heads_bf16(void *q, void *k, const float *c,
+                                        const float *s, int64_t r, int64_t d,
+                                        int64_t hd, int64_t h, int hk) {
+    (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hd; (void)h;
+    (void)hk; return 0;
+}
+int lcat_cuda_dev_silu_mul_bf16_io(const void *a, const void *b, int64_t n,
+                                   void *o) {
+    (void)a; (void)b; (void)n; (void)o; return 0;
+}
+int lcat_cuda_dev_add_bf16(void *d, const void *s, int64_t n) {
+    (void)d; (void)s; (void)n; return 0;
+}
+int lcat_cuda_dev_gated_residual_bf16(void *x, const void *y, const float *g,
+                                      int64_t n, int64_t d) {
+    (void)x; (void)y; (void)g; (void)n; (void)d; return 0;
+}
+int lcat_cuda_dev_split_kv_bf16(const void *kv, void *k, void *v, int64_t r,
+                                int64_t h) {
+    (void)kv; (void)k; (void)v; (void)r; (void)h; return 0;
+}
+int lcat_cuda_dev_rope_1d_batched_bf16(void *q, const float *p, int64_t b,
+                                       int64_t r, int h, int d) {
+    (void)q; (void)p; (void)b; (void)r; (void)h; (void)d; return 0;
+}
+int lcat_cuda_dev_lerp_bf16(void *d, const void *s, float t, int64_t n) {
+    (void)d; (void)s; (void)t; (void)n; return 0;
+}
+int lcat_cuda_attention_tc_bf16_dev(const void *q, const void *k, const void *v,
+                                    int64_t s, int64_t ks, int64_t h, int64_t d,
+                                    int c, void *o) {
+    (void)q; (void)k; (void)v; (void)s; (void)ks; (void)h; (void)d; (void)c;
+    (void)o; return 0;
+}
+int lcat_cuda_attention_tc_batched_bf16_dev(const void *q, const void *k,
+                                            const void *v, int64_t b, int64_t s,
+                                            int64_t ks, int64_t h, int64_t d,
+                                            int c, void *o) {
+    (void)q; (void)k; (void)v; (void)b; (void)s; (void)ks; (void)h; (void)d;
+    (void)c; (void)o; return 0;
+}
+int lcat_cuda_sol_attn_bf16_dev(const void *q, const void *k, const void *v,
+                                int T, int H, float tau, int ta, int s0, int s1,
+                                int sq0, int sq1, int off, void *o) {
+    (void)q; (void)k; (void)v; (void)T; (void)H; (void)tau; (void)ta;
+    (void)s0; (void)s1; (void)sq0; (void)sq1; (void)off; (void)o; return 0;
+}
+int lcat_cuda_attention_speaker_map_bf16_dev(const void *q, const void *k,
+                                             const float *m, int64_t s,
+                                             int64_t kv, int64_t h, int64_t d,
+                                             int sp, lcat_f32_tensor *o) {
+    (void)q; (void)k; (void)m; (void)s; (void)kv; (void)h; (void)d; (void)sp;
+    (void)o; return 0;
 }

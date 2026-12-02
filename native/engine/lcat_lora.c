@@ -744,6 +744,88 @@ int lcat_lora_delta_dev_bf16(const lcat_lora_ctx *ctx, int layer,
                                out_dev, &xc, error, error_size);
 }
 
+int lcat_lora_delta_dev_bf16_io(const lcat_lora_ctx *ctx, int layer,
+                                lcat_lora_module_id module, const void *x_bf16,
+                                int64_t rows, void *out_bf16, char *error,
+                                size_t error_size) {
+    g_lora_delta_calls++;
+    if (error && error_size) error[0] = 0;
+    if (!ctx || ctx->active < 0 || !x_bf16 || !out_bf16 || rows <= 0) return 1;
+    const lcat_lora_module *m = lcat_lora_find_module(ctx, layer, module);
+    if (!m) return 1;
+    if (ctx->strength == 0.0f || lora_nolora_env()) return 1;
+
+    char dn[256], un[256];
+    snprintf(dn, sizeof(dn), "%s.lora_down.weight", m->name);
+    snprintf(un, sizeof(un), "%s.lora_up.weight", m->name);
+    const lcat_lora_adapter *a = &ctx->adapters[ctx->active];
+    const float scale = ctx->strength * (m->alpha / (float)m->rank);
+    const lcat_st_tensor *td = lcat_st_find(&a->header, dn);
+    const lcat_st_tensor *tu = lcat_st_find(&a->header, un);
+    if (td && tu && td->dtype == LCAT_T_DTYPE_BF16 &&
+        tu->dtype == LCAT_T_DTYPE_BF16 && !lora_use_f32_env()) {
+        lora_cache_use(ctx);
+        if (!g_lora_gpu_cache.down_dev[layer][module] ||
+            !g_lora_gpu_cache.up_dev[layer][module]) {
+            const void *dp = NULL, *up_p = NULL;
+            size_t dbytes = 0, ubytes = 0;
+            uint8_t *d_alloc = NULL, *u_alloc = NULL;
+            int ok_ptr = lcat_st_tensor_ptr(&a->header, dn, &dp, &dbytes) &&
+                         lcat_st_tensor_ptr(&a->header, un, &up_p, &ubytes);
+            if (!ok_ptr) {
+                if (!lcat_st_read_bytes(&a->header, dn, &d_alloc, &dbytes, error, error_size) ||
+                    !lcat_st_read_bytes(&a->header, un, &u_alloc, &ubytes, error, error_size)) {
+                    free(d_alloc); free(u_alloc);
+                    return 0;
+                }
+                dp = d_alloc; up_p = u_alloc;
+            }
+            void *d_dn = lcat_cuda_dev_alloc_bytes(dbytes);
+            void *d_up = lcat_cuda_dev_alloc_bytes(ubytes);
+            int up_ok = d_dn && d_up &&
+                        lcat_cuda_dev_upload_bytes(d_dn, dp, dbytes) &&
+                        lcat_cuda_dev_upload_bytes(d_up, up_p, ubytes);
+            free(d_alloc); free(u_alloc);
+            if (!up_ok) {
+                lcat_cuda_dev_free((float *)d_dn);
+                lcat_cuda_dev_free((float *)d_up);
+                failf(error, error_size, "lora_delta_dev_bf16_io: upload: %s",
+                      lcat_cuda_last_error());
+                return 0;
+            }
+            g_lora_gpu_cache.down_dev[layer][module] = d_dn;
+            g_lora_gpu_cache.up_dev[layer][module] = d_up;
+        }
+        if (!lcat_cuda_dev_lora_bf16_add_bf16_out(
+                x_bf16, rows, (int64_t)m->in_dim,
+                g_lora_gpu_cache.down_dev[layer][module], (int64_t)m->rank,
+                g_lora_gpu_cache.up_dev[layer][module], (int64_t)m->out_dim,
+                scale, out_bf16)) {
+            failf(error, error_size, "lora_delta_dev_bf16_io: GEMM: %s",
+                  lcat_cuda_last_error());
+            return 0;
+        }
+        return 1;
+    }
+    /* Fallback for F32 LoRA adapters: widen out_bf16 -> f32, accumulate, cast back. */
+    size_t x_n = (size_t)rows * (size_t)m->in_dim;
+    size_t o_n = (size_t)rows * (size_t)m->out_dim;
+    float *xf = lcat_cuda_dev_alloc(x_n);
+    float *of = lcat_cuda_dev_alloc(o_n);
+    int ok = xf && of &&
+             lcat_cuda_bf16_to_f32_dev((const uint16_t *)x_bf16, xf, x_n) &&
+             lcat_cuda_bf16_to_f32_dev((const uint16_t *)out_bf16, of, o_n);
+    if (ok) {
+        lora_cast xc = {0};
+        ok = lora_delta_dev_impl(ctx, layer, module, xf, rows, of, &xc,
+                                 error, error_size);
+    }
+    if (ok) ok = lcat_cuda_dev_cast_bf16(out_bf16, of, o_n);
+    lcat_cuda_dev_free(xf);
+    lcat_cuda_dev_free(of);
+    return ok;
+}
+
 /* M11j: several modules reading one activation (q/k/v, ffn w1/w3).  The cast
  * to bf16 happens once instead of once per module. */
 int lcat_lora_delta_dev_shared(const lcat_lora_ctx *ctx, int layer,

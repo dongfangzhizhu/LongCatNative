@@ -199,6 +199,7 @@ int lcat_cuda_dev_lora_bf16_add_pre(const void *x_bf16, int64_t rows,
 /* Fold the same delta into the bf16 weight itself (one GEMM per layer). */
 /* M9f: cast once, then GEMM with the bf16 operand directly. */
 int lcat_cuda_dev_cast_bf16(void *dst_bf16, const float *src, size_t n);
+int lcat_cuda_dev_widen_bf16(float *dst_f32, const void *src_bf16, size_t n);
 int lcat_cuda_dev_gemm_bf16(const void *a_bf16, int64_t m, int64_t k,
                             const void *w, int64_t n, const float *bias,
                             float *out);
@@ -510,6 +511,77 @@ int   lcat_cuda_vae_time_deinterleave_n2x_ndhwc_f16(const void *d_tc_out_f16,
 int   lcat_cuda_vae_memcpy_bytes_dev(void *d_dst, const void *d_src,
                                      size_t bytes);
 int   lcat_cuda_vae_memset_zero_dev(void *d_dst, size_t bytes);
+
+/* --- C-1: Native BF16 activation primitives for DiT / Audio / LoRA -------- */
+int lcat_cuda_dev_gemm_bf16_out(const void *a_bf16, int64_t m, int64_t k,
+                                const void *w_bf16, int64_t n,
+                                const float *bias, void *out_bf16);
+int lcat_cuda_dev_rotquant_bf16(const void *x_bf16, int64_t m, int64_t k,
+                                void *q_i8, float *xs);
+int lcat_cuda_dev_swiglu_rotquant_bf16(const void *h1_bf16, const void *h3_bf16,
+                                       int64_t m, int64_t k, void *q_i8,
+                                       float *xs, void *out_bf16);
+int lcat_cuda_dev_gemm_i8_mma_fused_bf16(const void *a_i8, int64_t m, int64_t k,
+                                         const void *b_i8, int64_t n,
+                                         const float *xs, const float *w_scale,
+                                         const float *bias, void *out_bf16);
+int lcat_cuda_dev_scale_i32_bf16(const void *acc_i32, const float *xs,
+                                 const float *w_scale, const float *bias,
+                                 int64_t m, int64_t n, void *out_bf16);
+int lcat_cuda_dev_lora_bf16_add_bf16_out(const void *x_bf16, int64_t rows,
+                                         int64_t in_dim, const void *down_bf16,
+                                         int64_t rank, const void *up_bf16,
+                                         int64_t out_dim, float scale,
+                                         void *out_bf16);
+int lcat_cuda_dev_layernorm_bf16(const void *x_bf16, const float *gain,
+                                 const float *bias, int64_t rows, int64_t dim,
+                                 void *out_bf16);
+int lcat_cuda_dev_layernorm_affine_bf16(const void *x_bf16, const float *gain,
+                                        const float *bias, const float *scale,
+                                        const float *shift, int64_t rows,
+                                        int64_t dim, void *out_bf16);
+int lcat_cuda_dev_rmsnorm_bf16(const void *x_bf16, const float *gain,
+                               int64_t rows, int64_t dim, void *out_bf16);
+int lcat_cuda_dev_apply_rope_heads_bf16(void *q_bf16, void *k_bf16,
+                                        const float *cos, const float *sin,
+                                        int64_t rows, int64_t dim,
+                                        int64_t head_dim, int64_t heads,
+                                        int has_k);
+int lcat_cuda_dev_silu_mul_bf16_io(const void *a_bf16, const void *b_bf16,
+                                   int64_t n, void *out_bf16);
+int lcat_cuda_dev_add_bf16(void *dst_bf16, const void *src_bf16, int64_t n);
+int lcat_cuda_dev_gated_residual_bf16(void *x_bf16, const void *y_bf16,
+                                      const float *gate, int64_t n,
+                                      int64_t dim);
+int lcat_cuda_dev_split_kv_bf16(const void *kv_bf16, void *k_bf16, void *v_bf16,
+                                int64_t rows, int64_t half);
+int lcat_cuda_dev_rope_1d_batched_bf16(void *q_bf16, const float *pos,
+                                       int64_t batch, int64_t rows, int heads,
+                                       int dim);
+int lcat_cuda_dev_lerp_bf16(void *dst_bf16, const void *src_bf16, float t,
+                            int64_t n);
+int lcat_cuda_attention_tc_bf16_dev(const void *q_bf16, const void *k_bf16,
+                                    const void *v_bf16, int64_t seq,
+                                    int64_t kseq, int64_t heads, int64_t dim,
+                                    int causal, void *out_bf16);
+int lcat_cuda_attention_tc_batched_bf16_dev(const void *q_bf16,
+                                            const void *k_bf16,
+                                            const void *v_bf16, int64_t batch,
+                                            int64_t seq, int64_t kseq,
+                                            int64_t heads, int64_t dim,
+                                            int causal, void *out_bf16);
+int lcat_cuda_sol_attn_bf16_dev(const void *dq_bf16, const void *dk_bf16,
+                                const void *dv_bf16, int T, int H, float tau,
+                                int token_aug, int sink0, int sink1,
+                                int sink_q0, int sink_q1, int off,
+                                void *dout_bf16);
+int lcat_cuda_attention_speaker_map_bf16_dev(const void *d_q_bf16,
+                                             const void *d_k_ref_bf16,
+                                             const float *masks_host,
+                                             int64_t seq, int64_t kv,
+                                             int64_t heads, int64_t dim,
+                                             int speakers,
+                                             lcat_f32_tensor *out);
 
 #ifdef __cplusplus
 }

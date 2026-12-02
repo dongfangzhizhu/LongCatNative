@@ -108,6 +108,12 @@ int  lcat_lora_delta_dev_bf16(const lcat_lora_ctx *ctx, int layer,
                               lcat_lora_module_id module,
                               const void *x_bf16, int64_t rows,
                               float *out_dev, char *error, size_t error_size);
+/* C-1: bypass delta with BOTH BF16 input and BF16 output accumulation. */
+int  lcat_lora_delta_dev_bf16_io(const lcat_lora_ctx *ctx, int layer,
+                                 lcat_lora_module_id module,
+                                 const void *x_bf16, int64_t rows,
+                                 void *out_bf16, char *error,
+                                 size_t error_size);
 /* M11j: the same delta for several modules that read one activation (q/k/v,
  * ffn w1/w3).  The activation is cast to bf16 once for the whole group.
  * outs[i] receives the delta of mods[i]. */

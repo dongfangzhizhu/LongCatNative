@@ -121,6 +121,16 @@ int lcat_dit_audio_block_dev(const lcat_st_header *h, int layer,
                              const float *d_e512,
                              const float *d_qpos, const float *d_kpos,
                              char *error, size_t error_size);
+/* C-1: Native BF16 activation audio block (d_x is [frames*hw, 4096] BF16,
+ * d_audio/d_audio_null are F32 [frames, tokens, 768] cast once per chunk). */
+int lcat_dit_audio_block_bf16_dev(const lcat_st_header *h, int layer,
+                                  const lcat_dit_audio_dev_w *w,
+                                  void *d_x_bf16, int noise_len, int frames,
+                                  int hw, const float *d_audio,
+                                  const float *d_audio_null, int tokens,
+                                  float strength, const float *d_e512,
+                                  const float *d_qpos, const float *d_kpos,
+                                  char *error, size_t error_size);
 void lcat_dit_audio_release_cache(void);
 
 #ifdef __cplusplus

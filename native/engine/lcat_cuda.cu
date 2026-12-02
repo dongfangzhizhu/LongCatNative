@@ -1696,7 +1696,67 @@ __global__ void lcat_fa2_kmean_kernel(const InT *__restrict__ dk,
     if (d == 0) v_head_scales[bh] = fmaxf(svm[0] / 32.0f, 1.0f);
 }
 
-/* D-1: Per-64-token-block Smooth-K INT8 + per-head scaled FP16 V packer. */
+#define FA2_KMEAN_PARTS 8
+
+template<typename InT>
+__global__ void lcat_fa2_kmean_part_kernel(const InT *__restrict__ dk,
+                                           const InT *__restrict__ dv,
+                                           float *__restrict__ part_km,
+                                           float *__restrict__ part_vm,
+                                           int kseq, int heads) {
+    __shared__ float svm[128];
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int p = blockIdx.z; /* 0..FA2_KMEAN_PARTS-1 */
+    const int d = threadIdx.x; /* 0..127 */
+    const int chunk = (kseq + FA2_KMEAN_PARTS - 1) / FA2_KMEAN_PARTS;
+    const int t0 = p * chunk;
+    const int t1 = (t0 + chunk < kseq) ? (t0 + chunk) : kseq;
+    const int64_t stride = (int64_t)heads * 128;
+    const int64_t bh = (int64_t)b * heads + h;
+    const int64_t base_off = ((int64_t)b * kseq * heads + h) * 128 + d;
+    const InT *kp = dk + base_off;
+    const InT *vp = dv + base_off;
+    float sum = 0.0f, vmax = 0.0f;
+    for (int t = t0; t < t1; ++t) {
+        sum += fa_to_f32(kp[(int64_t)t * stride]);
+        vmax = fmaxf(vmax, fabsf(fa_to_f32(vp[(int64_t)t * stride])));
+    }
+    part_km[(bh * FA2_KMEAN_PARTS + p) * 128 + d] = sum;
+    svm[d] = vmax;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (d < off) svm[d] = fmaxf(svm[d], svm[d + off]);
+        __syncthreads();
+    }
+    if (d == 0) part_vm[bh * FA2_KMEAN_PARTS + p] = svm[0];
+}
+
+__global__ void lcat_fa2_kmean_reduce_kernel(const float *__restrict__ part_km,
+                                             const float *__restrict__ part_vm,
+                                             float *__restrict__ kmean,
+                                             float *__restrict__ v_head_scales,
+                                             int kseq, int heads) {
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int d = threadIdx.x; /* 0..127 */
+    const int64_t bh = (int64_t)b * heads + h;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < FA2_KMEAN_PARTS; ++p)
+        sum += part_km[(bh * FA2_KMEAN_PARTS + p) * 128 + d];
+    kmean[bh * 128 + d] = sum / (float)kseq;
+    if (d == 0) {
+        float vmax = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < FA2_KMEAN_PARTS; ++p)
+            vmax = fmaxf(vmax, part_vm[bh * FA2_KMEAN_PARTS + p]);
+        v_head_scales[bh] = fmaxf(vmax / 32.0f, 1.0f);
+    }
+}
+
+/* D-1: Per-64-token-block Smooth-K INT8 + per-head scaled FP16 V packer.
+ * Buffers centered K in 32 KB SMEM so src_k is read from HBM only ONCE. */
 template<typename InT>
 __global__ void lcat_fa2_sage_pack_kv_kernel(
     const InT *__restrict__ src_k,
@@ -1707,6 +1767,7 @@ __global__ void lcat_fa2_sage_pack_kv_kernel(
     __half *__restrict__ dst_v,
     float *__restrict__ k_scales,
     int kseq, int heads, int n_kv) {
+    __shared__ float sk_buf[64 * 128];
     __shared__ float skm[128];
     const int kb = blockIdx.x;
     const int h = blockIdx.y;
@@ -1727,6 +1788,7 @@ __global__ void lcat_fa2_sage_pack_kv_kernel(
     float kmax = 0.0f;
     for (int r = 0; r < len; ++r) {
         float kv = fa_to_f32(kp[(int64_t)r * stride]) - km;
+        sk_buf[r * 128 + d] = kv;
         kmax = fmaxf(kmax, fabsf(kv));
         dv[(int64_t)r * 128] = __float2half(fa_to_f32(vp[(int64_t)r * stride]) * inv_vs);
     }
@@ -1741,8 +1803,7 @@ __global__ void lcat_fa2_sage_pack_kv_kernel(
     const float inv_ks = 1.0f / ks;
     int8_t *dk = dst_k + (bh * kseq + t0) * 128 + d;
     for (int r = 0; r < len; ++r) {
-        float kv = (fa_to_f32(kp[(int64_t)r * stride]) - km) * inv_ks;
-        int qi = __float2int_rn(kv);
+        int qi = __float2int_rn(sk_buf[r * 128 + d] * inv_ks);
         qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
         dk[(int64_t)r * 128] = (int8_t)qi;
     }
@@ -2924,9 +2985,9 @@ void lcat_fa2_f16_d64_kernel(const float *__restrict__ dq,
 typedef struct {
     __nv_bfloat16 *q, *k, *v, *p;
     float *s, *acc, *m, *l, *inv;
-    float *sage_ks, *sage_vs, *sage_kmean;
+    float *sage_ks, *sage_vs, *sage_kmean, *sage_pkm, *sage_pvm;
     size_t q_cap, k_cap, v_cap, p_cap, s_cap, acc_cap, m_cap, l_cap, inv_cap;
-    size_t sage_ks_cap, sage_vs_cap, sage_kmean_cap;
+    size_t sage_ks_cap, sage_vs_cap, sage_kmean_cap, sage_pkm_cap, sage_pvm_cap;
 } attn_tc_scratch;
 static attn_tc_scratch g_attn_sc = {0};
 
@@ -2976,8 +3037,17 @@ static int attn_fa2_batched_core(int64_t batch, int64_t seq, int64_t kseq,
             !attn_sc_reserve((void **)&sc->sage_vs, &sc->sage_vs_cap, bh_elems * sizeof(float), "cudaMalloc(sage vs)") ||
             !attn_sc_reserve((void **)&sc->sage_kmean, &sc->sage_kmean_cap, km_elems * sizeof(float), "cudaMalloc(sage kmean)"))
             return 0;
-        lcat_fa2_kmean_kernel<float><<<dim3((unsigned)heads, (unsigned)batch), 128>>>(
-            dk, dv, sc->sage_kmean, sc->sage_vs, (int)kseq, (int)heads);
+        if (kseq >= 2048 &&
+            attn_sc_reserve((void **)&sc->sage_pkm, &sc->sage_pkm_cap, km_elems * FA2_KMEAN_PARTS * sizeof(float), "cudaMalloc(sage pkm)") &&
+            attn_sc_reserve((void **)&sc->sage_pvm, &sc->sage_pvm_cap, bh_elems * FA2_KMEAN_PARTS * sizeof(float), "cudaMalloc(sage pvm)")) {
+            lcat_fa2_kmean_part_kernel<float><<<dim3((unsigned)heads, (unsigned)batch, FA2_KMEAN_PARTS), 128>>>(
+                dk, dv, sc->sage_pkm, sc->sage_pvm, (int)kseq, (int)heads);
+            lcat_fa2_kmean_reduce_kernel<<<dim3((unsigned)heads, (unsigned)batch), 128>>>(
+                sc->sage_pkm, sc->sage_pvm, sc->sage_kmean, sc->sage_vs, (int)kseq, (int)heads);
+        } else {
+            lcat_fa2_kmean_kernel<float><<<dim3((unsigned)heads, (unsigned)batch), 128>>>(
+                dk, dv, sc->sage_kmean, sc->sage_vs, (int)kseq, (int)heads);
+        }
         lcat_fa2_sage_pack_kv_kernel<float><<<dim3((unsigned)n_kv, (unsigned)heads, (unsigned)batch), 128>>>(
             dk, dv, sc->sage_kmean, sc->sage_vs, (int8_t *)sc->k, (__half *)sc->v,
             sc->sage_ks, (int)kseq, (int)heads, n_kv);
@@ -3030,9 +3100,19 @@ int lcat_cuda_attention_tc_batched_bf16_dev(const void *q_bf16,
             !attn_sc_reserve((void **)&sc->sage_vs, &sc->sage_vs_cap, bh_elems * sizeof(float), "cudaMalloc(sage vs)") ||
             !attn_sc_reserve((void **)&sc->sage_kmean, &sc->sage_kmean_cap, km_elems * sizeof(float), "cudaMalloc(sage kmean)"))
             return 0;
-        lcat_fa2_kmean_kernel<__nv_bfloat16><<<dim3((unsigned)heads, (unsigned)batch), 128>>>(
-            (const __nv_bfloat16 *)k_bf16, (const __nv_bfloat16 *)v_bf16,
-            sc->sage_kmean, sc->sage_vs, (int)kseq, (int)heads);
+        if (kseq >= 2048 &&
+            attn_sc_reserve((void **)&sc->sage_pkm, &sc->sage_pkm_cap, km_elems * FA2_KMEAN_PARTS * sizeof(float), "cudaMalloc(sage pkm)") &&
+            attn_sc_reserve((void **)&sc->sage_pvm, &sc->sage_pvm_cap, bh_elems * FA2_KMEAN_PARTS * sizeof(float), "cudaMalloc(sage pvm)")) {
+            lcat_fa2_kmean_part_kernel<__nv_bfloat16><<<dim3((unsigned)heads, (unsigned)batch, FA2_KMEAN_PARTS), 128>>>(
+                (const __nv_bfloat16 *)k_bf16, (const __nv_bfloat16 *)v_bf16,
+                sc->sage_pkm, sc->sage_pvm, (int)kseq, (int)heads);
+            lcat_fa2_kmean_reduce_kernel<<<dim3((unsigned)heads, (unsigned)batch), 128>>>(
+                sc->sage_pkm, sc->sage_pvm, sc->sage_kmean, sc->sage_vs, (int)kseq, (int)heads);
+        } else {
+            lcat_fa2_kmean_kernel<__nv_bfloat16><<<dim3((unsigned)heads, (unsigned)batch), 128>>>(
+                (const __nv_bfloat16 *)k_bf16, (const __nv_bfloat16 *)v_bf16,
+                sc->sage_kmean, sc->sage_vs, (int)kseq, (int)heads);
+        }
         lcat_fa2_sage_pack_kv_kernel<__nv_bfloat16><<<dim3((unsigned)n_kv, (unsigned)heads, (unsigned)batch), 128>>>(
             (const __nv_bfloat16 *)k_bf16, (const __nv_bfloat16 *)v_bf16,
             sc->sage_kmean, sc->sage_vs, (int8_t *)sc->k, (__half *)sc->v,
@@ -6759,26 +6839,41 @@ __device__ __forceinline__ int sol_block_len(int n, int T) {
 template<typename InT>
 __global__ void sol_pool_kernel(const InT *q, const InT *k, const InT *v,
                                 float *kc, float *vc, float *qc,
+                                float *block_vmax,
                                 int T, int H, int N, int off) {
+    __shared__ float svm[SOL_D];
     int n = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     if (d >= SOL_D) return;
     int len = sol_block_len(n, T);
-    float sk = 0.0f, sv = 0.0f, sq = 0.0f;
+    float sk = 0.0f, sv = 0.0f, sq = 0.0f, vm = 0.0f;
     for (int r = 0; r < len; ++r) {
         int t = n * 64 + r;
         size_t i = sol_tidx(t, h, d, H);
         sk += lcat_to_f32(k[i]);
-        sv += lcat_to_f32(v[i]);
+        float vv = lcat_to_f32(v[i]);
+        sv += vv;
+        vm = fmaxf(vm, fabsf(vv));
         if (t >= off) sq += lcat_to_f32(q[i - (size_t)off * H * SOL_D]);
     }
     size_t b = sol_bidx(n, h, d, N);
     kc[b] = sk / (float)len;
     vc[b] = sv;
     qc[b] = sq / (float)len;
+    if (block_vmax) {
+        svm[d] = vm;
+        __syncthreads();
+        for (int sh = SOL_D >> 1; sh > 0; sh >>= 1) {
+            if (d < sh) svm[d] = fmaxf(svm[d], svm[d + sh]);
+            __syncthreads();
+        }
+        if (d == 0) block_vmax[(size_t)h * (size_t)N + (size_t)n] = svm[0];
+    }
 }
 
 __global__ void sol_stats_kernel(const float *kc, float *kmean, float *kvar,
+                                 const float *block_vmax, float *v_head_scales,
                                  int H, int N) {
+    __shared__ float svm[SOL_D];
     int h = blockIdx.x, d = threadIdx.x;
     if (d >= SOL_D) return;
     double sum = 0.0;
@@ -6791,6 +6886,18 @@ __global__ void sol_stats_kernel(const float *kc, float *kmean, float *kvar,
         var += (double)x * x;
     }
     kvar[(size_t)h * SOL_D + d] = (float)(var / (double)N);
+    if (block_vmax && v_head_scales) {
+        const float *bv = block_vmax + (size_t)h * (size_t)N;
+        float vm = 0.0f;
+        for (int n = d; n < N; n += SOL_D) vm = fmaxf(vm, bv[n]);
+        svm[d] = vm;
+        __syncthreads();
+        for (int sh = SOL_D >> 1; sh > 0; sh >>= 1) {
+            if (d < sh) svm[d] = fmaxf(svm[d], svm[d + sh]);
+            __syncthreads();
+        }
+        if (d == 0) v_head_scales[h] = fmaxf(svm[0] / 32.0f, 1.0f);
+    }
 }
 
 __global__ void sol_route_kernel(const float *qc, const float *kc,
@@ -7875,11 +7982,11 @@ __global__ void sol_count_kernel(const uint8_t *__restrict__ exact, size_t n,
 }
 
 typedef struct {
-    float *kc, *vc, *qc, *kmean, *kvar, *colmean, *thr;
+    float *kc, *vc, *qc, *kmean, *kvar, *colmean, *thr, *vmax;
     uint8_t *exact;
     unsigned long long *cnt;
     size_t kc_cap, vc_cap, qc_cap, kmean_cap, kvar_cap, colmean_cap, thr_cap,
-           exact_cap, cnt_cap;
+           vmax_cap, exact_cap, cnt_cap;
 } sol_attn_scratch;
 static sol_attn_scratch g_sol_sc = {0};
 
@@ -7904,10 +8011,12 @@ void lcat_cuda_release_scratch(void) {
     cudaFree(g_attn_sc.p); cudaFree(g_attn_sc.s); cudaFree(g_attn_sc.acc);
     cudaFree(g_attn_sc.m); cudaFree(g_attn_sc.l); cudaFree(g_attn_sc.inv);
     cudaFree(g_attn_sc.sage_ks); cudaFree(g_attn_sc.sage_vs); cudaFree(g_attn_sc.sage_kmean);
+    cudaFree(g_attn_sc.sage_pkm); cudaFree(g_attn_sc.sage_pvm);
     memset(&g_attn_sc, 0, sizeof(g_attn_sc));
     cudaFree(g_sol_sc.kc); cudaFree(g_sol_sc.vc); cudaFree(g_sol_sc.qc);
     cudaFree(g_sol_sc.kmean); cudaFree(g_sol_sc.kvar);
-    cudaFree(g_sol_sc.colmean); cudaFree(g_sol_sc.thr); cudaFree(g_sol_sc.exact);
+    cudaFree(g_sol_sc.colmean); cudaFree(g_sol_sc.thr); cudaFree(g_sol_sc.vmax);
+    cudaFree(g_sol_sc.exact);
     cudaFree(g_sol_sc.cnt);
     memset(&g_sol_sc, 0, sizeof(g_sol_sc));
     cudaFree(g_lora_sc.x_bf16); cudaFree(g_lora_sc.h_bf16);
@@ -7939,10 +8048,21 @@ static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
         !attn_sc_reserve((void **)&sc->exact, &sc->exact_cap, route, "sol exact"))
         return 0;
 
+    const int use_sage = (sol_tc_enabled() && H <= 65535 && attn_sage_enabled(T));
+    attn_tc_scratch *asc = &g_attn_sc;
+    if (use_sage) {
+        if (!attn_sc_reserve((void **)&sc->vmax, &sc->vmax_cap, (size_t)H * (size_t)N * sizeof(float), "sol vmax") ||
+            !attn_sc_reserve((void **)&asc->sage_vs, &asc->sage_vs_cap, (size_t)H * sizeof(float), "sol sage vs"))
+            return 0;
+    }
+
     const int sol_prof = getenv("LCAT_SOL_PROF") != NULL;
     double sp0 = sol_prof ? lcat_now_ms() : 0.0, sp1 = 0.0;
-    sol_pool_kernel<float><<<dim3(N, H), SOL_D>>>(dq, dk, dv, sc->kc, sc->vc, sc->qc, T, H, N, off);
-    sol_stats_kernel<<<H, SOL_D>>>(sc->kc, sc->kmean, sc->kvar, H, N);
+    sol_pool_kernel<float><<<dim3(N, H), SOL_D>>>(dq, dk, dv, sc->kc, sc->vc, sc->qc,
+                                                  use_sage ? sc->vmax : NULL, T, H, N, off);
+    sol_stats_kernel<<<H, SOL_D>>>(sc->kc, sc->kmean, sc->kvar,
+                                   use_sage ? sc->vmax : NULL,
+                                   use_sage ? asc->sage_vs : NULL, H, N);
     sol_route_kernel<<<dim3(N, H), SOL_D>>>(sc->qc, sc->kc, sc->kmean, sc->kvar,
         sc->colmean, sc->thr, sc->exact, H, N, tau, token_aug,
         sink0, sink1, sink_q0, sink_q1, off);
@@ -7964,16 +8084,12 @@ static int sol_attn_dev_core(const float *dq, const float *dk, const float *dv,
     }
     if (sol_tc_enabled() && H <= 65535) {
         size_t kv_elems = (size_t)T * H * SOL_D;
-        attn_tc_scratch *asc = &g_attn_sc;
-        if (attn_sage_enabled(T)) {
+        if (use_sage) {
             const size_t sc_elems = (size_t)H * (size_t)N;
             if (!attn_sc_reserve((void **)&asc->k, &asc->k_cap, kv_elems, "sol sage k") ||
                 !attn_sc_reserve((void **)&asc->v, &asc->v_cap, kv_elems * sizeof(__half), "sol sage v") ||
-                !attn_sc_reserve((void **)&asc->sage_ks, &asc->sage_ks_cap, sc_elems * sizeof(float), "sol sage ks") ||
-                !attn_sc_reserve((void **)&asc->sage_vs, &asc->sage_vs_cap, (size_t)H * sizeof(float), "sol sage vs"))
+                !attn_sc_reserve((void **)&asc->sage_ks, &asc->sage_ks_cap, sc_elems * sizeof(float), "sol sage ks"))
                 return 0;
-            lcat_fa2_kmean_kernel<float><<<dim3((unsigned)H, 1u), 128>>>(
-                NULL, dv, NULL, asc->sage_vs, T, H);
             lcat_fa2_sage_pack_kv_kernel<float><<<dim3((unsigned)N, (unsigned)H, 1u), 128>>>(
                 dk, dv, sc->kmean, asc->sage_vs, (int8_t *)asc->k, (__half *)asc->v,
                 asc->sage_ks, T, H, N);
@@ -8105,25 +8221,32 @@ int lcat_cuda_sol_attn_bf16_dev(const void *dq_bf16, const void *dk_bf16,
         !attn_sc_reserve((void **)&sc->exact, &sc->exact_cap, route, "sol exact"))
         return 0;
 
+    const int use_sage = attn_sage_enabled(T);
+    attn_tc_scratch *asc = &g_attn_sc;
+    if (use_sage) {
+        if (!attn_sc_reserve((void **)&sc->vmax, &sc->vmax_cap, (size_t)H * (size_t)N * sizeof(float), "sol vmax") ||
+            !attn_sc_reserve((void **)&asc->sage_vs, &asc->sage_vs_cap, (size_t)H * sizeof(float), "sol sage vs"))
+            return 0;
+    }
+
     sol_pool_kernel<__nv_bfloat16><<<dim3(N, H), SOL_D>>>(
         (const __nv_bfloat16 *)dq_bf16, (const __nv_bfloat16 *)dk_bf16,
-        (const __nv_bfloat16 *)dv_bf16, sc->kc, sc->vc, sc->qc, T, H, N, off);
-    sol_stats_kernel<<<H, SOL_D>>>(sc->kc, sc->kmean, sc->kvar, H, N);
+        (const __nv_bfloat16 *)dv_bf16, sc->kc, sc->vc, sc->qc,
+        use_sage ? sc->vmax : NULL, T, H, N, off);
+    sol_stats_kernel<<<H, SOL_D>>>(sc->kc, sc->kmean, sc->kvar,
+                                   use_sage ? sc->vmax : NULL,
+                                   use_sage ? asc->sage_vs : NULL, H, N);
     sol_route_kernel<<<dim3(N, H), SOL_D>>>(sc->qc, sc->kc, sc->kmean, sc->kvar,
         sc->colmean, sc->thr, sc->exact, H, N, tau, token_aug,
         sink0, sink1, sink_q0, sink_q1, off);
 
     size_t kv_elems = (size_t)T * H * SOL_D;
-    attn_tc_scratch *asc = &g_attn_sc;
-    if (attn_sage_enabled(T)) {
+    if (use_sage) {
         const size_t sc_elems = (size_t)H * (size_t)N;
         if (!attn_sc_reserve((void **)&asc->k, &asc->k_cap, kv_elems, "sol sage bf16 k") ||
             !attn_sc_reserve((void **)&asc->v, &asc->v_cap, kv_elems * sizeof(__half), "sol sage bf16 v") ||
-            !attn_sc_reserve((void **)&asc->sage_ks, &asc->sage_ks_cap, sc_elems * sizeof(float), "sol sage ks") ||
-            !attn_sc_reserve((void **)&asc->sage_vs, &asc->sage_vs_cap, (size_t)H * sizeof(float), "sol sage vs"))
+            !attn_sc_reserve((void **)&asc->sage_ks, &asc->sage_ks_cap, sc_elems * sizeof(float), "sol sage ks"))
             return 0;
-        lcat_fa2_kmean_kernel<__nv_bfloat16><<<dim3((unsigned)H, 1u), 128>>>(
-            NULL, (const __nv_bfloat16 *)dv_bf16, NULL, asc->sage_vs, T, H);
         lcat_fa2_sage_pack_kv_kernel<__nv_bfloat16><<<dim3((unsigned)N, (unsigned)H, 1u), 128>>>(
             (const __nv_bfloat16 *)dk_bf16, (const __nv_bfloat16 *)dv_bf16,
             sc->kmean, asc->sage_vs, (int8_t *)asc->k, (__half *)asc->v,

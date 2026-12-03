@@ -31,30 +31,46 @@
   - **多段续帧（`previous_frames` + `reference_latent`）**：续接段真实使用 Wan2.1 VAE 编码上一段末帧作 `cond_latents`，首图经 `ref` 通道传入，确保长视频动作连贯与身份一致。
   - **1–3 人对话模式**：支持超 30 秒多窗口 Whisper large-v3、MultiTalk 音频注入、1–3 人掩码（`[s1, s2, bg, s3]`，缺省 SAM3 掩码自动回退几何区域）、GPU 原生 `speaker_attn_map` 与 `ref_mask_frame_range`，以及 `concat` 串联对话 / `amix` 并行混音。
   - **全栈原生推理引擎**：UMT5-XXL（`cosine = 0.999999989`）、Whisper large-v3、LongCat 48 层 INT8 ConvRot DiT + BF16 LoRA、Wan2.1 3D VAE 编解码器、RealESRGAN x2、MuseTalk 1.5 UNet 与 SD-VAE。
-- **极限性能优化（Windows 优先，兼顾 Linux）**：
-  - 手写 **SM89 Tensor-Core FlashAttention-2**（`mma.sync.aligned.m16n8k16`、`ldmatrix.x4`、`cp.async`、XOR-swizzled SMEM、F32 在线 softmax）—— RTX 4090 实测 **4.19× 加速**（~155 TFLOPS，超过硬件理论峰值 90%）。
-  - **SM89 Tensor-Core Block-Sparse `sol_attn`**：CTA 级一次性 pooled 项累加 + 仅对精确块跑 FA2 + 持久 GPU scratch。
-  - **DiT 跨步权重池持久化与跨层显存驻留**：12–15 GB I8 权重跨 8 步常驻显存（VAE 加载前自动释放防止 24 GB OOM），激活跨 48 层常驻 GPU（消除每步 ~58 GB PCIe 往返与跨步 ~120 GB 重载）。
-  - **GPU 缓存原始 BF16 Tensor-Core LoRA**：直接对 raw BF16 权重 `CUBLAS_OP_T` 融合 `beta=1.0`，零 CPU 反量化与转置。
-  - **全 GPU 常驻 RealESRGAN x2**（351 层卷积一次性常驻显存、单缓冲零拷贝 RDB、与 spandrel 像素级精确一致）+ **MuseTalk UNet / SD-VAE GPU 常驻** + **NVENC 流式 RGB24 MP4 编码**。
+- **极限性能优化（`v0.1.0` — 冷热全面反超 ComfyUI，Windows + Linux 全栈对齐）**：
+  - **端到端冷热双反超 ComfyUI（RTX 4090 24 GB，480×832，5 秒 / 2 段 × 93 帧，SOL 8 步）**：轮询墙钟 **`113.28 s` 冷态 / `98.85 s` 热态**（引擎实耗 **`111.82 s` / `97.39 s`**），全面反超 ComfyUI（`116.30 s` / `103.75 s`）—— 相比 `m11f` 基线提速 **3.38×（冷）/ 4.56×（热）**，相比初版提速 **31×–36×**，峰值显存仅 **`21.42 GB`**，画质 **`PSNR = 39.97 dB / SSIM = 0.9683`**。
+  - **SM89 v2 INT8 MMA + 融合 BF16 LoRA-Up Epilogue（`lcat_i8mm_kernel`）**：XOR 无 Bank 冲突 Swizzle、`ldmatrix.m8n8.x4`、3 阶段 48 KB `cp.async` 流水、8 行 L2 CTA Swizzle 以及融合 BF16 LoRA-Up 尾声 —— 实测 **494–509 TOPS**（达到 cuBLAS INT8 的 **2.7×–3.0×**），单作业消除 7,680 次 `lora_up` GEMM 与 ~5–7 TB HBM 读写，配合 1.07 GB 连续 LoRA GPU Slab 批量加载。
+  - **SM89 SageAttention2 + 头连续分块稀疏 `sol_attn`**：Smooth-K 分块 INT8 QK（`mma.m16n8k32.s8`，660 TOPS）+ 两级 FP16/FP32 PV（330 TFLOPS）+ 共享内存紧凑 SOL 索引 —— 实测 **257 TFLOPS**（稠密 `146.7 → 82.9 ms`，SOL `~50 → 23.4 ms`）。
+  - **Step 0 延迟异步常驻 + 双流 Pinned 预取（Win32 & POSIX `pthread`）**：`43/48` 层 INT8 权重在 Step 0 边算边 DMA 异步填充（`setup 6.38 s → 0.61 s`），剩余流送层通过后台线程 + `g_copy_stream` 与计算 **100% 重叠（`0.0 ms` 等待）**，Windows 与 Linux 行为一致，内置共享 GPU 显存安全余量保护。
+  - **全链原生 BF16 激活与算子深度融合**：激活显存池峰值从 **`8.86 GB → 2.41–3.06 GB`**，融合 `RMSNorm + 3D RoPE`（`2.64×`）、单遍融合 `LayerNorm + AdaLN + 256-pt WHT + INT8 量化`、段级 Text Cross-Attn KV 缓存（`2.0×`）以及 `cond_cache` 命中跳过 `x_cond` 冗余 FFN 计算。
+  - **cuDNN 9 NDHWC FP16 Wan2.1 3D VAE + 跨段句柄缓存**：运行时动态加载 cuDNN 9（Windows `LoadLibraryA` / Linux `dlopen`），93 帧解码 **`45.1 s → 4.0 s/段`**（反超 ComfyUI 23%+）；跨段/跨作业复用已加载解码器（第 2 段与热态零重载），FP16 转换后立即释放 F32 权重再省 `410 MB` 显存。
+  - **全链路编码器、超分与封装提速**：零拷贝 `mmap` **Whisper large-v3**（`4.80 s → 1.13 s`，`4.25×`，SM80+ `fa2_f16_d64`）、**UMT5-XXL**（`6.61 s → 1.91 s`，`3.46×`）、全 GPU 常驻 **RealESRGAN x2**（`321.7 ms`，`cos = 1.000000000`）、**MuseTalk 1.5** 及 **NVENC 流式 RGB24 MP4 编码**。
 - **中英文双语 WebUI**：默认英文，若系统/浏览器语言为中文则自动切换为简体中文，右上角支持一键切换 `EN / 中文`。
 
 ---
 
-## 性能实测数据（RTX 4090 / Windows / SM89）
+## 性能实测数据（`v0.1.0`，RTX 4090 24 GB / SM89）
 
-| 模块 / 基准 | 优化前 / 参考路径 | 优化后 | 加速比 / 精度 | 回退环境变量 |
+### 端到端对比（480×832，5 秒音频，2 段 × 93 帧，SOL 8 步 + Bypass LoRA）
+
+| 指标 / 阶段 | LongCatNative 原基线 (`m11f`) | **LongCatNative `v0.1.0`（冷 / 热）** | ComfyUI 参考（冷 / 热） | 相对原基线 / ComfyUI |
 |---|---|---|---|---|
-| Self-Attention (`seq=8192, H=32, D=128`) | `31.0 ms` (cuBLAS tiled) | **`7.4 ms`** (SM89 FA2) | **4.19×** (~150 TFLOPS) | `LCAT_ATTN_FLASH=0` |
-| Self-Attention (`seq=16384, H=32, D=128`) | `100.6 ms` | **`28.6 ms`** | **3.52×** (~155 TFLOPS) | `LCAT_DIT_ATTN=f32` |
-| 分块稀疏 `sol_attn` (`lcat_l1_test`) | F32 参考路径 | SM89 TC `sol_fa2` | `cos = 0.9999985` | `LCAT_SOL_F32=1` |
-| DiT 跨步权重持久化（2 层测试） | `3384.0 ms` | **`2752.5 ms`** | **1.23×**（48 层×8 步收益更大） | `LCAT_DIT_PERSIST_CACHE=0` |
-| BF16 Tensor-Core LoRA (`lcat_j3_test`) | CPU F32 + H2D | GPU raw BF16 TC | `max ≤ 1.08e-5` | `LCAT_LORA_F32=1` |
-| Wan2.1 VAE 解码 (`lcat_k3_test`) | 逐卷积分配 F32 | 持久 scratch + TF32 | `cos = 0.999999991` | `LCAT_VAE_F32=1` |
-| RealESRGAN x2 (`lcat_l2_test`, 含加载) | `445.4 ms` (逐层 PCIe) | **`321.7 ms`** (全 GPU 常驻) | **1.38×**, `cos = 1.000000000` | `LCAT_SR_LEGACY=1` |
+| **端到端轮询墙钟** | `383.44 s` / `451.17 s` | **`113.28 s` / `98.85 s`** | `116.30 s` / `103.75 s` | **3.38× / 4.56×** · **冷态快 3.02 s，热态快 4.90 s（破百秒！）** |
+| **端到端引擎实耗 (`elapsed_ms`)** | `~381 s` / `~449 s` | **`111.82 s` / `97.39 s`** | `116.30 s` / `103.75 s` | **冷态快 4.48 s，热态快 6.36 s** |
+| **DiT 采样（16 次 × 48 层）** | `292 s` | **`89.0 s` / `83.1 s`**（SOL `4.40 s/步`） | `98.33 s` / `90.73 s` | **3.51×** · **冷态快 9.3 s，热态快 7.6 s** |
+| **Wan2.1 VAE 解码（2 段 × 93 帧）** | `44–90 s` | **`8.0 s`**（`4.0 s/段`，缓存命中 `0 s` 加载） | `11.21 s` / `10.34 s` | **5.5–11×** · **反超 ComfyUI 23%+** |
+| **峰值显存 / 权重常驻** | `23.7 GB`（20/48，rep2 换页） | **`21.42 GB`**（43/48 延迟常驻 + 5 零等待流送） | `~22.0 GB` | **PASS**（`≤ 24 GB`，热态零退化） |
+| **画质一致性（Windows）** | 原生基线（125 帧） | **`PSNR = 39.97 dB / SSIM = 0.9683`** | — | **PASS**（`≥ 35 dB`） |
+| **Linux CUDA 13.0 全栈验证** | 存在 OOM/`popen`/无 cuDNN/无预取 | **48 层 2 段 E2E + `.NET Smoke` 全 PASS**（POSIX 预取 `0.0 ms`，缓存 `vae_load 0.1 s`） | — | **vs 基线 `PSNR 39.46 dB`** · **vs Windows `41.37 dB`** |
+
+### 核心算子与模块实测
+
+| 模块 / 基准 | 优化前 / 参考路径 | 优化后（`v0.1.0`） | 加速比 / 精度 | 回退环境变量 |
+|---|---|---|---|---|
+| INT8 W8A8 Linear + 融合 LoRA (`lcat_i8mm`) | cuBLAS INT8 (`170–182 TOPS`) | **`494–509 TOPS`**（SM89 v2 + 融合尾声） | **2.7–3.0×** cuBLAS，与参考 0 偏差 | `LCAT_DIT_I8=0` |
+| 稠密 / SOL 注意力 (`35,880 × 37,440`) | `146.7 ms` / `~50 ms`（BF16 FA2） | **`82.9 ms` / `23.4 ms`**（SM89 Sage2） | **1.77× / 2.1×**（`257 TFLOPS`），`cos=0.9999998` | `LCAT_ATTN_SAGE=0` |
+| Wan2.1 3D VAE 解码（93 帧） | `45.1 s`（F32 逐卷积） | **`4.0 s/段`**（cuDNN 9 NDHWC FP16 + 缓存） | **5.7×–11×**，`cos = 0.999999906` | `LCAT_VAE_NOCACHE=1` |
+| Whisper large-v3 音频编码 | `4.80 s` | **`1.13 s`**（`fa2_f16_d64` + `mmap` + FP16） | **4.25×**（Attn 47×），`cos = 0.9999995` | `LCAT_ATTN_FLASH=0` |
+| UMT5-XXL 文本编码（冷态） | `6.61 s` | **`1.91 s`**（`mmap` + 查表 + BF16 TC） | **3.46×**，`cos = 0.9999806` | `LCAT_UMT5_F32=1` |
+| 双流异步权重预取 | `22–26 ms/层` 阻塞 H2D | **`0.0 ms/层`**（Win32 / POSIX `pthread`） | **100% 重叠**，输出比特级一致 | `LCAT_DIT_PREFETCH=0` |
+| RealESRGAN x2 (`lcat_l2_test`, 含加载) | `445.4 ms`（逐层 PCIe） | **`321.7 ms`**（全 GPU 常驻） | **1.38×**，`cos = 1.000000000` | `LCAT_SR_LEGACY=1` |
 | 视频封装编码 (`src/lcat_media.c`) | `libx264` CPU | 自动 `h264_nvenc` 流式编码 | 零超大 F32 帧缓冲 | `LCAT_FFMPEG_CPU=1` |
 
-完整功能对齐审计与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
+完整性能分析与逐轮迭代记录见 [docs/PERF_GAP_DEEP_ANALYSIS.md](docs/PERF_GAP_DEEP_ANALYSIS.md)，功能对齐审计见 [docs/PARITY.md](docs/PARITY.md)，可复用的 Python→原生 C/CUDA 迁移与优化手册见 [docs/PYTHON_TO_NATIVE_CUDA_PLAYBOOK.md](docs/PYTHON_TO_NATIVE_CUDA_PLAYBOOK.md)。
 
 ---
 
@@ -123,7 +139,9 @@ scripts\build.cmd
 scripts\run-webui.cmd
 ```
 
-#### Linux / WSL
+#### Linux / WSL（CUDA 12.x / 13.x 或纯 CPU）
+
+需要 GCC/Clang、CMake、Ninja、.NET 8 SDK、FFmpeg；启用 GPU 加速需安装 CUDA Toolkit 及与 CUDA 主版本匹配的 cuDNN 9（将 `libcudnn.so.9` 与 `libcudnn_cnn.so.9` 加入 `LD_LIBRARY_PATH`）。
 
 ```bash
 bash scripts/build.sh
@@ -204,7 +222,7 @@ lcatrt_destroy(h);
 | `dotnet/src/LongCatNetRuntime/` | `.NET 8` P/Invoke SDK 与 NuGet 打包配置 |
 | `dotnet/src/LongCatNetRuntime.WebUI/` | ASP.NET Core WebUI（支持中英文自动切换） |
 | `scripts/` | Windows（`cmd`）与 Linux（`sh`）构建、测试与启动脚本 |
-| `docs/` | 对齐审计（[PARITY.md](docs/PARITY.md)）、[ROADMAP.md](docs/ROADMAP.md)、[MANUAL_TEST.md](docs/MANUAL_TEST.md)、[RELEASE_NOTES.md](docs/RELEASE_NOTES.md) |
+| `docs/` | 性能深度分析（[PERF_GAP_DEEP_ANALYSIS.md](docs/PERF_GAP_DEEP_ANALYSIS.md)）、Python→原生迁移复用手册（[PYTHON_TO_NATIVE_CUDA_PLAYBOOK.md](docs/PYTHON_TO_NATIVE_CUDA_PLAYBOOK.md)）、对齐审计（[PARITY.md](docs/PARITY.md)）、[ROADMAP.md](docs/ROADMAP.md)、[MANUAL_TEST.md](docs/MANUAL_TEST.md)、[RELEASE_NOTES.md](docs/RELEASE_NOTES.md) |
 | `.github/workflows/publish-nuget.yml` | 跨平台原生编译 + NuGet Trusted Publishing（OIDC）自动发布工作流 |
 
 ---

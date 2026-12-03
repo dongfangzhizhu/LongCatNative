@@ -20,6 +20,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 #include <cuda_runtime.h>
@@ -3217,6 +3219,9 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
     const size_t kv_elems = (size_t)kseq * heads * dim;
     int ok = 0;
     attn_tc_scratch *sc = &g_attn_sc;
+    __nv_bfloat16 *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_p = NULL;
+    float *d_s = NULL, *d_acc = NULL;
+    float *d_m = NULL, *d_l = NULL, *d_inv = NULL;
     if (!attn_sc_reserve((void **)&sc->q, &sc->q_cap,
                          q_elems * sizeof(*sc->q), "cudaMalloc(attn_tc q)") ||
         !attn_sc_reserve((void **)&sc->k, &sc->k_cap,
@@ -3236,9 +3241,9 @@ static int attn_tc_dev_core(int64_t seq, int64_t kseq, int64_t heads,
         !attn_sc_reserve((void **)&sc->inv, &sc->inv_cap,
                          (size_t)qm * sizeof(float), "cudaMalloc(attn_tc inv)"))
         goto cleanup;
-    __nv_bfloat16 *d_q = sc->q, *d_k = sc->k, *d_v = sc->v, *d_p = sc->p;
-    float *d_s = sc->s, *d_acc = sc->acc;
-    float *d_m = sc->m, *d_l = sc->l, *d_inv = sc->inv;
+    d_q = sc->q; d_k = sc->k; d_v = sc->v; d_p = sc->p;
+    d_s = sc->s; d_acc = sc->acc;
+    d_m = sc->m; d_l = sc->l; d_inv = sc->inv;
     if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
         goto cleanup;
 
@@ -4589,6 +4594,9 @@ typedef struct {
     const char *(*get_error_string)(int);
 #ifdef _WIN32
     HMODULE lib;
+#else
+    void *lib;
+    void *lib_cnn;
 #endif
     void *handle;
     /* C-2: reusable descriptors (created once at init, avoids 4x create/destroy per conv). */
@@ -4632,6 +4640,37 @@ static int lcat_cudnn_init(void) {
             return 0;                                                          \
         }                                                                      \
     } while (0)
+#else
+    void *lib = NULL;
+    void *lib_cnn = NULL;
+    const char *env_so = getenv("LCAT_CUDNN_DLL");
+    if (env_so && *env_so) lib = dlopen(env_so, RTLD_LAZY | RTLD_GLOBAL);
+    if (!lib) lib = dlopen("libcudnn.so.9", RTLD_LAZY | RTLD_GLOBAL);
+    if (!lib) lib = dlopen("libcudnn.so", RTLD_LAZY | RTLD_GLOBAL);
+    /* cuDNN 9 splits convolution APIs into libcudnn_cnn.so.9 on Linux. */
+    lib_cnn = dlopen("libcudnn_cnn.so.9", RTLD_LAZY | RTLD_GLOBAL);
+    if (!lib_cnn) lib_cnn = dlopen("libcudnn_cnn.so", RTLD_LAZY | RTLD_GLOBAL);
+    if (!lib) {
+        set_error_msg("cudnn: libcudnn.so.9 not found (set LCAT_CUDNN_DLL)");
+        if (lib_cnn) dlclose(lib_cnn);
+        g_cdnn.state = -1;
+        return 0;
+    }
+#define LCDNN_BIND(field, sym)                                                 \
+    do {                                                                       \
+        void *fp = lib_cnn ? dlsym(lib_cnn, sym) : NULL;                       \
+        if (!fp) fp = dlsym(lib, sym);                                         \
+        if (!fp) fp = dlsym(RTLD_DEFAULT, sym);                                \
+        g_cdnn.field = (decltype(g_cdnn.field))fp;                             \
+        if (!g_cdnn.field) {                                                   \
+            set_error_msg("cudnn: missing export %s", sym);                    \
+            if (lib_cnn) dlclose(lib_cnn);                                     \
+            dlclose(lib);                                                      \
+            g_cdnn.state = -1;                                                 \
+            return 0;                                                          \
+        }                                                                      \
+    } while (0)
+#endif
     LCDNN_BIND(create, "cudnnCreate");
     LCDNN_BIND(destroy, "cudnnDestroy");
     LCDNN_BIND(set_stream, "cudnnSetStream");
@@ -4650,10 +4689,19 @@ static int lcat_cudnn_init(void) {
     LCDNN_BIND(get_error_string, "cudnnGetErrorString");
 #undef LCDNN_BIND
     g_cdnn.lib = lib;
+#ifndef _WIN32
+    g_cdnn.lib_cnn = lib_cnn;
+#endif
     int st = g_cdnn.create(&g_cdnn.handle);
     if (st != 0) {
         set_error_msg("cudnnCreate: %s", g_cdnn.get_error_string(st));
+#ifdef _WIN32
         FreeLibrary(lib);
+#else
+        if (lib_cnn) dlclose(lib_cnn);
+        dlclose(lib);
+        g_cdnn.lib_cnn = NULL;
+#endif
         g_cdnn.lib = NULL;
         g_cdnn.state = -1;
         return 0;
@@ -4668,18 +4716,18 @@ static int lcat_cudnn_init(void) {
         if (g_cdnn.wd) g_cdnn.destroy_filter_desc(g_cdnn.wd);
         if (g_cdnn.xd) g_cdnn.destroy_tensor_desc(g_cdnn.xd);
         g_cdnn.destroy(g_cdnn.handle);
+#ifdef _WIN32
         FreeLibrary(lib);
+#else
+        if (lib_cnn) dlclose(lib_cnn);
+        dlclose(lib);
+#endif
         memset(&g_cdnn, 0, sizeof(g_cdnn));
         g_cdnn.state = -1;
         return 0;
     }
     g_cdnn.state = 1;
     return 1;
-#else
-    set_error_msg("cudnn: only supported on Windows in this build");
-    g_cdnn.state = -1;
-    return 0;
-#endif
 }
 
 /* Front-pad and cast in one pass so the extra halo frames cost one write.
@@ -6280,6 +6328,11 @@ int lcat_cuda_vae_attention_dev(const float *d_qkv, int channels, int frames,
     const long nn = (long)tokens * tokens;
     float *dq = NULL, *dk = NULL, *dv = NULL;
     float *ds = NULL, *dprod = NULL;
+    const float one = 1.0f, zero = 0.0f;
+    const float scale = 1.0f / sqrtf((float)channels);
+    int gblocks = (int)((nc + 255) / 256);
+    if (gblocks > 65535) gblocks = 65535;
+    int sblocks = gblocks;
     int ok = 0;
     if (!set_cuda_error("cudaMalloc(vae attn q)",
                         cudaMalloc((void **)&dq, (size_t)nc * sizeof(float))))
@@ -6298,12 +6351,6 @@ int lcat_cuda_vae_attention_dev(const float *d_qkv, int channels, int frames,
         goto cleanup;
     if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
         goto cleanup;
-
-    const float one = 1.0f, zero = 0.0f;
-    const float scale = 1.0f / sqrtf((float)channels);
-    int gblocks = (int)((nc + 255) / 256);
-    if (gblocks > 65535) gblocks = 65535;
-    int sblocks = gblocks;
 
     for (int f = 0; f < frames; ++f) {
         lcat_vae_attn_gather_kernel<<<gblocks, 256>>>(

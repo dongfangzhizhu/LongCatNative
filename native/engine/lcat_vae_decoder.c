@@ -243,8 +243,10 @@ static void resblock_free(vae_resblock *rb) {
     memset(rb, 0, sizeof(*rb));
 }
 
-/* M8m: upload one conv's F32 weights to device for the resident chain. */
-static int conv_upload(vae_conv *c) {
+/* M8m: upload one conv's weights to device for the resident chain.
+ * When `need_f16` is 1 and `keep_f32` is 0, drop the temporary F32 filter
+ * immediately after KDHWC FP16 conversion (~410 MB VRAM saved for ups+head). */
+static int conv_upload_ex(vae_conv *c, int need_f16, int keep_f32) {
     int kvol = c->desc.kernel_t * c->desc.kernel_h * c->desc.kernel_w;
     size_t wn = (size_t)c->desc.out_channels * (size_t)c->desc.in_channels *
                 (size_t)kvol;
@@ -257,47 +259,54 @@ static int conv_upload(vae_conv *c) {
                               (size_t)c->desc.out_channels * sizeof(float),
                               c->d_bias))
         return 0;
-    if (g_vae_nhwc_f16) {
+    if (need_f16 && g_vae_nhwc_f16) {
         c->d_weight_f16 = lcat_cuda_vae_dev_alloc(wn * sizeof(uint16_t));
         if (!c->d_weight_f16 ||
             !lcat_cuda_vae_filter_to_kdhwc_f16(c->d_weight, c->d_weight_f16,
                                                c->desc.out_channels,
                                                c->desc.in_channels, kvol))
             return 0;
+        if (!keep_f32) {
+            lcat_cuda_vae_dev_free(c->d_weight);
+            c->d_weight = NULL;
+        }
     }
     return 1;
 }
 
-static int resblock_upload(vae_resblock *rb) {
+static int resblock_upload_ex(vae_resblock *rb, int need_f16, int keep_f32) {
     rb->d_g0 = (float *)lcat_cuda_vae_dev_alloc((size_t)rb->in * sizeof(float));
     rb->d_g1 = (float *)lcat_cuda_vae_dev_alloc((size_t)rb->out * sizeof(float));
     if (!rb->d_g0 || !rb->d_g1) return 0;
     if (!lcat_cuda_vae_upload(rb->g0, (size_t)rb->in * sizeof(float), rb->d_g0) ||
         !lcat_cuda_vae_upload(rb->g1, (size_t)rb->out * sizeof(float), rb->d_g1))
         return 0;
-    return conv_upload(&rb->a) && conv_upload(&rb->b) &&
-           (!rb->has_sc || conv_upload(&rb->sc));
+    return conv_upload_ex(&rb->a, need_f16, keep_f32) &&
+           conv_upload_ex(&rb->b, need_f16, keep_f32) &&
+           (!rb->has_sc || conv_upload_ex(&rb->sc, need_f16, keep_f32));
 }
 
-/* M8m: upload all decoder weights once after host load.  ~484 MB total. */
+/* M8m: upload all decoder weights once after host load (~312 MB in NDHWC FP16). */
 static int decoder_upload_weights(lcat_wan21_vae_decoder *d) {
-    if (!conv_upload(&d->conv1) || !conv_upload(&d->conv2)) return 0;
+    /* mid_stem_dev runs conv1/conv2/middle/attn in F32 NCDHW: keep F32 only. */
+    if (!conv_upload_ex(&d->conv1, 0, 1) || !conv_upload_ex(&d->conv2, 0, 1)) return 0;
     for (int i = 0; i < 2; ++i)
-        if (!resblock_upload(&d->middle[i])) return 0;
+        if (!resblock_upload_ex(&d->middle[i], 0, 1)) return 0;
     {
         size_t n = (size_t)d->attn.dim;
         d->attn.d_g0 = (float *)lcat_cuda_vae_dev_alloc(n * sizeof(float));
         if (!d->attn.d_g0 ||
             !lcat_cuda_vae_upload(d->attn.gamma, n * sizeof(float), d->attn.d_g0))
             return 0;
-        if (!conv_upload(&d->attn.qkv) || !conv_upload(&d->attn.proj)) return 0;
+        if (!conv_upload_ex(&d->attn.qkv, 0, 1) || !conv_upload_ex(&d->attn.proj, 0, 1)) return 0;
     }
+    /* ups[0..3] + head run native NDHWC FP16 when g_vae_nhwc_f16 is active. */
     for (int i = 0; i < VAE_UP_BLOCKS; ++i) {
         vae_up *up = &d->ups[i];
         for (int j = 0; j < VAE_RES_BLOCKS; ++j)
-            if (!resblock_upload(&up->res[j])) return 0;
-        if (up->up_flag && !conv_upload(&up->spatial)) return 0;
-        if (up->t_up && !conv_upload(&up->time_conv)) return 0;
+            if (!resblock_upload_ex(&up->res[j], 1, 0)) return 0;
+        if (up->up_flag && !conv_upload_ex(&up->spatial, 1, 0)) return 0;
+        if (up->t_up && !conv_upload_ex(&up->time_conv, 1, 0)) return 0;
     }
     {
         size_t n = 96;
@@ -305,7 +314,7 @@ static int decoder_upload_weights(lcat_wan21_vae_decoder *d) {
         if (!d->d_head_gamma ||
             !lcat_cuda_vae_upload(d->head_gamma, n * sizeof(float), d->d_head_gamma))
             return 0;
-        if (!conv_upload(&d->head)) return 0;
+        if (!conv_upload_ex(&d->head, 1, 0)) return 0;
     }
     return 1;
 }
@@ -1981,7 +1990,7 @@ static int head_dev_open(vae_head_dev *s, const lcat_wan21_vae_decoder *d,
                          size_t error_size) {
     memset(s, 0, sizeof(*s));
     if (!g_vae_stream_head || !g_vae_gpu || !g_vae_stream_dev ||
-        !d->d_head_gamma || !d->head.d_weight)
+        !d->d_head_gamma || !(d->head.d_weight || d->head.d_weight_f16))
         return 0;
     const int step = g_vae_stream_step;
     s->d = d;

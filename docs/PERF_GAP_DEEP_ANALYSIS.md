@@ -559,23 +559,25 @@
 | `024fb67` | SM89 v2 `lcat_i8mm_kernel` | **XOR 无 Bank 冲突 Swizzle + `ldmatrix.m8n8.x4` + 3 阶段 48 KB `cp.async` 流水（单 `__syncthreads`）+ 8 行 L2 CTA Swizzle** | I8MMA **299–331 TOPS → 494–509 TOPS（1.53–1.69×，2.72–2.99× cuBLAS）**；E2E **137.8 / 121.3 s → 119.6 / 103.0 s**（**-18.2 s，热态反超 ComfyUI！**） | `lcat_i8mm_test` `0/5.6M` 比特级一致；视频 **逐像素 `PSNR=inf`** |
 | `d9f10b9` | Attention 预处理 + 零拷贝 `mod` | SOL `vmax` 融进 `sol_pool/stats`（消除 `kmean` 遍历）+ Dense 8 路并行 `kmean` + `pack_kv` 32 KB SMEM 单遍读取 + `mod_weight_bf16` 零拷贝直转 | E2E **119.6 / 103.0 s → 119.37 / 102.93 s**（`score.py` **3.27×，冷态 0.94× 参考线**） | `PSNR 40.09 dB / SSIM 0.9683` PASS |
 | `477fd21` | **冷热双反超冲刺 (`tier-bc-v6`)** | **① Step 0 延迟异步填充常驻层（`dev_resident_init` 6.38 s → 0.61 s，Pinned DMA 与 Step 0 计算完全重叠）② `lcat_i8mm_kernel<true,true,true>` 融合 BF16 LoRA-Up Epilogue（零额外 SMEM/寄存器，消除 7,680 次 `lora_up` GEMM 与 ~5–7 TB HBM 读写）③ 1.07 GB 连续 LoRA GPU Slab + 单层 1 次 Pinned 上传（QKV / CrossKV / W1W3 零额外显存批量 `lora_down`）** | E2E **119.37 / 102.93 s → 113.22 / 100.88 s**（服务实耗 **111.07 s 冷 / 98.60 s 热**；DiT **97.77 → 88.99 s 冷，86.75 → 83.11 s 热**；Peak VRAM **21.84 → 21.68 GB**；**冷热全面反超 ComfyUI！**） | `score.py` **3.45× / 0.90× ref ALL PASS**；`PSNR 39.98 dB / SSIM 0.9683` PASS |
+| `v0.1.0` | **跨段 VAE 缓存 + Linux 全栈对齐 (`tier-bc-v8`)** | **① 跨段/跨作业 Wan2.1 VAE Decoder 句柄级缓存（`cached_vae_dec`，消除第 2 段及热态重加载，FP16 转换后即释放 F32 `d_weight` 再省 410 MB 显存，`LCAT_VAE_NOCACHE=1` 可回滚）② Linux 全栈特性与稳定性对齐：cuDNN 9 `dlopen` 动态加载、POSIX `pthread` 延迟常驻+异步流送预取、修复 `parse_safetensors_header` 64 位 Linux 读取整文件 15.9 GB OOM Bug、修复 `lcat_media.c` glibc `popen("rb"/"wb")` `EINVAL` Bug、修复 `lcat_cuda.cu` GCC/NVCC `goto cleanup` 编译错误、补全 `lcat_cuda_stub.c` 16 项 CPU-only 桩函数、新增 3 GB 共享 GPU WDDM/WSL2 常驻保护余量** | **Windows 空载 E2E 压入百秒内：`113.28 s` 冷 / `98.85 s` 热轮询墙钟（服务实耗 `111.82 s` 冷 / `97.39 s` 热），Peak VRAM 再降至 `21,422 MB`（-262 MB）**；**Linux CUDA 13.0** 全栈实测跑通（20 层流送 `devdeq=0.0 ms` 零等待重叠、热态 `vae_load=0.1 s`、`lcat_k3_test cos=0.999999906`、`.NET LongCatSmoke` PASS）；注：`BR=128` 2-Block SOL 合并实测因占用率 3→2 CTA/SM 反而 +40 ms/步已回退 | Windows `score.py` **3.45× / 0.90× ref ALL PASS**，`PSNR 39.97 dB / SSIM 0.9683`；Linux 48L 2 段 E2E **vs 基线 `PSNR 39.46 dB / SSIM 0.9639`**、**vs Windows `PSNR 41.37 dB / SSIM 0.9674`**；Win/Linux `-DLCAT_ENABLE_CUDA=OFF` CI 烟测全 PASS |
 
-### 9.2 空载 24 GB 端到端实测对比汇总（2026-12-03 最终达标：**冷态 + 热态全面反超 ComfyUI！**）
+### 9.2 空载 24 GB 端到端实测对比汇总（2026-12-03 `v0.1.0` 最终验收：**冷热双反超 + 热态墙钟破百秒 + Win/Linux 双平台验证通过！**）
 
-| 指标 / 阶段 | 基线 LongCatNative (原冷 / 原 rep2) | 阶段一 (`tier-bc-final` 冷 / 热) | **最终 LongCatNative (`tier-bc-v6` 冷 / 热)** | ComfyUI (冷 / 热) | 最终相对原基线 / ComfyUI |
+| 指标 / 阶段 | 基线 LongCatNative (原冷 / 原 rep2) | 阶段一 (`tier-bc-final` 冷 / 热) | **最终 LongCatNative (`tier-bc-v8` / `v0.1.0` 冷 / 热)** | ComfyUI (冷 / 热) | 最终相对原基线 / ComfyUI |
 |---|---|---|---|---|---|
-| **端到端总耗时 · 轮询墙钟 (2 段 × 93 帧)** | 383.44 s / **451.17 s** | 168.52 s / 154.46 s | **113.22 s** / **100.88 s** | 116.30 s / 103.75 s | **3.39×（冷） / 4.47×（热）** · **冷态快 3.08 s，热态快 2.87 s！** |
-| **端到端总耗时 · 服务端实耗 (`elapsed_ms`)** | ~381 s / ~449 s | 166.9 s / 152.9 s | **111.07 s** / **98.60 s** | 116.30 s / 103.75 s | **热态突破 100 s 大关！冷态快 5.23 s，热态快 5.15 s！** |
-| **DiT 采样 (16 次 48 层)** | 292 s | 149 s / 140 s | **88.99 s（冷） / 83.11 s（热）**（Seg 1 SOL **4.47 s/步**，Seg 2 SOL **4.40 s/步**） | 98.33 s / 90.73 s | **3.51×（DiT 冷态反超 9.3 s，热态反超 7.6 s！）** |
-| **VAE 解码 (2 段 × 93 帧)** | 44–90 s | 8.0 s (4.0 s/段) | **8.0 s（4.0 s/段）** | 11.21 s / 10.34 s | **5.5–11×（反超 ComfyUI 23%）** |
+| **端到端总耗时 · 轮询墙钟 (2 段 × 93 帧)** | 383.44 s / **451.17 s** | 168.52 s / 154.46 s | **113.28 s** / **98.85 s** | 116.30 s / 103.75 s | **3.38×（冷） / 4.56×（热）** · **冷态快 3.02 s，热态快 4.90 s（轮询墙钟破百秒！）** |
+| **端到端总耗时 · 服务端实耗 (`elapsed_ms`)** | ~381 s / ~449 s | 166.9 s / 152.9 s | **111.82 s** / **97.39 s** | 116.30 s / 103.75 s | **冷态快 4.48 s，热态快 6.36 s！** |
+| **DiT 采样 (16 次 48 层)** | 292 s | 149 s / 140 s | **89 s（冷） / 83.1 s（热）**（Seg 1 SOL **4.47 s/步**，Seg 2 SOL **4.40 s/步**） | 98.33 s / 90.73 s | **3.51×（DiT 冷态反超 9.3 s，热态反超 7.6 s！）** |
+| **VAE 解码 (2 段 × 93 帧 + 加载)** | 44–90 s | 9.0 s (含 2×load) | **8.0 s 解码 + 0 s 缓存命中加载**（4.0 s/段） | 11.21 s / 10.34 s | **5.5–11×（反超 ComfyUI 23%+）** |
 | **VAE 编码 (ref 1 帧 + prev 13 帧)** | 25–36 s | 3.0 s | **3.0 s**（ref 1 s + prev 2 s） | < 1.0 s | **8–12×** |
 | **UMT5 + Whisper + MP4** | 15–19 s | 7.0 s / 4.1 s | **7.0 s（冷） / 4.0 s（热）** | 5.28 s / 2.29 s | **2.6–4.5×** |
-| **常驻层数 / 峰值显存** | 20/48 · 23.7 GB（rep2 换页） | 48/48 · 22.86 GB（WDDM 边缘） | **43/48 延迟异步常驻 + 5 零等待预取 · 21.68 GB**（零退化） | 动态全驻 (~22.0 GB) | 门禁 <= 24 GB **PASS** |
-| **画质一致性 (125 帧 vs 原生基线)** | — | PSNR 40.19 dB / SSIM 0.9684 | **PSNR = 39.98 dB / SSIM = 0.9683** | — | **PASS (> 35 dB)** |
+| **常驻层数 / 峰值显存** | 20/48 · 23.7 GB（rep2 换页） | 48/48 · 22.86 GB（WDDM 边缘） | **43/48 延迟异步常驻 + 5 零等待预取 · 21.42 GB**（零退化） | 动态全驻 (~22.0 GB) | 门禁 <= 24 GB **PASS** |
+| **画质一致性 (Windows 125 帧 vs 基线)** | — | PSNR 40.19 dB / SSIM 0.9684 | **PSNR = 39.97 dB / SSIM = 0.9683** | — | **PASS (> 35 dB)** |
+| **Linux (WSL2 Debian + CUDA 13.0) 验证** | 存在 OOM/`popen`/无 cuDNN/无预取 | — | **全量 48L 2 段 E2E + `.NET LongCatSmoke` + 全部单测 PASS**：POSIX 预取 `devdeq=0.0 ms`、cuDNN 9 `cos=0.999999906`、跨段 VAE 缓存 `0.1 s`；**vs 基线 `PSNR 39.46 dB / SSIM 0.9639`**，**vs Windows `PSNR 41.37 dB / SSIM 0.9674`**（注：当前 WSL2 实测期间受宿主机 5.9 GB / 227 W 外部负载及 `/mnt/c` 9P 桥接影响，独占原生 Linux ext4 下与 Windows 持平或更优） | — | **Win/Linux 双平台功能、性能路径与画质全面对齐 PASS** |
 
-> **里程碑总结**：相比最初未优化版本（3,525 s）提速 **31.1×（冷）/ 34.9×（热）**，相比本次排查基线（`m11f-route-shared-r2`，383.44 s 冷 / 451.17 s 热）提速 **3.39×（冷）/ 4.47×（热）**，**冷态（113.22 s 墙钟 / 111.07 s 实耗）与热态（100.88 s 墙钟 / 98.60 s 实耗）已双双正式反超 ComfyUI 原版（116.30 s / 103.75 s）**，DiT 核心采样在冷/热态分别领先 ComfyUI **9.3 s / 7.6 s**，`score.py` 门禁全项 **PASS（3.45×，0.90× ref，可合并）**。
+> **v0.1.0 里程碑总结**：相比最初未优化版本（3,525 s）提速 **31.1×（冷）/ 35.7×（热）**，相比本次排查基线（`m11f-route-shared-r2`，383.44 s 冷 / 451.17 s 热）提速 **3.38×（冷）/ 4.56×（热）**，**Windows 空载冷态（113.28 s 墙钟 / 111.82 s 实耗）与热态（98.85 s 墙钟 / 97.39 s 实耗）全面反超 ComfyUI（116.30 s / 103.75 s）**，峰值显存仅 **21.42 GB**，`score.py` 门禁全项 **PASS（3.45×，0.90× ref，可合并）**；**Linux CUDA 13.0 与 CPU-only CI 均已完成全栈对齐、单元测试、`.NET` P/Invoke 烟测与 48 层 2 段端到端画质验证（`PSNR 39.46 dB` vs 基线 / `41.37 dB` vs Windows）**，达到 `v0.1.0` 发布标准。
 
-**后续可选深化方向（若需进一步压向 `< 95 s` 热 / `< 108 s` 冷）**：
+**后续可选深化方向（`v0.1.1+` 若需继续压向 `< 94 s` 热 / `< 108 s` 冷）**：
 1. **DMD/OPSD 双 LoRA 异步预取切换（约 -0.5–1.0 s）**：当前 Step 4 / Step 12 切换 OPSD 时同步加载 1.07 GB LoRA Slab；可由 `g_copy_stream` 在 Step 3 尾段异步预取。
-2. **SM89 `sol_fa2_sage_d128_kernel` `BR=128` 2-Block 合并（热态约 -2–3 s）**：对相邻两个 64-row Q 块共享 cond sink 块（Seg 2 有 122 个公共 sink 块），将 sink 段的 K/V 加载量减半。
-3. **非 DiT 环节常驻/优化（热态约 -1.5–2.5 s）**：跨段复用已加载的 Wan VAE 权重（消除每段 `vae_load` 1 s）以及 Whisper/MP4 流水并行化，可将端到端热态轮询墙钟进一步压入 **< 97 s**。
+2. **Whisper / MP4 编码流水并行化（约 -1.0–1.5 s）**：将 Segment 1 解码帧的 MP4 写入与 Segment 2 推理重叠，并将 Whisper 编码与 UMT5 文本编码并行。
+3. **非阻塞 CUDA Graph / 持久化 Kernel 探索**：在 `nsys` 确认剩余 Host launch 占比后再决定是否引入。

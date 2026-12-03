@@ -9,18 +9,25 @@
  * payload) so discovery is instant even for 15 GB files. */
 static int parse_safetensors_header(const char *path, int *tensor_count,
                                     char *dtype_out, size_t dtype_size) {
-    if (!tensor_count) return 0;
+    if (!tensor_count || !path) return 0;
     *tensor_count = 0;
-    size_t size = 0;
-    unsigned char *buf = lcat_read_file(path, &size);
-    if (!buf || size < 16) { free(buf); return 0; }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    unsigned char len_buf[8];
+    if (fread(len_buf, 1, 8, fp) != 8) { fclose(fp); return 0; }
 
-    uint64_t hlen = lcat_read_u64le(buf);
-    if (hlen == 0 || hlen > size - 8 || hlen > (64u << 20)) { free(buf); return 0; }
+    uint64_t hlen = lcat_read_u64le(len_buf);
+    if (hlen == 0 || hlen > (64u << 20)) { fclose(fp); return 0; }
 
-    char *json_text = lcat_strndup((const char *)buf + 8, (size_t)hlen);
-    free(buf);
-    if (!json_text) return 0;
+    char *json_text = (char *)malloc((size_t)hlen + 1);
+    if (!json_text) { fclose(fp); return 0; }
+    if (fread(json_text, 1, (size_t)hlen, fp) != (size_t)hlen) {
+        free(json_text);
+        fclose(fp);
+        return 0;
+    }
+    json_text[hlen] = 0;
+    fclose(fp);
 
     cJSON *root = cJSON_Parse(json_text);
     free(json_text);

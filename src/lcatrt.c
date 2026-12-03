@@ -144,6 +144,11 @@ void LCATRT_CALL lcatrt_destroy(lcatrt_handle *handle) {
         usleep(10000);
 #endif
     }
+    if (handle->cached_vae_dec) {
+        lcat_wan21_vae_decoder_free((lcat_wan21_vae_decoder *)handle->cached_vae_dec);
+        handle->cached_vae_dec = NULL;
+        handle->cached_vae_dec_path[0] = 0;
+    }
     free(handle);
 }
 
@@ -1135,11 +1140,32 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
          * (falls back to full release automatically when free VRAM < 5.5 GB). */
         lcat_dit_release_workspace();
 
-        /* K6: load VAE decoder only after sampling, release before next segment. */
+        /* K6/v7: load Wan2.1 VAE decoder once and reuse across segments & jobs
+         * (~312 MB in NDHWC FP16, eliminates ~1 s/seg reload). Set LCAT_VAE_NOCACHE=1
+         * to force load/free per segment. */
         gen_progress(job, "vae_load", 0, 100);
-        decoder = lcat_wan21_vae_decoder_load(h->models.vae.path,
-                                              job->error, sizeof(job->error));
-        if (!decoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
+        {
+            const char *vnc = getenv("LCAT_VAE_NOCACHE");
+            const int vae_cache_on = !(vnc && *vnc && *vnc != '0');
+            if (vae_cache_on && h->cached_vae_dec &&
+                strcmp(h->cached_vae_dec_path, h->models.vae.path) == 0) {
+                decoder = (lcat_wan21_vae_decoder *)h->cached_vae_dec;
+            } else {
+                if (h->cached_vae_dec) {
+                    lcat_wan21_vae_decoder_free((lcat_wan21_vae_decoder *)h->cached_vae_dec);
+                    h->cached_vae_dec = NULL;
+                    h->cached_vae_dec_path[0] = 0;
+                }
+                decoder = lcat_wan21_vae_decoder_load(h->models.vae.path,
+                                                      job->error, sizeof(job->error));
+                if (!decoder) { status = LCATRT_ERR_MODEL; goto cleanup; }
+                if (vae_cache_on) {
+                    h->cached_vae_dec = decoder;
+                    snprintf(h->cached_vae_dec_path, sizeof(h->cached_vae_dec_path),
+                             "%s", h->models.vae.path);
+                }
+            }
+        }
         gen_progress(job, "vae_load", 100, 100);
         k5_phase(job, "vae_load", (lcat_wall_sec() - t0) * 1000.0);
 
@@ -1153,7 +1179,8 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
             status = LCATRT_ERR_GENERATE; goto cleanup;
         }
         gen_progress(job, "vae_decode_done", 100, 100);
-        lcat_wan21_vae_decoder_free(decoder);
+        if (decoder != (lcat_wan21_vae_decoder *)h->cached_vae_dec)
+            lcat_wan21_vae_decoder_free(decoder);
         decoder = NULL;
         gen_progress(job, "vae_release", 100, 100);
         k5_phase(job, "vae_release", (lcat_wall_sec() - t0) * 1000.0);
@@ -1239,7 +1266,13 @@ cleanup:
     for (int s = 0; s < 3; ++s) lcat_f32_free(&all_layers_sp[s]);
     lcat_f32_free(&ctx3);
     lcat_segment_plan_free(&sched);
-    lcat_wan21_vae_decoder_free(decoder);
+    if (decoder && decoder != (lcat_wan21_vae_decoder *)h->cached_vae_dec)
+        lcat_wan21_vae_decoder_free(decoder);
+    if (status != LCATRT_OK && h->cached_vae_dec) {
+        lcat_wan21_vae_decoder_free((lcat_wan21_vae_decoder *)h->cached_vae_dec);
+        h->cached_vae_dec = NULL;
+        h->cached_vae_dec_path[0] = 0;
+    }
     lcat_wan21_vae_encoder_free(encoder);
     if (cond_cache_inited) lcat_dit_cache_free(&cond_cache);
     if (combined_audio_path[0]) remove(combined_audio_path);
@@ -1974,7 +2007,6 @@ int LCATRT_CALL lcatrt_tensor_info(const char *path, const char *tensor_name,
     char err[512];
     lcat_st_header h;
     if (!lcat_st_open(path, &h, err, sizeof(err))) {
-        snprintf(err, sizeof(err), "cannot open safetensors: %s", err);
         return LCATRT_ERR_MODEL;
     }
     cJSON *root = cJSON_CreateObject();

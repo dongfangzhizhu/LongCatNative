@@ -557,6 +557,20 @@ int lcat_cuda_dev_gemm_i8_mma_fused_bf16(const void *a, int64_t m, int64_t k,
     (void)a; (void)m; (void)k; (void)b; (void)n; (void)xs; (void)ws;
     (void)bi; (void)o; return 0;
 }
+int lcat_cuda_dev_gemm_i8_mma_fused_bf16_lora(
+    const void *a, int64_t m, int64_t k,
+    const void *b, int64_t n,
+    const float *xs, const float *ws, const float *bi,
+    const void *lh, int64_t lld, const void *lu, int64_t lr, void *o) {
+    (void)a; (void)m; (void)k; (void)b; (void)n; (void)xs; (void)ws;
+    (void)bi; (void)lh; (void)lld; (void)lu; (void)lr; (void)o; return 0;
+}
+int lcat_cuda_dev_lora_down_bf16(const void *x, int64_t rows, int64_t in_dim,
+                                 const void *dn, int64_t total_rank,
+                                 float scale, const void **out_h) {
+    (void)x; (void)rows; (void)in_dim; (void)dn; (void)total_rank;
+    (void)scale; (void)out_h; return 0;
+}
 int lcat_cuda_dev_scale_i32_bf16(const void *a, const float *xs,
                                  const float *ws, const float *bi,
                                  int64_t m, int64_t n, void *o) {
@@ -666,3 +680,65 @@ int lcat_cuda_compute_wait_copy(int slot) { (void)slot; return 0; }
 int lcat_cuda_compute_record(int slot) { (void)slot; return 0; }
 int lcat_cuda_copy_wait_compute(int slot) { (void)slot; return 0; }
 int lcat_cuda_copy_stream_sync(void) { return 0; }
+int lcat_cuda_matmul_bf16_bt(const lcat_f32_tensor *a, const uint16_t *b_bf16,
+                             int64_t k, int64_t n, lcat_f32_tensor *out) {
+    (void)a; (void)b_bf16; (void)k; (void)n; (void)out; return 0;
+}
+size_t lcat_cuda_dev_block_bytes(const void *p) { (void)p; return 0; }
+int lcat_cuda_bf16_to_f32_dev(const uint16_t *src, float *dst, size_t n) {
+    (void)src; (void)dst; (void)n; return 0;
+}
+int lcat_cuda_dev_gemm_i8_mma(const void *a, int64_t m, int64_t k,
+                              const void *b, int64_t n, void *acc) {
+    (void)a; (void)m; (void)k; (void)b; (void)n; (void)acc; return 0;
+}
+int lcat_cuda_dev_gemm_i8_mma_fused(const void *a, int64_t m, int64_t k,
+                                    const void *b, int64_t n,
+                                    const float *xs, const float *ws,
+                                    const float *bi, float *o) {
+    (void)a; (void)m; (void)k; (void)b; (void)n; (void)xs; (void)ws;
+    (void)bi; (void)o; return 0;
+}
+int lcat_cuda_dev_linear_i8_mma(const float *x, int64_t m, int64_t k,
+                                const void *w, const float *ws, int64_t n,
+                                const float *b, void *q, float *xs, void *acc,
+                                float *o) {
+    (void)x; (void)m; (void)k; (void)w; (void)ws; (void)n; (void)b;
+    (void)q; (void)xs; (void)acc; (void)o; return 0;
+}
+int lcat_cuda_dev_linear_i8_mma_fused(const float *x, int64_t m, int64_t k,
+                                      const void *w, const float *ws, int64_t n,
+                                      const float *b, void *q, float *xs,
+                                      float *o) {
+    (void)x; (void)m; (void)k; (void)w; (void)ws; (void)n; (void)b;
+    (void)q; (void)xs; (void)o; return 0;
+}
+int lcat_cuda_dev_upload_async_bytes(void *dev, const void *host, size_t bytes) {
+    (void)dev; (void)host; (void)bytes; return 0;
+}
+int lcat_cuda_dev_layernorm_eps(const float *x, const float *g, const float *b,
+                                int64_t r, int64_t d, float eps, float *o) {
+    (void)x; (void)g; (void)b; (void)r; (void)d; (void)eps; (void)o; return 0;
+}
+int lcat_cuda_dev_silu_mul_bf16(const float *a, const float *b, int64_t n,
+                                void *o) {
+    (void)a; (void)b; (void)n; (void)o; return 0;
+}
+int lcat_cuda_dev_gemm_bf16(const void *a, int64_t m, int64_t k,
+                            const void *w, int64_t n, const float *b,
+                            float *o) {
+    (void)a; (void)m; (void)k; (void)w; (void)n; (void)b; (void)o; return 0;
+}
+int lcat_cuda_dev_lora_fold_bf16(void *w, int64_t id, int64_t od,
+                                 const void *dn, int64_t rk, const void *up,
+                                 float sc) {
+    (void)w; (void)id; (void)od; (void)dn; (void)rk; (void)up; (void)sc;
+    return 0;
+}
+int lcat_cuda_dev_gelu(const float *x, int64_t n, float *out) {
+    (void)x; (void)n; (void)out; return 0;
+}
+int lcat_cuda_vae_nearest2x_dev_strided(const float *s, size_t ss, float *d,
+                                        size_t ds, int c, int h, int w) {
+    (void)s; (void)ss; (void)d; (void)ds; (void)c; (void)h; (void)w; return 0;
+}

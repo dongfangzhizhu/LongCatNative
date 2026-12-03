@@ -232,7 +232,7 @@ lcat_mp4_writer *lcat_media_mp4_open(lcatrt_handle *h, const char *output,
             return NULL;
         }
     }
-    w->pipe = LCAT_POPEN(cmd, "wb");
+    w->pipe = LCAT_POPEN(cmd, LCAT_POPEN_WB);
     if (!w->pipe) {
         free(w->interleaved); free(w);
         if (error && error_size) snprintf(error, error_size, "failed to start ffmpeg encoder");
@@ -449,7 +449,7 @@ int lcat_media_write_mp4(lcatrt_handle *h, const char *output,
         goto cleanup;
     }
 
-    pipe = LCAT_POPEN(cmd, "wb");
+    pipe = LCAT_POPEN(cmd, LCAT_POPEN_WB);
     if (!pipe) {
         if (error && error_size) snprintf(error, error_size, "failed to start ffmpeg encoder");
         lcat_set_error(h, "failed to start ffmpeg encoder: %s", output);
@@ -500,7 +500,7 @@ cleanup:
 
 static unsigned char *read_binary_pipe(const char *cmd, size_t *out_size,
                                        int *out_rc) {
-    FILE *pipe = LCAT_POPEN(cmd, "rb");
+    FILE *pipe = LCAT_POPEN(cmd, LCAT_POPEN_RB);
     unsigned char *buf = NULL;
     size_t cap = 65536, len = 0;
     int rc = -1;

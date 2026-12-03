@@ -31,6 +31,8 @@
 #    define LCAT_POPEN  popen
 #    define LCAT_PCLOSE pclose
 #  endif
+#  define LCAT_POPEN_RB "rb"
+#  define LCAT_POPEN_WB "wb"
 #else
 #  include <unistd.h>
 #  include <sys/types.h>
@@ -38,6 +40,9 @@
 #  define LCAT_PATH_SEP '/'
 #  define LCAT_POPEN  popen
 #  define LCAT_PCLOSE pclose
+/* POSIX/glibc popen() rejects "rb"/"wb" with EINVAL; pipes are always binary. */
+#  define LCAT_POPEN_RB "r"
+#  define LCAT_POPEN_WB "w"
 #endif
 
 /* --- small utilities (lcat_util.c) ------------------------------------- */
@@ -197,6 +202,8 @@ struct lcatrt_handle {
     int  busy;
     char last_error[2048];
     lcat_model_catalog models;
+    void *cached_vae_dec;
+    char cached_vae_dec_path[1200];
 };
 
 /* Acquire/release the single generation slot on a handle. */

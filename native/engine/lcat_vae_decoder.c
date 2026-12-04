@@ -532,11 +532,26 @@ static int norm_run(const float *x, const float *gamma, int channels,
                                  out, error, error_size);
 }
 
+/* LCAT_VAE_DUMP sequence number: one decode per segment, and the old code wrote
+ * the same 00_scaled.bin every time, so only the last segment survived.  Index
+ * the files instead (00_scaled_0.bin, 00_scaled_1.bin, ...) so a multi-segment
+ * run can be inspected per segment. */
+static int g_dump_index = -1;
+
 static void dump_stage(const char *dir, const char *name,
                        const float *data, size_t count) {
     if (!dir || !*dir) return;
+    /* LCAT_VAE_DUMP_ONLY=<substring> writes just the matching stages.  A full
+     * dump of a 33-frame segment is ~6 GB (06_up1 alone is 2.5 GB), and most
+     * investigations only need the input latent, so filtering keeps the A/B
+     * matrix from eating the disk. */
+    const char *only = getenv("LCAT_VAE_DUMP_ONLY");
+    if (only && *only && !strstr(name, only)) return;
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
+    if (g_dump_index >= 0)
+        snprintf(path, sizeof(path), "%s/%s_%d.bin", dir, name, g_dump_index);
+    else
+        snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
     FILE *f = fopen(path, "wb");
     if (!f) return;
     fwrite(data, sizeof(float), count, f);
@@ -2391,6 +2406,7 @@ int lcat_wan21_vae_decode(const lcat_wan21_vae_decoder *d,
         return vae_fail(error, error_size, "vae_decode: bad arguments");
     }
     const char *dump = getenv("LCAT_VAE_DUMP");
+    if (dump && *dump) ++g_dump_index;
     double prof = vae_now_ms();
     const size_t plane = (size_t)frames * height * width;
     float *act = (float *)malloc(LCAT_VAE_Z_DIM * plane * sizeof(float));

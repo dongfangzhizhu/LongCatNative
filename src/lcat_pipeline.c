@@ -150,7 +150,7 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
             cJSON_AddStringToObject(g, "sol_dense_blocks",
                                     lcat_json_str(request, "sol_dense_blocks", "0,1,46,47"));
             cJSON_AddNumberToObject(g, "sol_min_tokens",
-                                    lcat_json_int(request, "sol_min_tokens", 12288));
+                                    lcat_json_int(request, "sol_min_tokens", 16384));
         }
         cJSON_AddItemToArray(stages, stage("longcat_generate", "LongCat 1.6 端到端生成", 0.85,
                                            "umt5+whisper+dit_forward+wan_vae_decode", g));

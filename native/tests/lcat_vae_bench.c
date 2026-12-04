@@ -40,8 +40,27 @@ int main(void) {
     float *z = (float *)malloc(zn * sizeof(float));
     float *rgb = (float *)malloc(on * sizeof(float));
     if (!z || !rgb) { printf("host OOM\n"); return 1; }
-    for (size_t i = 0; i < zn; ++i)
-        z[i] = sinf((float)(i % 997) * 0.031f) * 0.5f;
+    /* VAE_BENCH_IN=<raw float32 latent>: decode a real latent instead of the
+     * synthetic sine.  This is what makes the decoder A/B cheap -- a full
+     * pipeline run is ~40 s, this is one decode of the same input, so any HF
+     * difference between two switch settings is purely the decoder.  The file
+     * is sampler-space (pre mean/std), matching what the engine feeds in. */
+    const char *in_path = getenv("VAE_BENCH_IN");
+    if (in_path && *in_path) {
+        FILE *f = fopen(in_path, "rb");
+        if (!f) { printf("could not open %s\n", in_path); return 1; }
+        size_t got = fread(z, sizeof(float), zn, f);
+        fclose(f);
+        if (got != zn) {
+            printf("%s has %zu floats, need %zu (16*%d*%d*%d)\n",
+                   in_path, got, zn, frames, h, w);
+            return 1;
+        }
+        printf("input %s\n", in_path);
+    } else {
+        for (size_t i = 0; i < zn; ++i)
+            z[i] = sinf((float)(i % 997) * 0.031f) * 0.5f;
+    }
 
     char error[1024] = {0};
     lcat_wan21_vae_decoder *decoder =

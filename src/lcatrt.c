@@ -675,7 +675,15 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         (float)lcat_json_double(req, "sol_start_percent", 0.15));
     sol_opts.sigma_end = k5_percent_to_sigma(
         (float)lcat_json_double(req, "sol_end_percent", 1.0));
-    sol_opts.min_tokens = lcat_json_int(req, "sol_min_tokens", 12288);
+    /* 16384, not 12288: 480x832 is 1560 tokens per latent frame, so t=7 is
+     * 10920 (dense) and t=9 is 14040.  At 12288 the t=9 segment silently
+     * switched to block-sparse, and a latent-level A/B (same image, audio,
+     * seed; dense vs sparse at t=9) shows sparse costs 10% whole-frame HF and
+     * up to 50% in the hair blocks, while saving nothing measurable in a
+     * cold single-job run (59.5 s vs 60.0 s).  Raising the threshold keeps
+     * 480x832 dense through t=9 and still leaves block-sparse active for the
+     * resolutions it was designed for (720p t=7 is ~24.6k tokens). */
+    sol_opts.min_tokens = lcat_json_int(req, "sol_min_tokens", 16384);
     sol_opts.dense_blocks = k5_parse_dense_blocks(
         lcat_json_str(req, "sol_dense_blocks", "0,1,46,47"));
     if (strcmp(mode, "sol") != 0) sol_opts.enabled = 0;
@@ -1812,7 +1820,7 @@ static void gen_run(gen_job *job) {
                 cJSON_AddStringToObject(sol, "dense_blocks",
                     lcat_json_str(req, "sol_dense_blocks", "0,1,46,47"));
                 cJSON_AddNumberToObject(sol, "min_tokens",
-                    lcat_json_int(req, "sol_min_tokens", 12288));
+                    lcat_json_int(req, "sol_min_tokens", 16384));
                 cJSON_AddStringToObject(sol, "token_aug_note",
                     "block-sparse routing (64 tokens per block)");
                 cJSON_AddItemToObject(result, "sol_attn", sol);

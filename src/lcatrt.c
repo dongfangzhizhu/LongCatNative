@@ -589,13 +589,23 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
      * smears the frame stack (see lcat_sampler.c and QUALITY.md §7).
      *
      * With `res_multistep` (now the default, LCAT_SAMPLER=euler pins the old
-     * behaviour) the measured envelope at 480x832 is:
-     *   t = 5 (17)  clean        t = 7 (25)  clean
-     *   t = 9 (33)  clean        t = 11 (45) grainy from ~16
-     *   t = 13 (53) grainy from ~16            t = 24 (93) unusable
-     * so 33 frames is the default: twice as few segments as 17, still inside the
-     * clean range.  Callers can ask for longer segments; the planner honours it. */
-    int seg_req = lcat_json_int(req, "segment_frames", 33);
+     * behaviour) the measured envelope at 480x832, 2.4 s / 60 frames, two runs
+     * per point (HF = mean Laplacian energy of the last 8 frames, higher is
+     * more micro-texture):
+     *
+     *   seg  t  segs  wall   HF_tail  in-segment dContrast
+     *    17  5   4    43.6    9.37    +0.5
+     *    25  7   3    39.0    9.70    +0.3   <- default
+     *    33  9   2    33.2    7.37    -3.7   (dense: 7.96, 38.0 s)
+     *    45 11   2    34.8    7.82    -5.7   (grainy from ~frame 16)
+     *
+     * 33 is the fastest and has the fewest seams, but at t = 9 the DiT trades
+     * micro-texture for temporal consistency: skin pores and hair strands are
+     * visibly smoothed (-24% HF, dense attention included, cond cache off is
+     * byte-identical).  25 keeps the texture and is still faster than 17, so it
+     * is the default; 17 is dominated on both axes.  Callers can ask for longer
+     * segments (they get a warning above 25), the planner honours it. */
+    int seg_req = lcat_json_int(req, "segment_frames", 25);
     int overlap = lcat_json_int(req, "overlap_frames", 1);
     float strength = (float)lcat_json_double(req, "audio_strength", 1.0);
     int ref_index = lcat_json_int(req, "ref_frame_index", 10);

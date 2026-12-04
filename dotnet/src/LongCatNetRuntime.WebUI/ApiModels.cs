@@ -45,7 +45,7 @@ public sealed class GenerateApiRequest
     public int? SolMinTokens { get; set; }
     public bool DryRun { get; set; } = false;
     /// <summary>Optional depth/length overrides. Leave null for the full model
-    /// (48 DiT layers, 33-frame segments, 512-token text).</summary>
+    /// (48 DiT layers, 25-frame segments, 512-token text).</summary>
     public int? DitLayers { get; set; }
     public int? Fps { get; set; }
     public int? SegmentFrames { get; set; }

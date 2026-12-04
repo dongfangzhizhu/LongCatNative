@@ -89,7 +89,7 @@ public sealed class LcatGenerateRequest
     /* Depth/length knobs.  These mirror the native request fields one-for-one so
      * a caller can request the reduced-work configuration the native regression
      * tests use (dit_layers=2, segment_frames=9, text_max_len=160) instead of
-     * always paying for the full 48-layer / 33-frame / 512-token path. */
+     * always paying for the full 48-layer / 25-frame / 512-token path. */
     public int? DitLayers { get; set; }
     public int? Fps { get; set; }
     public int? SegmentFrames { get; set; }

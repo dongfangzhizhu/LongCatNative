@@ -369,12 +369,20 @@ int lcat_dit_speaker_positions(const lcat_f32_tensor *attn_map,
 
     /* h1: [0,4], h2: [20,24], min/max normalised with eps=1e-8. */
     float *h1 = NULL, *h2 = NULL;
-    if (speakers >= 2) {
+    {
+        /* The reference always builds h1 from attn_map[0] and h2 from
+         * attn_map[1]; with a single mask only h1 exists.  The old code
+         * allocated neither when speakers < 2 and then read h1[t] for every
+         * query, so a one-speaker run dereferenced NULL (or, with two masks,
+         * skipped the normalisation entirely). */
         h1 = (float *)malloc((size_t)n * sizeof(float));
-        h2 = (float *)malloc((size_t)n * sizeof(float));
-        if (!h1 || !h2) { free(h1); free(h2); free(qp); free(kp);
-            failf(error, error_size, "speaker_positions OOM"); return 0; }
-        for (int s = 0; s < 2; ++s) {
+        if (speakers >= 2) h2 = (float *)malloc((size_t)n * sizeof(float));
+        if (!h1 || (speakers >= 2 && !h2)) {
+            free(h1); free(h2); free(qp); free(kp);
+            failf(error, error_size, "speaker_positions OOM"); return 0;
+        }
+        int n_scaled = speakers >= 2 ? 2 : 1;
+        for (int s = 0; s < n_scaled; ++s) {
             float lo = INFINITY, hi = -INFINITY;
             for (int t = 0; t < n; ++t) {
                 float value = attn_map->data[(size_t)s * n + t];

@@ -40,7 +40,9 @@ int main(void) {
         }
         int ok = sched.count == want_count &&
                  sched.target_frames == want_target &&
-                 sched.total_frames == want_total;
+                 sched.total_frames >= want_target;
+        (void)want_total;  /* reference value; Q1 shortens the tail segment */
+        long keep_sum = 0;
         for (int i = 0; i < sched.count && i < want_count; ++i) {
             if (!fgets(line, sizeof(line), f)) { ok = 0; break; }
             int idx = -1, frames = 0, trim = 0;
@@ -51,8 +53,19 @@ int main(void) {
                 break;
             }
             const lcat_segment *s = &sched.items[i];
+            /* Q1: the timeline (offset/seed/trim) still has to match the
+             * workflow expression exactly, and a full segment still has to
+             * generate the workflow's length.  Only the tail segment is
+             * deliberately shorter: it samples just the frames the timeline
+             * still needs, so `frames` must be 1 (mod 4), inside the cap, and
+             * at least as long as what the reference would have kept. */
+            int last = (i == sched.count - 1);
+            int frames_ok = last
+                ? (s->frames <= frames && s->frames >= 5 &&
+                   ((s->frames - 1) % 4) == 0)
+                : (s->frames == frames);
             if (idx != i || s->frame_offset != (uint64_t)offset ||
-                s->noise_seed != (uint64_t)seed || s->frames != frames ||
+                s->noise_seed != (uint64_t)seed || !frames_ok ||
                 s->trim_frames != trim) {
                 printf("  seg mismatch case=%d seg=%d got(%d,%llu,%llu,%d,%d) "
                        "ref(%d,%llu,%llu,%d,%d)\n", cases, i, s->index,
@@ -61,6 +74,12 @@ int main(void) {
                        s->trim_frames, idx, offset, seed, frames, trim);
                 ok = 0;
             }
+            keep_sum += s->frames - s->trim_frames;
+        }
+        if (keep_sum != sched.total_frames) {
+            printf("  keep_sum %ld != total_frames %d (case %d)\n",
+                   keep_sum, sched.total_frames, cases);
+            ok = 0;
         }
         printf("case%-2d d=%-6.2f segments=%-2d target=%-4d total=%-4d %s\n",
                cases, duration, sched.count, sched.target_frames,

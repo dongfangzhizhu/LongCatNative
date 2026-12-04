@@ -34,7 +34,15 @@ int lcat_segment_plan(double duration_sec, uint64_t base_seed,
         if (options->overlap_frames) overlap = options->overlap_frames;
         if (options->fps) fps = options->fps;
     }
-    if (segment_frames < 2 || overlap < 0 || overlap >= segment_frames || fps < 1 ||
+    /* Q1: a segment length is a latent budget, and the Wan2.1 VAE only maps
+     * n frames to an integer latent length when n == 1 (mod 4): the encoder
+     * uses (n-1)/4 + 1 latents and the decoder emits 4*t - 3 frames.  A value
+     * such as --segment-frames 30 used to reach the decoder as t = 8 and read
+     * one frame past the decoded buffer.  Round the cap down to 1 (mod 4) so
+     * every derived length is exact; 17/25/33/93 are unaffected. */
+    if (segment_frames >= 5)
+        segment_frames = 1 + 4 * ((segment_frames - 1) / 4);
+    if (segment_frames < 5 || overlap < 0 || overlap >= segment_frames || fps < 1 ||
         !isfinite(duration_sec) || duration_sec < 0.0) {
         failf(error, error_size, "segment_plan: bad options or duration");
         return 0;
@@ -76,18 +84,43 @@ int lcat_segment_plan(double duration_sec, uint64_t base_seed,
         failf(error, error_size, "segment_plan: OOM");
         return 0;
     }
+    /* Q1: size every segment to what the timeline still needs instead of
+     * unconditionally sampling a full `segment_frames` latent.
+     *
+     * The workflow loop always samples `length` frames and crops the tail, so
+     * a 0.68 s request with the default 93-frame segment sampled a 24-frame
+     * latent (t = (93-1)/4 + 1) to keep 17 frames.  That is ~5x the compute,
+     * and because the DiT's quality loss grows with the latent length the
+     * short clip inherited the damage of a long one (docs/QUALITY.md §3.1).
+     * Only the final segment can be short; the middle ones stay at `stride`
+     * kept frames, so `count` is unchanged.
+     *
+     * `frames` must stay 1 + 4k: the Wan2.1 VAE maps n frames to
+     * (n-1)/4 + 1 latents, and the decoder emits 4*t - 3 frames, so any other
+     * value silently reads past the decoded buffer (previously reachable by
+     * passing e.g. --segment-frames 30). */
+    int written = 0;
     for (int i = 0; i < count; ++i) {
+        int remaining = (int)target - written;   /* frames still missing */
+        int frames = i == 0 ? remaining : remaining + trim;
+        if (frames < trim + 1) frames = trim + 1;     /* keep >= 1 frame */
+        if (frames > segment_frames) frames = segment_frames;
+        frames = 1 + 4 * ((frames - 1 + 3) / 4);      /* round up to 1 + 4k */
+        if (frames > segment_frames)                  /* stay inside the cap */
+            frames = segment_frames;
+
         items[i].index = i;
         items[i].frame_offset = (uint64_t)i * (uint64_t)stride;
         items[i].noise_seed = base_seed + (uint64_t)i;
-        items[i].frames = segment_frames;
+        items[i].frames = frames;
         items[i].trim_frames = i == 0 ? 0 : trim;
+        written += frames - items[i].trim_frames;
     }
 
     schedule->items = items;
     schedule->count = count;
     schedule->target_frames = (int)target;
-    schedule->total_frames = overlap + count * stride;
+    schedule->total_frames = written;
     return 1;
 }
 

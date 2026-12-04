@@ -58,6 +58,25 @@ int lcat_sample_euler(const float *sigmas, int count,
                       lcat_f32_tensor *out,
                       char *error, size_t error_size);
 
+/* Q3: ComfyUI's `res_multistep` sampler (comfy/k_diffusion/sampling.py,
+ * sample_res_multistep with eta = 0).  The first step is plain Euler; every
+ * later step is the second-order exponential-integrator update from
+ * https://arxiv.org/pdf/2308.02157.  Same signature and same CONST/FLOW
+ * handling as lcat_sample_euler, so it is a drop-in replacement.  The
+ * reference LongCat workflow samples with res_multistep, not euler. */
+int lcat_sample_res_multistep(const float *sigmas, int count,
+                              const lcat_f32_tensor *noise,
+                              const lcat_f32_tensor *latent,
+                              const lcat_euler_options *options,
+                              lcat_sigma_predict_fn predict, void *user,
+                              lcat_f32_tensor *out,
+                              char *error, size_t error_size);
+
+/* 1 when the engine should use res_multistep for the two 4-step stages.
+ * LCAT_SAMPLER=euler pins the old first-order path; anything else (the
+ * default) selects res_multistep. */
+int lcat_sampler_use_multistep(void);
+
 /* J2: OPSD stage, 4 Euler steps on sigmas[0..4] with real random noise.
  * x0 = sigma*noise + (1-sigma)*latent, matching CONST.noise_scaling. */
 int lcat_sample_opsd4(const lcat_f32_tensor *noise,

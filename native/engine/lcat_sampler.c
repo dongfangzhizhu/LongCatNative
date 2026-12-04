@@ -183,6 +183,158 @@ int lcat_sample_euler(const float *sigmas, int count,
     return 1;
 }
 
+/* ------------------------------------------------------------------------ */
+/* Q3: ComfyUI `res_multistep`                                                */
+/* ------------------------------------------------------------------------ */
+int lcat_sampler_use_multistep(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LCAT_SAMPLER");
+        v = (e && (!strcmp(e, "euler") || !strcmp(e, "0"))) ? 0 : 1;
+    }
+    return v;
+}
+
+int lcat_sample_res_multistep(const float *sigmas, int count,
+                              const lcat_f32_tensor *noise,
+                              const lcat_f32_tensor *latent,
+                              const lcat_euler_options *options,
+                              lcat_sigma_predict_fn predict, void *user,
+                              lcat_f32_tensor *out,
+                              char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!sigmas || count < 2 || !latent || !latent->data || !options ||
+        !predict || !out) {
+        sigma_fail(error, error_size, "sample_res_multistep: bad arguments");
+        return 0;
+    }
+    size_t n = tensor_count(latent);
+    if (n == 0 || (options->add_noise &&
+                   (!noise || !noise->data || noise->ndim != latent->ndim ||
+                    tensor_count(noise) != n))) {
+        sigma_fail(error, error_size, "sample_res_multistep: bad tensors");
+        return 0;
+    }
+
+    float *x = (float *)malloc(n * sizeof(float));
+    float *next = (float *)malloc(n * sizeof(float));
+    float *den = (float *)malloc(n * sizeof(float));
+    float *old_den = (float *)malloc(n * sizeof(float));
+    float *noise_zero = NULL;
+    if (!x || !next || !den || !old_den) {
+        free(x); free(next); free(den); free(old_den);
+        sigma_fail(error, error_size, "sample_res_multistep: OOM");
+        return 0;
+    }
+
+    const float *noise_data = noise ? noise->data : NULL;
+    if (!options->add_noise) {
+        noise_zero = (float *)calloc(n, sizeof(float));
+        if (!noise_zero) {
+            free(x); free(next); free(den); free(old_den);
+            sigma_fail(error, error_size, "sample_res_multistep: OOM");
+            return 0;
+        }
+        noise_data = noise_zero;
+    }
+
+    /* CONST.noise_scaling(sigma[0], noise, latent). */
+    {
+        const float s = sigmas[0];
+        for (size_t i = 0; i < n; ++i)
+            x[i] = s * noise_data[i] + (1.0f - s) * latent->data[i];
+    }
+
+    lcat_f32_tensor xt = *latent;
+    int have_old = 0;
+    float old_sigma_down = 0.0f;
+    for (int step = 0; step < count - 1; ++step) {
+        lcat_f32_tensor v = {0};
+        xt.data = x;
+        if (!predict(&xt, sigmas[step], &v, user, error, error_size) || !v.data) {
+            free(v.data);
+            free(x); free(next); free(den); free(old_den); free(noise_zero);
+            if (error && error_size && !error[0])
+                sigma_fail(error, error_size,
+                           "sample_res_multistep: denoiser failed");
+            return 0;
+        }
+        if (options->step_cb &&
+            !options->step_cb(step, sigmas[step], sigmas[step + 1],
+                              &xt, &v, options->step_user,
+                              error, error_size)) {
+            free(v.data);
+            free(x); free(next); free(den); free(old_den); free(noise_zero);
+            if (error && error_size && !error[0])
+                sigma_fail(error, error_size,
+                           "sample_res_multistep: step callback failed");
+            return 0;
+        }
+        /* A flow model returns the velocity, so x0 = x - sigma*v is exactly
+         * what to_d()/calculate_denoised give in ComfyUI. */
+        const float sigma = sigmas[step];
+        const float sigma_down = sigmas[step + 1];
+        for (size_t i = 0; i < n; ++i)
+            den[i] = x[i] - sigma * v.data[i];
+
+        if (!have_old || sigma_down <= 0.0f) {
+            /* Euler: x + d * dt with d = v and dt = sigma_down - sigma. */
+            for (size_t i = 0; i < n; ++i)
+                next[i] = x[i] + v.data[i] * (sigma_down - sigma);
+        } else {
+            const double t = -log((double)sigma);
+            const double t_next = -log((double)sigma_down);
+            const double t_prev = -log((double)sigmas[step - 1]);
+            const double t_old = -log((double)old_sigma_down);
+            const double h = t_next - t;
+            if (fabs(h) < 1e-12) {
+                for (size_t i = 0; i < n; ++i)
+                    next[i] = x[i] + v.data[i] * (sigma_down - sigma);
+            } else {
+                const double c2 = (t_prev - t_old) / h;
+                const double phi1 = (exp(-h) - 1.0) / (-h);
+                const double phi2 = (phi1 - 1.0) / (-h);
+                const double b1 = isfinite(c2) && fabs(c2) > 1e-12
+                                      ? phi1 - phi2 / c2 : phi1;
+                const double b2 = isfinite(c2) && fabs(c2) > 1e-12
+                                      ? phi2 / c2 : 0.0;
+                const double eh = exp(-h);
+                for (size_t i = 0; i < n; ++i)
+                    next[i] = (float)(eh * (double)x[i] +
+                                      h * (b1 * (double)den[i] +
+                                           b2 * (double)old_den[i]));
+            }
+        }
+        memcpy(old_den, den, n * sizeof(float));
+        old_sigma_down = sigma_down;
+        have_old = 1;
+        free(v.data);
+        {
+            float *tmp = x; x = next; next = tmp;
+        }
+    }
+
+    /* CONST.inverse_noise_scaling(sigmas[-1], samples). */
+    {
+        const float last = sigmas[count - 1];
+        if (fabsf(1.0f - last) > 1e-12f)
+            for (size_t i = 0; i < n; ++i) x[i] /= (1.0f - last);
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->ndim = latent->ndim;
+    for (int i = 0; i < 4; ++i) out->shape[i] = latent->shape[i];
+    out->data = (float *)malloc(n * sizeof(float));
+    if (!out->data) {
+        free(x); free(next); free(den); free(old_den); free(noise_zero);
+        sigma_fail(error, error_size, "sample_res_multistep: output OOM");
+        return 0;
+    }
+    memcpy(out->data, x, n * sizeof(float));
+    free(x); free(next); free(den); free(old_den); free(noise_zero);
+    return 1;
+}
+
 int lcat_sample_opsd4(const lcat_f32_tensor *noise,
                       const lcat_f32_tensor *latent,
                       lcat_sigma_predict_fn predict, void *user,
@@ -202,8 +354,11 @@ int lcat_sample_opsd4(const lcat_f32_tensor *noise,
         return 0;
     }
     lcat_euler_options options = {1, NULL, NULL};
-    int ok = lcat_sample_euler(s1, n1, noise, latent, &options,
-                               predict, user, out, error, error_size);
+    int ok = lcat_sampler_use_multistep()
+                 ? lcat_sample_res_multistep(s1, n1, noise, latent, &options,
+                                             predict, user, out, error, error_size)
+                 : lcat_sample_euler(s1, n1, noise, latent, &options,
+                                     predict, user, out, error, error_size);
     lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
     if (!ok) lcat_f32_free(out);
     return ok;
@@ -226,8 +381,11 @@ int lcat_sample_dmd4(const lcat_f32_tensor *latent,
         return 0;
     }
     lcat_euler_options options = {0, NULL, NULL};
-    int ok = lcat_sample_euler(s2, n2, NULL, latent, &options,
-                               predict, user, out, error, error_size);
+    int ok = lcat_sampler_use_multistep()
+                 ? lcat_sample_res_multistep(s2, n2, NULL, latent, &options,
+                                             predict, user, out, error, error_size)
+                 : lcat_sample_euler(s2, n2, NULL, latent, &options,
+                                     predict, user, out, error, error_size);
     lcat_sigma_free(all); lcat_sigma_free(s1); lcat_sigma_free(s2);
     if (!ok) lcat_f32_free(out);
     return ok;

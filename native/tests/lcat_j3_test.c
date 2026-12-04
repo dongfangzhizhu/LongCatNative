@@ -1,4 +1,12 @@
-/* J3: DMD 4-step Euler sampling against ComfyUI's k-diffusion sampler. */
+/* J3: DMD 4-step sampling against ComfyUI's k-diffusion sampler.
+ *
+ * out_ref.bin    == comfy sample_euler (eta=0)      -> LCAT_SAMPLER=euler
+ * out_ref_ms.bin == comfy res_multistep (eta=0)     -> the default path
+ * Both are produced by native/tests/tools/gen_j2_multistep_ref.py --stage dmd
+ * (or by the older Euler dump for the first one).  The test follows whichever
+ * sampler LCAT_SAMPLER selects, so it pins parity for the active integrator
+ * instead of assuming Euler.
+ */
 #include "lcat_sampler.h"
 
 #include <math.h>
@@ -55,8 +63,11 @@ int main(void) {
     const char *dir = getenv("LCAT_J3_REF");
     if (!dir || !*dir) dir = "D:/AI/convert/digitalhuman/work/j3";
     float latent_data[N], ref[N];
+    const int want_ms = lcat_sampler_use_multistep();
     if (!read_f32(dir, "latent", latent_data, N) ||
-        !read_f32(dir, "out_ref", ref, N)) return 1;
+        !read_f32(dir, want_ms ? "out_ref_ms" : "out_ref", ref, N)) return 1;
+    printf("reference   %s (%s)\n", want_ms ? "res_multistep" : "euler",
+           want_ms ? "out_ref_ms.bin" : "out_ref.bin");
 
     lcat_f32_tensor latent = {0}, out = {0};
     latent.ndim = 2;

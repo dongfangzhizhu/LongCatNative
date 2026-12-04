@@ -74,7 +74,11 @@ public sealed class LcatGenerateRequest
     public bool Dual { get; set; }
     public bool UseBypassLora { get; set; } = true;
     public bool EnableSrAfter { get; set; }
-    public int OverlapFrames { get; set; } = 13;
+    /// <summary>Frames re-sampled from the previous segment.  The engine default
+    /// is 1: the reference workflow uses a single overlap frame, and 13 makes
+    /// every 33-frame segment advance only 20 frames, which multiplies the
+    /// cross-segment re-encode drift (docs/QUALITY.md §7.4).</summary>
+    public int OverlapFrames { get; set; } = 1;
     public double SolTau { get; set; } = 1.3;
     public double SolStartPercent { get; set; } = 0.15;
     public string? SolDenseBlocks { get; set; }
@@ -85,7 +89,7 @@ public sealed class LcatGenerateRequest
     /* Depth/length knobs.  These mirror the native request fields one-for-one so
      * a caller can request the reduced-work configuration the native regression
      * tests use (dit_layers=2, segment_frames=9, text_max_len=160) instead of
-     * always paying for the full 48-layer / 93-frame / 512-token path. */
+     * always paying for the full 48-layer / 33-frame / 512-token path. */
     public int? DitLayers { get; set; }
     public int? Fps { get; set; }
     public int? SegmentFrames { get; set; }

@@ -35,14 +35,17 @@ public sealed class GenerateApiRequest
     public double? DmdLoraStrength { get; set; }
     public double? OpsdLoraStrength { get; set; }
     public bool EnableSrAfter { get; set; }
-    public int OverlapFrames { get; set; } = 13;
+    /// <summary>Keep in step with the engine default (1) and the reference
+    /// workflow: 13 frames of overlap on a 33-frame segment leaves only 20 new
+    /// frames per segment and amplifies cross-segment re-encode drift.</summary>
+    public int OverlapFrames { get; set; } = 1;
     public double SolTau { get; set; } = 1.3;
     public double SolStartPercent { get; set; } = 0.15;
     public string? SolDenseBlocks { get; set; }
     public int? SolMinTokens { get; set; }
     public bool DryRun { get; set; } = false;
     /// <summary>Optional depth/length overrides. Leave null for the full model
-    /// (48 DiT layers, 93-frame segments, 512-token text).</summary>
+    /// (48 DiT layers, 33-frame segments, 512-token text).</summary>
     public int? DitLayers { get; set; }
     public int? Fps { get; set; }
     public int? SegmentFrames { get; set; }

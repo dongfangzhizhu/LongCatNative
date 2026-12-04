@@ -290,3 +290,80 @@ build-cuda\bin\lcat_k5_test.exe
 
 输出目录默认为 `work/m3`（gitignored）；face cache 默认
 `D:\AI\convert\digitalhuman\work\l5c`，可用 `LCAT_M3_FACE_DIR` 覆盖。
+
+## 9. v0.1.1 画质修复：采样器阶数 + 分段规划
+
+`docs/QUALITY.md`（LongCatCli）逐层排除了 VAE、RoPE、SAGE、FA2、bf16、条件帧缓存、
+音频、LoRA 等假设后，把「段内发糊、逐段累积、最后成噪点」定位到 **DiT 采样阶段**，
+根因是两个实现缺陷加三个派生缺陷。本节只记录已实测结果。
+
+### 9.1 根因：只实现了一阶 Euler
+
+参考工作流的 `KSampler` 选的是 `res_multistep`（二阶指数积分），原生引擎的
+`lcat_sample_opsd4` / `lcat_sample_dmd4` 只有一阶 Euler。flow matching 的 4 步积分里
+Euler 每步误差 O(h²)，`res_multistep` 用上一步导数做二阶修正后为 O(h³)；段内发糊
+正是「积分误差在 4 步里累积」的形状，也解释了为什么所有精度类开关（bf16/f32、SAGE、
+FA2、INT8）都测不出差异——它们改的是每步精度，不是积分阶数。
+
+`native/engine/lcat_sampler.c` 新增 `lcat_sample_res_multistep()`，逐行对照
+`comfy/k_diffusion/sampling.py:1462 res_multistep()`（`eta=0`、`cfg_pp=False` 分支）：
+
+| ComfyUI | 原生 |
+|---|---|
+| `t_fn(σ) = -log σ`，`h = t_next - t` | 同 |
+| `c2 = (t_prev - t_old) / h` | 同 |
+| `phi1_fn(-h) = expm1(-h)/(-h)`，`phi2_fn(-h)` | 同 |
+| `b1 = phi1 - phi2/c2`，`b2 = phi2/c2`（NaN→0） | 同（`c2→0` 时退化为 `b1=phi1, b2=0`） |
+| `x = sigma_fn(h)*x + h*(b1*denoised + b2*old_denoised)` | `x = exp(-h)*x + h*(b1*den + b2*old_den)` |
+| `sigma_down == 0` 或 `old_denoised is None` → Euler | 同 |
+| `noise_scaling` / `inverse_noise_scaling` | 同 |
+
+本模型 `predict` 返回速度 `v`，故 `den = x - σ*v` 即 ComfyUI 的 `denoised`。
+**NFE 不变**：`old_den` 复用上一步结果。
+
+对齐证据：`lcat_j2_test` / `lcat_j3_test` 用 ComfyUI 的 `res_multistep` 本体在
+`work/j2`（OPSD）、`work/j3`（DMD）的同一组输入上生成 `out_ref_ms.bin`
+（`native/tests/tools/gen_j2_multistep_ref.py`），原生实现与之
+**max 4.8e-07 / rms 1.4e-07**（OPSD）、**max 3.7e-09 / rms 1.7e-09**（DMD）；
+两条 Euler 路径对旧参考仍是 **max 0.0 / 7.5e-09**。两个测试都按
+`LCAT_SAMPLER` 选择参考文件，因此两种采样器都有 parity 断言。
+
+开关：`LCAT_SAMPLER`。不设 → `res_multistep`；`LCAT_SAMPLER=euler`（或 `0`）→ 旧行为。
+
+### 9.2 派生缺陷
+
+| 文件 | 缺陷 | 修复 |
+|---|---|---|
+| `native/engine/lcat_segment.c` | 每段无条件生成满 `segment_frames`：0.68 s 的片子也按 93 帧采样，短片子平白继承长段落的画质损失，算力浪费约 5× | 按剩余时长分配，只有末段可以短；`count` 不变 |
+| `native/engine/lcat_segment.c` | 段长未对齐 `1 (mod 4)`：`--segment-frames 30` 得到 `t=8`、解码 29 帧，转置循环越界读 | 段长向下取整到 `1+4k`，段内长度向上取整到 `1+4k` |
+| `native/engine/lcat_dit_audio.c` | `lcat_dit_speaker_positions()` 单说话人时 `h1` 未分配却被逐 query 解引用 | `h1` 无条件分配，`h2` 仅双人时分配 |
+| `src/lcatrt.c` | 高噪声段（DMD）与低噪声段（OPSD）切换 LoRA 时沿用上一套权重算出的条件帧 K/V | 换 adapter 时失效并重建 `lcat_dit_cond_cache` |
+| `src/lcatrt.c`、`dotnet/src/LongCatNetRuntime/LcatModels.cs`、`WebUI/ApiModels.cs` | 默认分段 93 / 重叠 13（33 帧 + 13 重叠只剩 20 新帧） | 改为 33 / 1，与 Help/README/Validator 一致 |
+
+### 9.3 修复后的安全分段长度
+
+480×832、multistep：
+
+| `segment_frames` | t | Euler | res_multistep |
+|---|---|---|---|
+| 17 | 5 | 干净 | 干净 |
+| 25 | 7 | 10 起发软，16 起重影 | 干净 |
+| 33 | 9 | 8 起发软，12 起重影 | 干净 |
+| 45 | 11 | 糊 | 16 起整幅起噪 |
+| 53 | 13 | 糊 | 整段起噪 |
+| 93 | 24 | 纯噪点 | 纯噪点 |
+
+默认值因此从 17 放宽到 **33**。t=11 以上仍会坏，那是模型的分辨率×时长上限，
+不是引擎缺陷。
+
+### 9.4 回归
+
+- `lcat_j2_test`：OPSD 阶段，Euler 参考 `max 0.0`；`res_multistep` 参考
+  `max 4.8e-07`；另校验 `sample_opsd4` 的分派与 `LCAT_SAMPLER` 一致。
+- `lcat_j3_test`：DMD 阶段，Euler `max 7.5e-09`、`res_multistep` `max 3.7e-09`
+  （按 `LCAT_SAMPLER` 选参考）。
+- `lcat_j6_test`：5 个时间轴用例 + 1104 组 `(segment_frames, overlap)` 的
+  `keep_sum == total_frames` 不变量全部通过。
+- 端到端出片矩阵（模式 / 分辨率 / 分段 / 采样器）见 `docs/QUALITY.md` §7 与
+  LongCatCli `q2/verify2/`。
+

@@ -581,8 +581,22 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     int max_len = lcat_json_int(req, "text_max_len", 512);
     int layers = lcat_json_int(req, "dit_layers", 48);
     int fps = lcat_json_int(req, "fps", 25);
-    int seg_req = lcat_json_int(req, "segment_frames", 93);
-    int overlap = lcat_json_int(req, "overlap_frames", 13);
+    /* Q3: the default used to be 93 frames (t = 24 latent frames), which is the
+     * configuration where the DiT output turns to mush from the second or third
+     * generated latent frame on.  That was never a segmentation problem: it was
+     * the sampler.  The reference workflow runs `res_multistep`, the engine only
+     * had first-order Euler, and a 4-step Euler integration of this flow model
+     * smears the frame stack (see lcat_sampler.c and QUALITY.md §7).
+     *
+     * With `res_multistep` (now the default, LCAT_SAMPLER=euler pins the old
+     * behaviour) the measured envelope at 480x832 is:
+     *   t = 5 (17)  clean        t = 7 (25)  clean
+     *   t = 9 (33)  clean        t = 11 (45) grainy from ~16
+     *   t = 13 (53) grainy from ~16            t = 24 (93) unusable
+     * so 33 frames is the default: twice as few segments as 17, still inside the
+     * clean range.  Callers can ask for longer segments; the planner honours it. */
+    int seg_req = lcat_json_int(req, "segment_frames", 33);
+    int overlap = lcat_json_int(req, "overlap_frames", 1);
     float strength = (float)lcat_json_double(req, "audio_strength", 1.0);
     int ref_index = lcat_json_int(req, "ref_frame_index", 10);
     int ref_range = lcat_json_int(req, "ref_mask_frame_range", 0);
@@ -1121,6 +1135,23 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
             !lcat_lora_set_active(&lora_ctx, LCAT_LORA_OPSD, opsd_strength,
                                   job->error, sizeof(job->error))) {
             status = LCATRT_ERR_MODEL; goto cleanup;
+        }
+        /* Q2: the condition K/V cache is only valid while the weights that
+         * produced it are the ones being applied.  self_attn k/v carry the
+         * adapter deltas, so the high-sigma stage's keys must not be replayed
+         * by the low-sigma stage.  The reference recomputes cond_kv from the
+         * cached block input on every step, which is adapter-agnostic; keep
+         * the faster K/V cache but drop it when the adapter changes. */
+        if (cond_cache_inited) {
+            lcat_dit_cache_free(&cond_cache);
+            cond_cache_inited = 0;
+            if (cond_cache_want && lat_h >= 2 && lat_w >= 2) {
+                const int dit_hw = (lat_h / 2) * (lat_w / 2);
+                const int cache_len = (seg_nref + seg_tc) * dit_hw;
+                cond_cache_inited = lcat_dit_cache_init_dtype(
+                    &cond_cache, layers, cache_len, cond_cache_dtype);
+            }
+            pctx.cond_cache = cond_cache_inited ? &cond_cache : NULL;
         }
         if (!lcat_sample_dmd4(&opsd, k5_predict, &pctx, &final,
                               job->error, sizeof(job->error))) {

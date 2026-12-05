@@ -23,8 +23,6 @@ extern "C" {
 #define LCAT_SR_BLOCKS      23
 #define LCAT_SR_RDBS        3
 #define LCAT_SR_CONVS_RDB   5
-#define LCAT_SR_FEAT        64
-#define LCAT_SR_GROW        32
 #define LCAT_SR_CONV_COUNT  (1 + LCAT_SR_BLOCKS * LCAT_SR_RDBS * LCAT_SR_CONVS_RDB + 5)
 
 typedef struct lcat_realesrgan_model lcat_realesrgan_model;

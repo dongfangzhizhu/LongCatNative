@@ -11,7 +11,6 @@ extern "C" {
 #endif
 
 #define LCAT_VAE_Z_DIM 16
-#define LCAT_VAE_RGB_CHANNELS 3
 
 typedef struct lcat_wan21_vae_decoder lcat_wan21_vae_decoder;
 

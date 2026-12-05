@@ -23,8 +23,6 @@ char *lcat_strndup(const char *s, size_t n) {
     return p;
 }
 
-void lcat_free(void *p) { free(p); }
-
 char *lcat_path_join(const char *a, const char *b) {
     if (!a || !b) return NULL;
     size_t la = strlen(a), lb = strlen(b);
@@ -67,23 +65,6 @@ int lcat_dir_exists(const char *p) {
 void lcat_ensure_dir(const char *p) {
     if (!p || lcat_dir_exists(p)) return;
     LCAT_MKDIR(p);
-}
-
-unsigned char *lcat_read_file(const char *path, size_t *size) {
-    if (size) *size = 0;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long n = ftell(f);
-    if (n < 0) { fclose(f); return NULL; }
-    rewind(f);
-    unsigned char *buf = (unsigned char *)malloc((size_t)n + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, (size_t)n, f);
-    fclose(f);
-    buf[got] = 0;
-    if (size) *size = got;
-    return buf;
 }
 
 uint64_t lcat_read_u64le(const unsigned char *p) {

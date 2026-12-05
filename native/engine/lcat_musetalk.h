@@ -22,7 +22,6 @@ extern "C" {
 #define LCAT_MT_AUDIO_TOKENS   50
 #define LCAT_MT_AUDIO_DIM      384
 #define LCAT_MT_LATENT_SIZE    32
-#define LCAT_MT_TIME_DIM       1280
 
 typedef struct lcat_musetalk_model lcat_musetalk_model;
 

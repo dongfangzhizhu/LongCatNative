@@ -48,7 +48,6 @@
 /* --- small utilities (lcat_util.c) ------------------------------------- */
 char *lcat_strdup(const char *s);
 char *lcat_strndup(const char *s, size_t n);
-void  lcat_free(void *p);
 
 /* Join two path components with the platform separator. */
 char *lcat_path_join(const char *a, const char *b);
@@ -59,8 +58,6 @@ int   lcat_dir_exists(const char *p);
 /* Ensure a directory exists (single level creation is enough for work dirs). */
 void  lcat_ensure_dir(const char *p);
 
-/* Read a whole file into a malloc'd buffer; *size receives the byte count. */
-unsigned char *lcat_read_file(const char *path, size_t *size);
 /* Read a little-endian 64-bit unsigned from a buffer. */
 uint64_t lcat_read_u64le(const unsigned char *p);
 
@@ -183,8 +180,8 @@ cJSON *lcat_pipeline_plan(cJSON *request, char *mode_out, size_t mode_size,
                           int *width_out, int *height_out);
 
 /* --- inference engine contract (native/engine/lcat_engine.c) ----------- */
-/* Returns a JSON array of not-yet-implemented kernels for this mode. */
-cJSON *lcat_engine_todo(const char *mode);
+/* Returns a JSON array of not-yet-implemented kernels for this mode.
+ * Declared in lcat_engine.h as lcat_engine_todo_json(). */
 
 /* --- M1 kernel diagnostics (native/engine/lcat_engine.c) --------------- */
 /* Self-test ConvRot + CPU reference operators, returning a JSON document. */

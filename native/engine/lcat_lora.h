@@ -73,7 +73,6 @@ int  lcat_lora_set_active(lcat_lora_ctx *ctx, lcat_lora_adapter_id adapter,
 const lcat_lora_module *lcat_lora_find_module(const lcat_lora_ctx *ctx,
                                               int layer,
                                               lcat_lora_module_id module);
-const char *lcat_lora_module_name(lcat_lora_module_id module);
 
 /* Bypass forward delta: out += up(down(x)) * (strength * alpha / rank).
  * x is [n, in_dim], delta is [n, out_dim]. Only the active adapter is used. */

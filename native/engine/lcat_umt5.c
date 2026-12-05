@@ -27,7 +27,7 @@
 /* Optional G8 profiling: LCAT_UMT5_TIMING=1 prints a phase breakdown to stderr.
  * The counters are process-global but the encoder is not re-entrant anyway. */
 static clock_t g_umt5_clock0;
-static double g_umt5_read = 0.0, g_umt5_linear = 0.0, g_umt5_call = 0.0;
+static double g_umt5_read = 0.0, g_umt5_call = 0.0;
 static int g_umt5_timing = -1;
 
 static double umt5_seconds(clock_t t0) {
@@ -37,10 +37,9 @@ static double umt5_seconds(clock_t t0) {
 static void umt5_timing_report(void) {
     if (g_umt5_timing != 1) return;
     fprintf(stderr,
-        "[UMT5 timing] total=%.3fs weight_read=%.3fs linear_read+transpose=%.3fs "
-        "cuda_calls=%.3fs other=%.3fs\n",
-        umt5_seconds(g_umt5_clock0), g_umt5_read, g_umt5_linear, g_umt5_call,
-        umt5_seconds(g_umt5_clock0) - g_umt5_read - g_umt5_linear - g_umt5_call);
+        "[UMT5 timing] total=%.3fs weight_read=%.3fs cuda_calls=%.3fs other=%.3fs\n",
+        umt5_seconds(g_umt5_clock0), g_umt5_read, g_umt5_call,
+        umt5_seconds(g_umt5_clock0) - g_umt5_read - g_umt5_call);
 }
 
 static void failf(char *error, size_t size, const char *fmt, ...) {
@@ -550,7 +549,7 @@ int lcat_umt5_encode_text(const char *model_path, const char *text,
         g_umt5_timing = (t && *t && strcmp(t, "0") != 0) ? 1 : 0;
     }
     g_umt5_clock0 = clock();
-    g_umt5_read = g_umt5_linear = g_umt5_call = 0.0;
+    g_umt5_read = g_umt5_call = 0.0;
     if (!lcat_cuda_runtime_available()) {
         failf(error, error_size, "%s", lcat_cuda_last_error());
         return 0;
@@ -578,13 +577,6 @@ int lcat_umt5_encode_text(const char *model_path, const char *text,
         clock_t lcat_t0 = clock();                                             \
         int lcat_ok = load_f32(&h, (name), &(var), error, error_size);         \
         if (g_umt5_timing == 1) g_umt5_read += umt5_seconds(lcat_t0);          \
-        if (!lcat_ok) goto cleanup;                                            \
-    } while (0)
-#define LCAT_LOAD_LINEAR(name, var)                                            \
-    do {                                                                       \
-        clock_t lcat_t0 = clock();                                             \
-        int lcat_ok = load_linear(&h, (name), &(var), error, error_size);      \
-        if (g_umt5_timing == 1) g_umt5_linear += umt5_seconds(lcat_t0);        \
         if (!lcat_ok) goto cleanup;                                            \
     } while (0)
 #define LCAT_CALL(call)                                                        \

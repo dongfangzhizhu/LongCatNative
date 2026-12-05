@@ -22,11 +22,6 @@ static const char * const MODULE_NAMES[LCAT_LORA_MODULE_COUNT] = {
     "ffn.w1", "ffn.w2", "ffn.w3"
 };
 
-const char *lcat_lora_module_name(lcat_lora_module_id module) {
-    if (module < 0 || module >= LCAT_LORA_MODULE_COUNT) return "invalid";
-    return MODULE_NAMES[module];
-}
-
 static int module_from_name(const char *name, lcat_lora_module_id *out) {
     for (int i = 0; i < LCAT_LORA_MODULE_COUNT; ++i)
         if (!strcmp(name, MODULE_NAMES[i])) {

@@ -11,7 +11,7 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>LongCatNetRuntime</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>dongfangzhizhu</Authors>
     <Company>LongCatNative</Company>
     <Description>Python-free .NET 8 P/Invoke runtime for the LongCat 1.6 Video Avatar pipeline (lcatrt): SM89 FlashAttention-2, Sol-Attn, UMT5-XXL, Whisper large-v3, Wan2.1 VAE, RealESRGAN x2, and MuseTalk 1.5.</Description>
@@ -34,7 +34,10 @@
     <None Include="PACKAGE.md" Pack="true" PackagePath="\" />
     <None Include="..\..\..\LICENSE" Pack="true" PackagePath="\" Visible="false" Condition="Exists('..\..\..\LICENSE')" />
     <None Include="..\..\..\include\lcatrt.h" Pack="true" PackagePath="build\native\include\lcatrt.h" Visible="false" />
-    <None Include="..\..\..\dist\win-x64\lcatrt.dll" Pack="true" PackagePath="runtimes\win-x64\native\lcatrt.dll" Visible="false" Condition="Exists('..\..\..\dist\win-x64\lcatrt.dll')" />
+    <None Include="..\..\..\dist\win-x64\lcatrt.dll" Pack="true" PackagePath="runtimes\win-x64\native\lcatrt.dll" Visible="false" Condition="'$(LocalCudaPack)' != 'true' and Exists('..\..\..\dist\win-x64\lcatrt.dll')" />
+    <!-- Offline/local pack: ship the CUDA drop instead of the CPU stub so the
+         package alone can generate. Build with -p:LocalCudaPack=true. -->
+    <None Include="..\..\..\dist\win-x64-cuda\lcatrt.dll" Pack="true" PackagePath="runtimes\win-x64\native\lcatrt.dll" Visible="false" Condition="'$(LocalCudaPack)' == 'true' and Exists('..\..\..\dist\win-x64-cuda\lcatrt.dll')" />
     <None Include="..\..\..\dist\linux-x64\liblcatrt.so" Pack="true" PackagePath="runtimes\linux-x64\native\liblcatrt.so" Visible="false" Condition="Exists('..\..\..\dist\linux-x64\liblcatrt.so')" />
   </ItemGroup>
 

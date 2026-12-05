@@ -619,10 +619,22 @@ static int mt_resnet(const lcat_musetalk_model *model, const char *prefix,
     snprintf(key, sizeof(key), "%s.time_emb_proj.weight", prefix);
     snprintf(bn, sizeof(bn), "%s.time_emb_proj.bias", prefix);
     if (!mt_linear(model, key, bn, temb, &te, error, error_size)) goto done;
-    for (int b = 0; b < c1.b; ++b)
+    /* diffusers broadcasts temb, which is [1, C] for the whole batch:
+     * `self.time_emb_proj(temb)[:, :, None, None]` added to h of [B, C, H, W].
+     * Indexing te by the batch index of the feature map reads past the end of
+     * a 1-element temb for every frame but the first (that used to inject heap
+     * garbage and NaN the entire UNet output). */
+    if (te.b != 1 && te.b != c1.b) {
+        mt_fail(error, error_size, "resnet %s temb batch %d vs %d",
+                prefix, te.b, c1.b);
+        goto done;
+    }
+    for (int b = 0; b < c1.b; ++b) {
+        const int tb = te.b == 1 ? 0 : b;
         for (int c = 0; c < c1.c; ++c)
             for (int p = 0; p < c1.h * c1.w; ++p)
-                c1.data[((size_t)b * c1.c + c) * c1.h * c1.w + p] += te.data[(size_t)b * c1.c + c];
+                c1.data[((size_t)b * c1.c + c) * c1.h * c1.w + p] += te.data[(size_t)tb * c1.c + c];
+    }
     snprintf(key, sizeof(key), "%s.norm2.weight", prefix);
     snprintf(bn, sizeof(bn), "%s.norm2.bias", prefix);
     if (!mt_groupnorm(&c1, key, bn, model, 1e-5f, &n2, error, error_size)) goto done;

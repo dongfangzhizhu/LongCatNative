@@ -5,6 +5,12 @@
  * MuseTalk sd-vae safetensors; no dequantisation is involved. Convolutions use
  * im2col + the shared F32 matmul (cuBLAS SGEMM when CUDA is available), the
  * same aligned path already validated by L3's UNet.
+ *
+ * AutoencoderKL.decode() is `post_quant_conv(z)` *then* `decoder(z)`.  The
+ * post_quant_conv 1x1 conv is a full 4x4 mix with a bias of up to 0.24 (it is
+ * nothing like an identity), so decoding without it shifts the latent DC and
+ * the colours of the whole crop: the face came out as a dark-blue false-colour
+ * image, which the blender then pasted over the mouth.
  */
 #include "lcat_sd_vae.h"
 #include "lcat_cuda.h"
@@ -159,7 +165,8 @@ lcat_sd_vae_model *lcat_sd_vae_load(const char *path,
 
     for (size_t i = 0; i < h.tensor_count; ++i) {
         const lcat_st_tensor *t = &h.tensors[i];
-        if (strncmp(t->name, "decoder.", 8) != 0) continue;
+        if (strncmp(t->name, "decoder.", 8) != 0 &&
+            strncmp(t->name, "post_quant_conv.", 16) != 0) continue;
         lcat_f32_tensor f = {0};
         if (!lcat_st_read_f32(&h, t->name, &f, error, error_size)) goto fail;
         if (!sd_store(&f, t->name, m, error, error_size)) { lcat_f32_free(&f); goto fail; }
@@ -543,14 +550,19 @@ int lcat_sd_vae_decode(lcat_sd_vae_model *m, const float *latent, int batch,
     sd_tensor x = sd_new(1, 4, 32, 32);
     if (!x.data) return sd_fail(error, error_size, "SD-VAE latent OOM");
     memcpy(x.data, latent, 4 * 32 * 32 * sizeof(float));
+    sd_tensor pq = {0};
     sd_tensor c1 = {0}, r0 = {0}, att = {0}, r1 = {0};
     sd_tensor up0 = {0}, up1 = {0}, up2 = {0}, up3 = {0};
     sd_tensor norm = {0}, act = {0}, conv = {0};
     int ok = 0;
 
     do {
+        SD_LOG("decode: post_quant_conv\n");
+        if (!sd_conv(m, "post_quant_conv.weight", &x, 0, 1, &pq, error, error_size)) break;
+        sd_dump(&pq, "post_quant_conv");
         SD_LOG("decode: conv_in\n");
-        if (!sd_conv(m, "decoder.conv_in.weight", &x, 1, 1, &c1, error, error_size)) break;
+        if (!sd_conv(m, "decoder.conv_in.weight", &pq, 1, 1, &c1, error, error_size)) break;
+        sd_free(&pq);
         sd_dump(&c1, "conv_in");
         SD_LOG("decode: mid res0\n");
         if (!sd_resnet(m, "decoder.mid_block.resnets.0", &c1, &r0, error, error_size)) break;
@@ -623,7 +635,7 @@ int lcat_sd_vae_decode(lcat_sd_vae_model *m, const float *latent, int batch,
         ok = 1;
     } while (0);
 
-    sd_free(&x); sd_free(&c1); sd_free(&r0); sd_free(&att); sd_free(&r1);
+    sd_free(&x); sd_free(&pq); sd_free(&c1); sd_free(&r0); sd_free(&att); sd_free(&r1);
     sd_free(&up0); sd_free(&up1); sd_free(&up2); sd_free(&up3);
     sd_free(&norm); sd_free(&act); sd_free(&conv);
     return ok;

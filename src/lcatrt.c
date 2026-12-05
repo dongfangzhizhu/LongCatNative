@@ -1628,6 +1628,29 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
                    8 * 32 * 32 * sizeof(float));
         }
         const float *audio_feat = prompts.data + (size_t)start * 50 * LCAT_MT_AUDIO_DIM;
+        if (getenv("LCAT_FACE_DUMP")) {
+            int nanc = 0;
+            for (size_t i = 0; i < (size_t)b * 50 * LCAT_MT_AUDIO_DIM; ++i)
+                if (!isfinite(audio_feat[i])) ++nanc;
+            fprintf(stderr, "[face] audio_feat nonfinite=%d / %zu\n", nanc,
+                    (size_t)b * 50 * LCAT_MT_AUDIO_DIM);
+            for (int j = 0; j < b && j < 4; ++j) {
+                double s = 0.0, a = 0.0;
+                int nf = 0;
+                for (int i = 0; i < 50 * LCAT_MT_AUDIO_DIM; ++i) {
+                    double v = audio_feat[(size_t)j * 50 * LCAT_MT_AUDIO_DIM + i];
+                    if (!isfinite(v)) ++nf; else { s += v; if (fabs(v) > a) a = fabs(v); }
+                }
+                double ls = 0.0, la = 0.0;
+                for (int i = 0; i < 8 * 32 * 32; ++i) {
+                    double v = l_batch[(size_t)j * 8 * 32 * 32 + i];
+                    ls += v; if (fabs(v) > la) la = fabs(v);
+                }
+                fprintf(stderr, "[face] j=%d audio mean=%.4f absmax=%.3f nf=%d | "
+                        "lat mean=%.4f absmax=%.3f\n", j, s / 38400.0, a, nf,
+                        ls / 8192.0, la);
+            }
+        }
         if (!lcat_musetalk_unet_forward(unet, l_batch, audio_feat, b, 32, 32,
                                         0, &pred, job->error, sizeof(job->error))) {
             free(l_batch); status = LCATRT_ERR_GENERATE; goto cleanup;
@@ -1636,6 +1659,15 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
 
         /* UNet latents are VAE-scaled; decode_latents divides by scaling_factor.
          * SD-VAE emits interleaved RGB24; the face blender consumes planar [3,256,256]. */
+        if (getenv("LCAT_FACE_DUMP")) {
+            double s = 0.0, a = 0.0;
+            for (size_t i = 0; i < (size_t)b * 4 * 32 * 32; ++i) {
+                double v = ((const float *)pred.data)[i];
+                s += v; if (fabs(v) > a) a = fabs(v);
+            }
+            fprintf(stderr, "[face] pred mean=%.4f absmax=%.3f\n",
+                    s / ((double)b * 4 * 32 * 32), a);
+        }
         for (int j = 0; j < b; ++j) {
             const float *src = (const float *)pred.data + (size_t)j * 4 * 32 * 32;
             for (size_t i = 0; i < 4 * 32 * 32; ++i)
@@ -1648,10 +1680,47 @@ static int gen_musetalk(gen_job *job, cJSON *req, const char *base_video,
             if (!lcat_sd_vae_to_rgb24(&decoded, dst, face_bytes)) {
                 status = LCATRT_ERR_GENERATE; goto cleanup;
             }
+            if (getenv("LCAT_FACE_DUMP")) {
+                double s = 0.0, a = 0.0, sm = 0.0, am = 0.0;
+                size_t n = (size_t)4 * 32 * 32;
+                for (size_t i = 0; i < n; ++i) {
+                    double v = scaled[i];
+                    s += v; if (fabs(v) > a) a = fabs(v);
+                }
+                size_t dn = (size_t)3 * 256 * 256;
+                for (size_t i = 0; i < dn; ++i) {
+                    double v = decoded.data[i];
+                    sm += v; if (fabs(v) > am) am = fabs(v);
+                }
+                fprintf(stderr, "[face] j=%d vae_in mean=%.4f absmax=%.3f | "
+                        "decoded mean=%.4f absmax=%.3f\n",
+                        j, s / (double)n, a, sm / (double)dn, am);
+            }
             memcpy(face_scratch, dst, face_bytes);
             for (int p = 0; p < 256 * 256; ++p)
                 for (int c = 0; c < 3; ++c)
                     dst[(size_t)c * 256 * 256 + p] = face_scratch[(size_t)p * 3 + c];
+            /* Diagnostic: LCAT_FACE_DUMP=<dir> writes the decoded 256x256 face
+             * for the first frames as PPM so it can be eyeballed next to the
+             * reference's MuseTalk output.  No effect when unset. */
+            {
+                const char *fd = getenv("LCAT_FACE_DUMP");
+                if (fd && *fd && (start + j) < 8) {
+                    char pth[1024];
+                    snprintf(pth, sizeof(pth), "%s/face_%03d.ppm", fd, start + j);
+                    FILE *fp = fopen(pth, "wb");
+                    if (fp) {
+                        fprintf(fp, "P6\n256 256\n255\n");
+                        for (int p = 0; p < 256 * 256; ++p) {
+                            unsigned char px[3];
+                            for (int c = 0; c < 3; ++c)
+                                px[c] = dst[(size_t)c * 256 * 256 + p];
+                            fwrite(px, 1, 3, fp);
+                        }
+                        fclose(fp);
+                    }
+                }
+            }
             lcat_f32_free(&decoded);
         }
 

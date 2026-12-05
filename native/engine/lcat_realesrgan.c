@@ -234,17 +234,38 @@ void lcat_realesrgan_free(lcat_realesrgan_model *m) {
     free(m);
 }
 
+/* Repack [out_c, in_c, 3, 3] into the shift-GEMM layout [in_c, 9*out_c]:
+ *   w9[(t*out_c + o)*in_c + ic] = w[o][ic][t/3][t%3],  t = (dy+1)*3 + (dx+1)
+ * This is a column-major [in_c, 9*out_c] matrix, i.e. exactly the B operand of
+ * one cuBLAS GEMM whose A operand is the untouched NCHW activation. */
+static float *sr_pack_shift_weights(const lcat_f32_tensor *w) {
+    const int out_c = (int)w->shape[0];
+    const int in_c = (int)w->shape[1];
+    float *packed = (float *)malloc((size_t)9 * in_c * out_c * sizeof(float));
+    if (!packed) return NULL;
+    for (int o = 0; o < out_c; ++o)
+        for (int ic = 0; ic < in_c; ++ic)
+            for (int t = 0; t < 9; ++t)
+                packed[(size_t)(t * out_c + o) * in_c + ic] =
+                    w->data[((size_t)o * in_c + ic) * 9 + t];
+    return packed;
+}
+
 static int sr_ensure_gpu_weights(lcat_realesrgan_model *m) {
     if (m->gpu_ready) return 1;
     if (!lcat_cuda_runtime_available()) return 0;
     for (int i = 0; i < LCAT_SR_CONV_COUNT; ++i) {
         size_t wn = tensor_n(&m->w[i]);
         size_t bn = tensor_n(&m->b[i]);
+        float *packed = sr_pack_shift_weights(&m->w[i]);
+        if (!packed) return 0;
         m->dw[i] = (float *)lcat_cuda_vae_dev_alloc(wn * sizeof(float));
         m->db[i] = (float *)lcat_cuda_vae_dev_alloc(bn * sizeof(float));
-        if (!m->dw[i] || !m->db[i] ||
-            !lcat_cuda_vae_upload(m->w[i].data, wn * sizeof(float), m->dw[i]) ||
-            !lcat_cuda_vae_upload(m->b[i].data, bn * sizeof(float), m->db[i])) {
+        int up_ok = m->dw[i] && m->db[i] &&
+                    lcat_cuda_vae_upload(packed, wn * sizeof(float), m->dw[i]) &&
+                    lcat_cuda_vae_upload(m->b[i].data, bn * sizeof(float), m->db[i]);
+        free(packed);
+        if (!up_ok) {
             for (int j = 0; j <= i; ++j) {
                 if (m->dw[j]) { lcat_cuda_vae_dev_free(m->dw[j]); m->dw[j] = NULL; }
                 if (m->db[j]) { lcat_cuda_vae_dev_free(m->db[j]); m->db[j] = NULL; }
@@ -317,7 +338,7 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
         const int dbg = (f == 0 && getenv("LCAT_SR_DUMP") != NULL);
         if (!lcat_cuda_vae_upload(src, 3 * p_in * sizeof(float), d_img) ||
             !lcat_cuda_sr_pixel_unshuffle2_dev(d_img, d_unshuf, 3, height, width) ||
-            !lcat_cuda_sr_conv2d_3x3_dev(d_unshuf, m->dw[0], m->db[0], d_rdb,
+            !lcat_cuda_sr_conv3x3_shift_dev(d_unshuf, m->dw[0], m->db[0], d_rdb,
                                          12, 64, H2, W2, 0.0f, 0.0f) ||
             !lcat_cuda_vae_copy_dev(d_skip, d_rdb, 64 * p_h2)) {
             sr_fail(error, error_size, "SR GPU frame %d stem: %s", f, lcat_cuda_last_error());
@@ -338,13 +359,13 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
                 /* RDB: x1..x4 dense-concat into the [192] buffer, x5 folds back
                  * into the feat slice with the 0.2 residual scale. */
                 const int rdb_dbg = dbg && b == 0 && r == 0;
-                if (!lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 0], m->db[base + 0],
+                if (!lcat_cuda_sr_conv3x3_shift_dev(d_rdb, m->dw[base + 0], m->db[base + 0],
                                                  d_rdb + 64 * p_h2, 64, 32, H2, W2, 0.2f, 0.0f) ||
-                    !lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 1], m->db[base + 1],
+                    !lcat_cuda_sr_conv3x3_shift_dev(d_rdb, m->dw[base + 1], m->db[base + 1],
                                                  d_rdb + 96 * p_h2, 96, 32, H2, W2, 0.2f, 0.0f) ||
-                    !lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 2], m->db[base + 2],
+                    !lcat_cuda_sr_conv3x3_shift_dev(d_rdb, m->dw[base + 2], m->db[base + 2],
                                                  d_rdb + 128 * p_h2, 128, 32, H2, W2, 0.2f, 0.0f) ||
-                    !lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 3], m->db[base + 3],
+                    !lcat_cuda_sr_conv3x3_shift_dev(d_rdb, m->dw[base + 3], m->db[base + 3],
                                                  d_rdb + 160 * p_h2, 160, 32, H2, W2, 0.2f, 0.0f)) {
                     sr_fail(error, error_size, "SR GPU RRDB %d.%d: %s", b, r, lcat_cuda_last_error());
                     goto cleanup;
@@ -355,7 +376,7 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
                     sr_dump_dev("r0c3", d_rdb + 128 * p_h2, 32 * p_h2);
                     sr_dump_dev("r0c4", d_rdb + 160 * p_h2, 32 * p_h2);
                 }
-                if (!lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 4], m->db[base + 4],
+                if (!lcat_cuda_sr_conv3x3_shift_dev(d_rdb, m->dw[base + 4], m->db[base + 4],
                                                  d_x5, 192, 64, H2, W2, 0.0f, 0.0f) ||
                     !lcat_cuda_sr_rrdb_res_dev(d_x5, d_rdb, 0.2f, 64 * p_h2) ||
                     !lcat_cuda_vae_copy_dev(d_rdb, d_x5, 64 * p_h2)) {
@@ -370,23 +391,23 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
             }
         }
         /* ShortcutBlock: d_skip += conv_body(d_rdb[0..63]) */
-        if (!lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[SR_BODY_CONV], m->db[SR_BODY_CONV],
+        if (!lcat_cuda_sr_conv3x3_shift_dev(d_rdb, m->dw[SR_BODY_CONV], m->db[SR_BODY_CONV],
                                          d_skip, 64, 64, H2, W2, 0.0f, 1.0f) ||
             /* Upsample 1: H/2 -> H */
             !lcat_cuda_vae_nearest2x_dev(d_skip, p_h2, d_up1, 64, H2, W2) ||
-            !lcat_cuda_sr_conv2d_3x3_dev(d_up1, m->dw[LCAT_SR_CONV_COUNT - 4],
+            !lcat_cuda_sr_conv3x3_shift_dev(d_up1, m->dw[LCAT_SR_CONV_COUNT - 4],
                                          m->db[LCAT_SR_CONV_COUNT - 4],
                                          d_c1, 64, 64, height, width, 0.2f, 0.0f) ||
             /* Upsample 2: H -> 2H */
             !lcat_cuda_vae_nearest2x_dev(d_c1, p_in, d_up2, 64, height, width) ||
-            !lcat_cuda_sr_conv2d_3x3_dev(d_up2, m->dw[LCAT_SR_CONV_COUNT - 3],
+            !lcat_cuda_sr_conv3x3_shift_dev(d_up2, m->dw[LCAT_SR_CONV_COUNT - 3],
                                          m->db[LCAT_SR_CONV_COUNT - 3],
                                          d_hr, 64, 64, OH, OW, 0.2f, 0.0f) ||
             /* conv_hr + LeakyReLU(0.2) -> conv_last */
-            !lcat_cuda_sr_conv2d_3x3_dev(d_hr, m->dw[LCAT_SR_CONV_COUNT - 2],
+            !lcat_cuda_sr_conv3x3_shift_dev(d_hr, m->dw[LCAT_SR_CONV_COUNT - 2],
                                          m->db[LCAT_SR_CONV_COUNT - 2],
                                          d_up2, 64, 64, OH, OW, 0.2f, 0.0f) ||
-            !lcat_cuda_sr_conv2d_3x3_dev(d_up2, m->dw[LCAT_SR_CONV_COUNT - 1],
+            !lcat_cuda_sr_conv3x3_shift_dev(d_up2, m->dw[LCAT_SR_CONV_COUNT - 1],
                                          m->db[LCAT_SR_CONV_COUNT - 1],
                                          d_last, 64, 3, OH, OW, 0.0f, 0.0f) ||
             !lcat_cuda_vae_download(d_last, dst, frame_out * sizeof(float))) {

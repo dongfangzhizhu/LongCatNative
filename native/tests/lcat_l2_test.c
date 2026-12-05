@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Isolate the 3x3 convolution kernel before debugging the full RRDB stack. */
 static int check_conv2d_kernel(void) {
@@ -170,6 +171,53 @@ int main(void) {
 
     free(rgb); free(out_rgb); free(input); free(ref); free(ref_rgb);
     lcat_f32_free(&out);
+
+    /* Optional throughput probe on a realistic frame size.  Correctness above
+     * always runs first, so an optimisation that speeds up the kernel but
+     * breaks the byte-exact match with spandrel still fails the suite.
+     *   LCAT_L2_BENCH_W / _H  frame size (default 672 x 384 = lowres_sr base)
+     *   LCAT_L2_BENCH_N       frames per iteration (default 4)
+     *   LCAT_L2_BENCH_REP     timed iterations (default 3) */
+    {
+        const char *bw = getenv("LCAT_L2_BENCH_W");
+        if (bw && *bw) {
+            int BH = getenv("LCAT_L2_BENCH_H") ? atoi(getenv("LCAT_L2_BENCH_H")) : 384;
+            int BWv = atoi(bw);
+            int BN = getenv("LCAT_L2_BENCH_N") ? atoi(getenv("LCAT_L2_BENCH_N")) : 4;
+            int REP = getenv("LCAT_L2_BENCH_REP") ? atoi(getenv("LCAT_L2_BENCH_REP")) : 3;
+            if (BH < 2 || BWv < 2 || BN < 1 || REP < 1) {
+                printf("BAD BENCH PARAMS\n");
+            } else {
+                size_t bn = (size_t)BN * 3 * BH * BWv;
+                float *bin = (float *)malloc(bn * sizeof(float));
+                if (!bin) { printf("BENCH OOM\n"); return 1; }
+                for (size_t i = 0; i < bn; ++i)
+                    bin[i] = (float)((i * 2654435761u) % 1000) / 1000.0f;
+                lcat_f32_tensor bout = {0};
+                double best = 0.0, total = 0.0;
+                for (int r = 0; r < REP; ++r) {
+                    clock_t t0 = clock();
+                    if (!lcat_realesrgan_forward_f32(m, bin, BN, BWv, BH, &bout,
+                                                     error, sizeof(error))) {
+                        printf("BENCH forward failed: %s\n", error);
+                        free(bin);
+                        return 1;
+                    }
+                    double ms = 1000.0 * (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
+                    printf("  bench rep %d: %d frames %dx%d -> %dx%d  %.1f ms total  %.1f ms/frame  %.2f fps\n",
+                           r, BN, BWv, BH, BWv * scale, BH * scale,
+                           ms, ms / BN, 1000.0 * BN / ms);
+                    total += ms;
+                    if (r == 0 || ms < best) best = ms;
+                    lcat_f32_free(&bout);
+                }
+                printf("  bench mean %.1f ms/frame, best %.1f ms/frame (%dx%d)\n",
+                       total / REP / BN, best / BN, BWv, BH);
+                free(bin);
+            }
+        }
+    }
+
     lcat_realesrgan_free(m);
     printf("%s\n", pass ? "[OK] realesrgan suite passed" : "[FAIL] realesrgan suite failed");
     return pass ? 0 : 1;

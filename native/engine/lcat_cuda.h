@@ -405,13 +405,24 @@ int lcat_cuda_attention_speaker_map_dev(const float *d_q, const float *d_k_ref,
  * out is [out_ch,H,W] (pad=1, stride=1). */
 int lcat_cuda_conv2d_f32(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
                          const float *bias, int pad, lcat_f32_tensor *out);
-/* Device-resident RealESRGAN x2 primitives (TF32 Tensor-Core im2col+GEMM). */
+/* Device-resident RealESRGAN x2 primitives.  The im2col variant below is kept
+ * only for A/B against the production shift-GEMM path (it costs 285 ms/frame
+ * vs 105 ms/frame on a 384x672 base). */
 int lcat_cuda_sr_pixel_unshuffle2_dev(const float *d_in, float *d_out,
                                       int C, int H, int W);
 int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
                                 const float *d_b, float *d_out,
                                 int in_c, int out_c, int H, int W,
                                 float lrelu_slope, float residual_scale);
+/* Same convolution without an im2col buffer.  The nine taps are folded into
+ * the output-channel dimension, so the GEMM reads the NCHW input exactly once
+ * and a gather kernel sums the nine shifted planes.  d_w9 is the repacked
+ * weight matrix [in_c, 9*out_c] (column-major, index (t*out_c+o)*in_c + ic,
+ * t = (dy+1)*3 + (dx+1)); see lcat_realesrgan.c for the packing. */
+int lcat_cuda_sr_conv3x3_shift_dev(const float *d_in, const float *d_w9,
+                                   const float *d_b, float *d_out,
+                                   int in_c, int out_c, int H, int W,
+                                   float lrelu_slope, float residual_scale);
 int lcat_cuda_sr_rrdb_res_dev(float *d_feat, const float *d_in,
                               float scale, size_t n);
 /* Device-weight MuseTalk UNet & SD-VAE fast path (persistent scratch,

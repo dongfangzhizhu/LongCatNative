@@ -5881,7 +5881,20 @@ int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
      * spandrel) and keep TF32 as an explicit opt-in via LCAT_SR_TF32=1. */
     const char *te = getenv("LCAT_SR_TF32");
     int use_tf32 = (te && (!strcmp(te, "1") || !strcmp(te, "true")));
-    long p_chunk = (long)((128u * 1024u * 1024u) / (sizeof(float) * (size_t)k_total));
+    /* im2col chunk budget.  The col buffer is written once and read once per
+     * conv; keeping the chunk resident in L2 (72 MB on AD102) turns both legs
+     * into L2 hits instead of DRAM round-trips.  LCAT_SR_COL_MB overrides the
+     * default for A/B. */
+    long col_mb = 128;
+    {
+        const char *cm = getenv("LCAT_SR_COL_MB");
+        if (cm && *cm) {
+            long v = atol(cm);
+            if (v > 0) col_mb = v;
+        }
+    }
+    long p_chunk = (long)(((size_t)col_mb * 1024u * 1024u) / (sizeof(float) * (size_t)k_total));
+
     if (p_chunk < 1) p_chunk = 1;
     if (p_chunk > hw) p_chunk = hw;
     const int single_chunk = (p_chunk == hw);
@@ -5969,6 +5982,117 @@ int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
         }
     }
     return set_cuda_error("sr_conv2d_3x3_dev", cudaGetLastError());
+}
+
+/* ------------------------------------------------------------------------ */
+/* SR 3x3 conv without an im2col buffer ("shift GEMM").                     */
+/*                                                                          */
+/* The im2col path materialises in_c*9 rows and makes cuBLAS read every     */
+/* input pixel nine times: ~104 GB of write + ~104 GB of read per 384x672   */
+/* frame, which is what made the SR stage 2.7x slower than spandrel.        */
+/*                                                                          */
+/* Here the three horizontal taps are folded into the *output channel*      */
+/* dimension, and the three vertical taps are handled by shifting the A     */
+/* pointer by one image row and accumulating (beta=1) into the same C':     */
+/*     C'[p, (dx,o)] += sum_ic x[ic, p + dy*W] * W[ic, (dy,dx,o)]           */
+/* so a single input buffer is read three times from L2 instead of being    */
+/* replicated nine times into DRAM.  C' is 3*out_c planes instead of 9, and */
+/* because every out_c < in_c that is 3-4.5x less traffic than the im2col.  */
+/*                                                                          */
+/* The vertical shift is applied by offsetting *both* the A pointer and the */
+/* C' pointer so the GEMM never reads outside the activation buffer:        */
+/*   dy=0 : A=d_in,      m=HW,   C'=C'         (initialises the whole array) */
+/*   dy=-1: A=d_in,      m=HW-W, C'=C'+W       (source rows 0..H-2)         */
+/*   dy=+1: A=d_in+W,    m=HW-W, C'=C'         (source rows 1..H-1)         */
+/* Rows that a tap cannot reach simply never receive its contribution,      */
+/* which is exactly the zero padding the reference conv applies.            */
+/*                                                                          */
+/* The final gather sums the three horizontal planes:                       */
+/*     out[o,y,x] = bias[o] + sum_{dx in bounds} C'[y*W+x+dx, (dx,o)]       */
+/* ------------------------------------------------------------------------ */
+__global__ void lcat_sr_shift_reduce_kernel(const float *__restrict__ c3,
+                                            const float *__restrict__ bias,
+                                            float *__restrict__ out,
+                                            int out_c, int H, int W,
+                                            float lrelu_slope,
+                                            float res_scale) {
+    const long hw = (long)H * (long)W;
+    const long total = (long)out_c * hw;
+    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long)gridDim.x * blockDim.x) {
+        const int o = (int)(idx / hw);
+        const long p = idx % hw;
+        const int y = (int)(p / W);
+        const int x = (int)(p % W);
+        float acc = bias ? bias[o] : 0.0f;
+#pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int ix = x + dx;
+            if (ix < 0 || ix >= W) continue;
+            acc += c3[(long)((dx + 1) * out_c + o) * hw + (long)y * W + ix];
+        }
+        if (res_scale != 0.0f) {
+            out[idx] += res_scale * acc;
+        } else {
+            if (lrelu_slope != 0.0f && acc < 0.0f) acc *= lrelu_slope;
+            out[idx] = acc;
+        }
+    }
+}
+
+static float *g_sr_c9 = NULL;
+static size_t g_sr_c9_cap = 0;
+
+int lcat_cuda_sr_conv3x3_shift_dev(const float *d_in, const float *d_w9,
+                                   const float *d_b, float *d_out,
+                                   int in_c, int out_c, int H, int W,
+                                   float lrelu_slope, float residual_scale) {
+    if (!d_in || !d_w9 || !d_out || in_c < 1 || out_c < 1 || H < 1 || W < 1)
+        return set_error_msg("sr_conv3x3_shift_dev: bad arguments");
+    const long hw = (long)H * (long)W;
+    const long n = (long)out_c * 3;
+    const char *te = getenv("LCAT_SR_TF32");
+    const int use_tf32 = (te && (!strcmp(te, "1") || !strcmp(te, "true")));
+
+    if (!attn_sc_reserve((void **)&g_sr_c9, &g_sr_c9_cap,
+                         (size_t)n * (size_t)hw * sizeof(float),
+                         "sr shift C'"))
+        return 0;
+    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
+        return 0;
+
+    const cublasComputeType_t ctype = use_tf32
+        ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+    const cublasGemmAlgo_t algo = use_tf32
+        ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+    const float alpha = 1.0f;
+
+    /* dy = 0 first: it is the only pass that covers every row, so it also
+     * initialises C' (beta=0).  The two shifted passes then accumulate. */
+    static const int dy_order[3] = {1, 0, 2};  /* index into dy = dyi - 1 */
+    for (int pass = 0; pass < 3; ++pass) {
+        const int dyi = dy_order[pass];
+        const int dy = dyi - 1;
+        const int m = (dy == 0) ? (int)hw : (int)(hw - W);
+        const float *a_ptr = (dy > 0) ? d_in + W : d_in;
+        float *c_ptr = (dy < 0) ? g_sr_c9 + W : g_sr_c9;
+        const float *b_ptr = d_w9 + (size_t)dyi * (size_t)3 * out_c * in_c;
+        const float beta = (pass == 0) ? 0.0f : 1.0f;
+        if (!set_cublas_error("cublasGemmEx(sr shift)",
+                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                             m, (int)n, in_c, &alpha,
+                             a_ptr, CUDA_R_32F, (int)hw,
+                             b_ptr, CUDA_R_32F, in_c,
+                             &beta, c_ptr, CUDA_R_32F, (int)hw,
+                             ctype, algo)))
+            return 0;
+    }
+
+    long blocks = ((long)out_c * hw + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    lcat_sr_shift_reduce_kernel<<<(int)blocks, 256>>>(
+        g_sr_c9, d_b, d_out, out_c, H, W, lrelu_slope, residual_scale);
+    return set_cuda_error("sr_conv3x3_shift_dev", cudaGetLastError());
 }
 
 /* ------------------------------------------------------------------------ */

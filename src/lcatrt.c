@@ -5,6 +5,7 @@
 #include "lcat_dit_audio.h"
 #include "lcat_sol_attn.h"
 #include "lcat_sampler.h"
+#include "lcat_rng.h"
 #include "lcat_segment.h"
 #include "lcat_lora.h"
 #include "lcat_umt5.h"
@@ -228,7 +229,6 @@ static void gen_progress(gen_job *job, const char *phase, int done, int total) {
     "轻微的点头和克制的手势。身穿剪裁得体的深蓝色西装外套和白色内搭，" \
     "发型整洁。背景是现代化的新闻演播厅，带有柔和虚化的蓝白色科技感大屏与灯光。" \
     "中近景镜头，固定机位，柔和的专业演播室布光，画面清晰稳定，真实摄影质感。"
-#define K5_TWO_PI 6.28318530717958647692
 
 static int k5_fail(gen_job *job, int status, const char *fmt, ...) {
     va_list ap;
@@ -287,31 +287,6 @@ static cJSON *k6_vram_plan(lcatrt_handle *h, char *error, size_t error_size) {
     }
     cJSON_Delete(dev);
     return plan;
-}
-
-static uint64_t k5_rng_next(uint64_t *state) {
-    uint64_t x;
-    uint32_t bits, rot;
-    *state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
-    x = *state;
-    bits = (uint32_t)(((x >> 18u) ^ x) >> 27u);
-    rot = (uint32_t)(x >> 59u);
-    return (uint64_t)((bits >> rot) | (bits << ((32u - rot) & 31u))) & 0xffffffffu;
-}
-
-static float k5_uniform(uint64_t *state) {
-    return ((float)k5_rng_next(state) + 0.5f) / 4294967296.0f;
-}
-
-static float k5_normal(uint64_t *state) {
-    float u1 = k5_uniform(state);
-    float u2 = k5_uniform(state);
-    if (u1 < 1e-7f) u1 = 1e-7f;
-    return sqrtf(-2.0f * logf(u1)) * cosf((float)K5_TWO_PI * u2);
-}
-
-static void k5_fill_noise(float *dst, size_t n, uint64_t seed) {
-    for (size_t i = 0; i < n; ++i) dst[i] = k5_normal(&seed);
 }
 
 /* Encode `n_frames` interleaved [-1,1] RGB F32 frames [n_frames, H, W, 3]
@@ -1124,9 +1099,17 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         latent.data = (float *)malloc(latent_elems * sizeof(float));
         noise.data = (float *)malloc(latent_elems * sizeof(float));
         if (!latent.data || !noise.data) { status = LCATRT_ERR_OUT_OF_MEMORY; goto cleanup; }
-        k5_fill_noise(noise.data, latent_elems, sched.items[i].noise_seed);
-        k5_fill_noise(latent.data, latent_elems,
-                      sched.items[i].noise_seed ^ 0x9e3779b97f4a7c15ULL);
+        /* ComfyUI's LongCatAvatarToVideo returns
+         *   torch.zeros([1, 16, (length-1)//4+1, H//8, W//8])
+         * as the sampler's latent_image (nodes_wan.py:1758), and
+         * comfy.sample.prepare_noise fills the noise with
+         * torch.randn(..., generator=torch.manual_seed(seed), device="cpu").
+         * Matching that generator is what makes "same seed" mean "same
+         * video"; the first step is x = sigma_max*noise + (1-sigma_max)*latent
+         * with sigma_max = 1, so the latent has to be zeros and not a second
+         * noise draw. */
+        lcat_torch_randn(noise.data, latent_elems, sched.items[i].noise_seed);
+        memset(latent.data, 0, latent_elems * sizeof(float));
         /* Diagnostic: replay the reference implementation's noise so the two
          * trajectories can be diffed frame by frame.  LCAT_NOISE_FILE points at
          * a raw float32 [16,t,lat_h,lat_w] dump; LCAT_NOISE_OFFSET picks which

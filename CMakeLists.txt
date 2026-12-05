@@ -56,6 +56,7 @@ set(LCAT_ENGINE_SOURCES
     "${E}/native/engine/lcat_dit_audio.c"
     "${E}/native/engine/lcat_whisper.c"
     "${E}/native/engine/lcat_sampler.c"
+    "${E}/native/engine/lcat_rng.c"
     "${E}/native/engine/lcat_sol_attn.c"
     "${E}/native/engine/lcat_realesrgan.c"
     "${E}/native/engine/lcat_musetalk.c"
@@ -77,6 +78,16 @@ else()
 endif()
 
 add_library(lcat_engine STATIC ${LCAT_ENGINE_SOURCES})
+# lcat_rng.c mirrors torch's normal_fill_AVX2 kernel, which only exists on an
+# AVX2 build; without the flag it falls back to the scalar path and the noise
+# no longer matches ComfyUI's.  Keep this file's codegen fixed.
+if(MSVC)
+    set_source_files_properties("${E}/native/engine/lcat_rng.c"
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+else()
+    set_source_files_properties("${E}/native/engine/lcat_rng.c"
+        PROPERTIES COMPILE_OPTIONS "-mavx2")
+endif()
 target_include_directories(lcat_engine PUBLIC
     "${E}/include" "${E}/src" "${E}/native/engine" "${E}/native/third_party")
 target_compile_definitions(lcat_engine PUBLIC CJSON_HIDE_SYMBOLS=1)
@@ -297,6 +308,12 @@ set_target_properties(lcat_j7_test PROPERTIES
 add_executable(lcat_l1_test "${E}/native/tests/lcat_l1_test.c")
 target_link_libraries(lcat_l1_test PRIVATE lcat_engine lcatrt)
 set_target_properties(lcat_l1_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# --- torch.randn parity test (seed -> noise mapping) ------------------------
+add_executable(lcat_rng_test "${E}/native/tests/lcat_rng_test.c")
+target_link_libraries(lcat_rng_test PRIVATE lcat_engine)
+set_target_properties(lcat_rng_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --- L2 RealESRGAN x2 super-resolution test --------------------------------

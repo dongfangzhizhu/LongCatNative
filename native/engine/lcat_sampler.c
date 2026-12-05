@@ -219,11 +219,17 @@ int lcat_sample_euler(const float *sigmas, int count,
 /* ------------------------------------------------------------------------ */
 /* Q3: ComfyUI `res_multistep`                                                */
 /* ------------------------------------------------------------------------ */
+/* The reference workflow picks KSamplerSelect = "euler"
+ * (ComfyUI/user/default/workflows/longcat_avatar_single_speaker.json node 122,
+ * and every reference run records `"sampler_name": "euler"` in its embedded
+ * prompt).  Parity therefore has to default to euler; res_multistep is the
+ * opt-in experiment (`LCAT_SAMPLER=multistep`) because it changes the
+ * trajectory and no longer matches what the Python side produces. */
 int lcat_sampler_use_multistep(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("LCAT_SAMPLER");
-        v = (e && (!strcmp(e, "euler") || !strcmp(e, "0"))) ? 0 : 1;
+        v = (e && (!strcmp(e, "multistep") || !strcmp(e, "1"))) ? 1 : 0;
     }
     return v;
 }

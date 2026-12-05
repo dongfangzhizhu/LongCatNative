@@ -536,33 +536,6 @@ fail:
 }
 
 /* ------------------------------------------------------------------------ */
-/* Tiled F32 GEMM: C[m,n] = A[m,k] * B[k,n]                                  */
-/* ------------------------------------------------------------------------ */
-#define LCAT_MATMUL_TILE 16
-__global__ void lcat_matmul_f32_kernel(const float *a, const float *b, float *c,
-                                       int m, int n, int k) {
-    __shared__ float a_tile[LCAT_MATMUL_TILE][LCAT_MATMUL_TILE];
-    __shared__ float b_tile[LCAT_MATMUL_TILE][LCAT_MATMUL_TILE];
-    int col = blockIdx.x * LCAT_MATMUL_TILE + threadIdx.x;
-    int row = blockIdx.y * LCAT_MATMUL_TILE + threadIdx.y;
-    float acc = 0.0f;
-
-    for (int t = 0; t < k; t += LCAT_MATMUL_TILE) {
-        int ak = t + threadIdx.x;
-        int bk = t + threadIdx.y;
-        a_tile[threadIdx.y][threadIdx.x] =
-            (row < m && ak < k) ? a[(int64_t)row * k + ak] : 0.0f;
-        b_tile[threadIdx.y][threadIdx.x] =
-            (bk < k && col < n) ? b[(int64_t)bk * n + col] : 0.0f;
-        __syncthreads();
-
-        for (int p = 0; p < LCAT_MATMUL_TILE; ++p)
-            acc += a_tile[threadIdx.y][p] * b_tile[p][threadIdx.x];
-        __syncthreads();
-    }
-    if (row < m && col < n) c[(int64_t)row * n + col] = acc;
-}
-
 int lcat_cuda_matmul_f32(const lcat_f32_tensor *a, const lcat_f32_tensor *b,
                          lcat_f32_tensor *out) {
     if (!a || !b || !out || a->ndim != 2 || b->ndim != 2 || !a->data || !b->data)
@@ -1240,20 +1213,6 @@ __global__ void lcat_attn_pack_bf16_kernel(const float *__restrict__ src,
         int h = (int)(r % heads);
         int s = (int)(r / heads);
         dst[((int64_t)h * seq + s) * dim + d] = __float2bfloat16(src[i]);
-    }
-}
-
-__global__ void lcat_attn_unpack_f32_kernel(const float *__restrict__ src,
-                                            float *__restrict__ dst,
-                                            int seq, int heads, int dim) {
-    int64_t total = (int64_t)seq * heads * dim;
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (int64_t)gridDim.x * blockDim.x) {
-        int d = (int)(i % dim);
-        int64_t r = i / dim;
-        int h = (int)(r % heads);
-        int s = (int)(r / heads);
-        dst[((int64_t)h * seq + s) * dim + d] = src[i];
     }
 }
 
@@ -4058,35 +4017,6 @@ fail:
     return 0;
 }
 
-int lcat_cuda_rope_1d_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
-                          const float *pos, int n) {
-    if (!q || !q->data || !pos || q->ndim != 3 || n <= 0) return 0;
-    int heads = (int)q->shape[1], dim = (int)q->shape[2];
-    if (heads <= 0 || dim <= 0 || dim % 2 || (int64_t)n * heads * dim > INT_MAX) return 0;
-    size_t count = (size_t)n * (size_t)heads * (size_t)dim;
-    float *cos = (float *)malloc(count * sizeof(float));
-    float *sin = (float *)malloc(count * sizeof(float));
-    if (!cos || !sin) { free(cos); free(sin); return 0; }
-    for (int t = 0; t < n; ++t) {
-        float vals[512];  /* head_dim=128 for LongCat */
-        if (dim / 2 > 512) { free(cos); free(sin); return 0; }
-        for (int j = 0; j < dim / 2; ++j) {
-            double omega = 1.0 / pow(10000.0, (double)(2 * j) / (double)dim);
-            double angle = (double)pos[t] * omega;
-            vals[2 * j]     = cosf((float)angle);
-            vals[2 * j + 1] = sinf((float)angle);
-        }
-        for (int h = 0; h < heads; ++h) {
-            size_t off = ((size_t)t * heads + h) * dim;
-            memcpy(cos + off, vals, (size_t)dim * sizeof(float));
-            memcpy(sin + off, vals, (size_t)dim * sizeof(float));
-        }
-    }
-    int ok = lcat_cuda_apply_rope_f32(q, k, cos, sin);
-    free(cos); free(sin);
-    return ok;
-}
-
 /* ------------------------------------------------------------------------ */
 /* Speaker attention map (H4): only the first `speakers` value channels are
  * needed by speaker_positions, so avoid materialising a full [seq, heads, dim]
@@ -4728,26 +4658,6 @@ static int lcat_cudnn_init(void) {
     }
     g_cdnn.state = 1;
     return 1;
-}
-
-/* Front-pad and cast in one pass so the extra halo frames cost one write.
- * dst is [C, in_t+pad, H, W] BF16; src is [C, in_t, H, W] F32. */
-__global__ void lcat_vae_prepad_bf16_kernel(const float *__restrict__ src,
-                                            __nv_bfloat16 *__restrict__ dst,
-                                            int c_in, int in_t, int pad,
-                                            long plane) {
-    const int t2 = in_t + pad;
-    const long total = (long)c_in * t2 * plane;
-    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long)gridDim.x * blockDim.x) {
-        long q = i / plane;
-        int t = (int)(q % t2);
-        long c = q / t2;
-        long p = i % plane;
-        dst[i] = t < pad ? __float2bfloat16(0.0f)
-                         : __float2bfloat16(
-                               src[(c * in_t + (t - pad)) * plane + p]);
-    }
 }
 
 /* F32 variant used by the accuracy-preserving path: cuDNN accepts an F32
@@ -5787,70 +5697,6 @@ int lcat_cuda_sr_pixel_unshuffle2_dev(const float *d_in, float *d_out,
     return set_cuda_error("sr_pixel_unshuffle2_dev", cudaGetLastError());
 }
 
-__global__ void lcat_sr_im2col_3x3_kernel(const float *__restrict__ x,
-                                          float *__restrict__ col,
-                                          int in_c, int H, int W,
-                                          int p_begin, int p_count) {
-    long k_total = (long)in_c * 9;
-    long total = k_total * (long)p_count;
-    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total; idx += (long)gridDim.x * blockDim.x) {
-        int k = (int)(idx / p_count);
-        int p = (int)(idx % p_count);
-        int pg = p_begin + p;
-        int ox = pg % W;
-        int oy = pg / W;
-        int ic = k / 9;
-        int kr = k % 9;
-        int dy = kr / 3 - 1;
-        int dx = kr % 3 - 1;
-        int iy = oy + dy;
-        int ix = ox + dx;
-        float v = 0.0f;
-        if (iy >= 0 && iy < H && ix >= 0 && ix < W)
-            v = x[((long)ic * H + iy) * W + ix];
-        col[idx] = v;
-    }
-}
-
-__global__ void lcat_sr_post_inplace_kernel(float *__restrict__ out,
-                                            const float *__restrict__ bias,
-                                            int out_c, long hw,
-                                            float lrelu_slope,
-                                            float bias_scale) {
-    long total = (long)out_c * hw;
-    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total; idx += (long)gridDim.x * blockDim.x) {
-        int c = (int)(idx / hw);
-        float v = out[idx] + (bias ? bias[c] * bias_scale : 0.0f);
-        if (lrelu_slope != 0.0f && v < 0.0f) v *= lrelu_slope;
-        out[idx] = v;
-    }
-}
-
-__global__ void lcat_sr_post_scatter_kernel(const float *__restrict__ src,
-                                            const float *__restrict__ bias,
-                                            float *__restrict__ out,
-                                            int out_c, long hw,
-                                            int p_begin, int p_count,
-                                            float lrelu_slope,
-                                            float res_scale) {
-    long total = (long)out_c * p_count;
-    for (long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total; idx += (long)gridDim.x * blockDim.x) {
-        int c = (int)(idx / p_count);
-        int p = (int)(idx % p_count);
-        long dst_i = (long)c * hw + p_begin + p;
-        float v = src[idx] + (bias ? bias[c] : 0.0f);
-        if (res_scale != 0.0f) {
-            out[dst_i] += res_scale * v;
-        } else {
-            if (lrelu_slope != 0.0f && v < 0.0f) v *= lrelu_slope;
-            out[dst_i] = v;
-        }
-    }
-}
-
 __global__ void lcat_sr_rrdb_res_kernel(float *__restrict__ feat,
                                         const float *__restrict__ in,
                                         float scale, size_t n) {
@@ -5868,121 +5714,9 @@ int lcat_cuda_sr_rrdb_res_dev(float *d_feat, const float *d_in,
     return set_cuda_error("sr_rrdb_res", cudaGetLastError());
 }
 
-int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
-                                const float *d_b, float *d_out,
-                                int in_c, int out_c, int H, int W,
-                                float lrelu_slope, float residual_scale) {
-    if (!d_in || !d_w || !d_out || in_c < 1 || out_c < 1 || H < 1 || W < 1)
-        return set_error_msg("sr_conv2d_3x3_dev: bad arguments");
-    const long k_total = (long)in_c * 9;
-    const long hw = (long)H * W;
-    /* 351-layer RRDBNet compounds 10-bit TF32 truncation to ~3/255; default to
-     * full IEEE-754 F32 cuBLAS (82.6 TFLOPS on RTX 4090, exact byte match with
-     * spandrel) and keep TF32 as an explicit opt-in via LCAT_SR_TF32=1. */
-    const char *te = getenv("LCAT_SR_TF32");
-    int use_tf32 = (te && (!strcmp(te, "1") || !strcmp(te, "true")));
-    /* im2col chunk budget.  The col buffer is written once and read once per
-     * conv; keeping the chunk resident in L2 (72 MB on AD102) turns both legs
-     * into L2 hits instead of DRAM round-trips.  LCAT_SR_COL_MB overrides the
-     * default for A/B. */
-    long col_mb = 128;
-    {
-        const char *cm = getenv("LCAT_SR_COL_MB");
-        if (cm && *cm) {
-            long v = atol(cm);
-            if (v > 0) col_mb = v;
-        }
-    }
-    long p_chunk = (long)(((size_t)col_mb * 1024u * 1024u) / (sizeof(float) * (size_t)k_total));
-
-    if (p_chunk < 1) p_chunk = 1;
-    if (p_chunk > hw) p_chunk = hw;
-    const int single_chunk = (p_chunk == hw);
-
-    vae_conv_scratch *sc = &g_vae_sc;
-    if (!attn_sc_reserve(&sc->dcol, &sc->col_cap,
-                         (size_t)k_total * (size_t)p_chunk * sizeof(float),
-                         "sr im2col"))
-        return 0;
-    if (!single_chunk &&
-        !attn_sc_reserve((void **)&sc->dtmp, &sc->tmp_cap,
-                         (size_t)out_c * (size_t)p_chunk * sizeof(float),
-                         "sr tmp"))
-        return 0;
-    if (!g_cublas && !set_cublas_error("cublasCreate", cublasCreate(&g_cublas)))
-        return 0;
-
-    const cublasComputeType_t ctype = use_tf32
-        ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    const cublasGemmAlgo_t algo = use_tf32
-        ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
-
-    /* In-place callers (the RDB's 5th conv folds x5 back into the feat slice of
-     * the same [192,H/2,W/2] buffer) are only safe when the whole im2col is
-     * materialised before the GEMM writes: with chunking, chunk k+1 re-reads the
-     * 1-row halo that chunk k already overwrote.  Those six corrupted rows then
-     * ride the 0.2 residual through 69 RDBs and spread over the whole frame, so
-     * stage the input when the ranges overlap. */
-    const uintptr_t in_lo = (uintptr_t)d_in;
-    const uintptr_t in_hi = in_lo + (uintptr_t)in_c * (uintptr_t)hw * sizeof(float);
-    const uintptr_t out_lo = (uintptr_t)d_out;
-    const uintptr_t out_hi = out_lo + (uintptr_t)out_c * (uintptr_t)hw * sizeof(float);
-    const int overlaps = (out_lo < in_hi && in_lo < out_hi);
-    static float *s_sr_alias_stage = NULL;
-    static size_t s_sr_alias_cap = 0;
-    const float *d_src = d_in;
-    if (overlaps && !single_chunk) {
-        size_t need = (size_t)in_c * (size_t)hw * sizeof(float);
-        if (s_sr_alias_cap < need) {
-            if (s_sr_alias_stage) { lcat_cuda_vae_dev_free(s_sr_alias_stage); s_sr_alias_stage = NULL; s_sr_alias_cap = 0; }
-            s_sr_alias_stage = (float *)lcat_cuda_vae_dev_alloc(need);
-            if (!s_sr_alias_stage)
-                return set_error_msg("sr_conv2d_3x3_dev: alias stage OOM");
-            s_sr_alias_cap = need;
-        }
-        if (!lcat_cuda_vae_copy_dev(s_sr_alias_stage, d_in, (size_t)in_c * (size_t)hw))
-            return set_error_msg("sr_conv2d_3x3_dev: alias stage copy failed");
-        d_src = s_sr_alias_stage;
-    }
-
-    for (long begin = 0; begin < hw; begin += p_chunk) {
-        int count = (int)(hw - begin < p_chunk ? hw - begin : p_chunk);
-        long col_elems = k_total * count;
-        int blocks = (int)((col_elems + 255) / 256);
-        if (blocks > 65535) blocks = 65535;
-        lcat_sr_im2col_3x3_kernel<<<blocks, 256>>>(
-            d_src, (float *)sc->dcol, in_c, H, W, (int)begin, count);
-
-        float alpha = (single_chunk && residual_scale != 0.0f) ? residual_scale : 1.0f;
-        float beta = (single_chunk && residual_scale != 0.0f) ? 1.0f : 0.0f;
-        float *gemm_dst = single_chunk ? d_out : sc->dtmp;
-        if (!set_cublas_error("cublasGemmEx(sr conv2d)",
-                cublasGemmEx(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                             count, out_c, (int)k_total, &alpha,
-                             sc->dcol, CUDA_R_32F, count,
-                             d_w, CUDA_R_32F, (int)k_total,
-                             &beta, gemm_dst, CUDA_R_32F, count,
-                             ctype, algo)))
-            return 0;
-
-        long out_elems = (long)out_c * count;
-        blocks = (int)((out_elems + 255) / 256);
-        if (blocks > 65535) blocks = 65535;
-        if (single_chunk) {
-            if (d_b || (residual_scale == 0.0f && lrelu_slope != 0.0f)) {
-                lcat_sr_post_inplace_kernel<<<blocks, 256>>>(
-                    d_out, d_b, out_c, hw,
-                    residual_scale != 0.0f ? 0.0f : lrelu_slope,
-                    residual_scale != 0.0f ? residual_scale : 1.0f);
-            }
-        } else {
-            lcat_sr_post_scatter_kernel<<<blocks, 256>>>(
-                sc->dtmp, d_b, d_out, out_c, hw, (int)begin, count,
-                lrelu_slope, residual_scale);
-        }
-    }
-    return set_cuda_error("sr_conv2d_3x3_dev", cudaGetLastError());
-}
+/* The pre-2026-12-05 im2col variant of this convolution lived here.  It cost
+ * 285 ms/frame vs 105 ms/frame for the shift-GEMM below (see STATUS.md 1.7);
+ * git history has it if an A/B is ever needed again. */
 
 /* ------------------------------------------------------------------------ */
 /* SR 3x3 conv without an im2col buffer ("shift GEMM").                     */
@@ -8199,8 +7933,8 @@ static int sol_tc_enabled(void) {
 }
 
 typedef struct {
-    __nv_bfloat16 *x_bf16, *h_bf16;
-    size_t x_cap, h_bf16_cap;
+    __nv_bfloat16 *h_bf16;
+    size_t h_bf16_cap;
 } lora_bf16_scratch;
 static lora_bf16_scratch g_lora_sc = {0};
 static void dev_pool_purge_free(void);
@@ -8218,7 +7952,7 @@ void lcat_cuda_release_scratch(void) {
     cudaFree(g_sol_sc.exact);
     cudaFree(g_sol_sc.cnt);
     memset(&g_sol_sc, 0, sizeof(g_sol_sc));
-    cudaFree(g_lora_sc.x_bf16); cudaFree(g_lora_sc.h_bf16);
+    cudaFree(g_lora_sc.h_bf16);
     memset(&g_lora_sc, 0, sizeof(g_lora_sc));
     cudaFree(g_vae_sc.dcol); cudaFree(g_vae_sc.dtmp); cudaFree(g_vae_sc.d_wb);
     cudaFree(g_vae_sc.d_pre); cudaFree(g_vae_sc.d_yb); cudaFree(g_vae_sc.d_ws);
@@ -8476,25 +8210,8 @@ int lcat_cuda_sol_attn_bf16_dev(const void *dq_bf16, const void *dk_bf16,
 /* M9: interleaved 1-D RoPE for the audio cross-attention, with the position
  * vector staying on the device.  The host path builds [rows,heads,dim]
  * cos/sin tables (25 MB per frame at 1536x4096) and uploads them; this kernel
- * derives the same angles from `pos` (6 KB) instead. */
-__global__ void lcat_rope_1d_pos_kernel(float *q, const float *pos, int rows,
-                                        int heads, int dim) {
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t half = (int64_t)rows * heads * (dim / 2);
-    if (idx >= half) return;
-    int j = (int)(idx % (dim / 2));
-    int64_t rest = idx / (dim / 2);
-    int h = (int)(rest % heads);
-    int r = (int)(rest / heads);
-    double omega = 1.0 / pow(10000.0, (double)(2 * j) / (double)dim);
-    double angle = (double)pos[r] * omega;
-    float c = cosf((float)angle), s = sinf((float)angle);
-    float *p = q + ((int64_t)r * heads + h) * dim;
-    float x0 = p[2 * j], x1 = p[2 * j + 1];
-    p[2 * j] = x0 * c - x1 * s;
-    p[2 * j + 1] = x0 * s + x1 * c;
-}
-
+ * derives the same angles from `pos` (6 KB) instead.  `pos_mod` > 0 wraps the
+ * position index, which lets one launch cover a batch of equal-length clips. */
 __global__ void lcat_rope_1d_pos_batched_kernel(float *q, const float *pos,
                                                 int total_rows, int pos_mod,
                                                 int heads, int dim) {
@@ -9337,25 +9054,6 @@ int lcat_cuda_dev_lora_bf16_add_bf16_out(const void *x_bf16, int64_t rows,
     return 1;
 }
 
-/* Single-module entry: cast x, then run the two GEMMs. */
-int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim,
-                                const void *down_bf16, int64_t rank,
-                                const void *up_bf16, int64_t out_dim,
-                                float scale, float *out_dev) {
-    if (!x_dev || !down_bf16 || !up_bf16 || !out_dev ||
-        rows <= 0 || in_dim <= 0 || rank <= 0 || out_dim <= 0)
-        return set_error_msg("dev_lora_bf16_add: bad arguments");
-    const size_t x_elems = (size_t)rows * (size_t)in_dim;
-    lora_bf16_scratch *sc = &g_lora_sc;
-    if (!attn_sc_reserve((void **)&sc->x_bf16, &sc->x_cap,
-                         x_elems * sizeof(__nv_bfloat16), "lora x_bf16"))
-        return 0;
-    if (!lcat_cuda_dev_cast_bf16(sc->x_bf16, x_dev, x_elems)) return 0;
-    return lcat_cuda_dev_lora_bf16_add_pre(sc->x_bf16, rows, in_dim, down_bf16,
-                                           rank, up_bf16, out_dim, scale,
-                                           out_dev);
-}
-
 /* M9e: fold a bypass-LoRA delta into the bf16 weight itself, once per layer.
  *
  * W' = W + scale * up * down, evaluated in the exact layout the DiT GEMMs
@@ -9364,7 +9062,7 @@ int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim
  *   C[out][in] += scale * up[out][rank] * down[rank][in].
  * down/up are the raw safetensors payloads ([rank][in] and [out][rank]
  * row-major), which is why A needs OP_T.  One GEMM per module per layer
- * replaces two GEMMs per module per chunk in lcat_cuda_dev_lora_bf16_add. */
+ * replaces two GEMMs per module per chunk in lcat_cuda_dev_lora_bf16_add_pre. */
 int lcat_cuda_dev_lora_fold_bf16(void *w_bf16, int64_t in_dim, int64_t out_dim,
                                  const void *down_bf16, int64_t rank,
                                  const void *up_bf16, float scale) {
@@ -9406,14 +9104,6 @@ int lcat_cuda_dev_copy(float *dst, const float *src, size_t n) {
 }
 
 int lcat_cuda_dev_sync(void) { return finish_kernel(); }
-
-/* M9: zero a device buffer (the padded sol_attn query block needs cond_len
- * zero rows in front so query and key blocks line up). */
-int lcat_cuda_dev_zero(float *dst, size_t n) {
-    if (!dst || !n) return set_error_msg("dev_zero: bad arguments");
-    return set_cuda_error("cudaMemset(dev_zero)",
-                          cudaMemset(dst, 0, n * sizeof(float)));
-}
 
 /* y[m,n] = x[m,k] * w[k,n] + bias, all device-resident. */
 int lcat_cuda_dev_linear(const float *x, int64_t m, int64_t k,
@@ -11046,20 +10736,11 @@ int lcat_cuda_dev_apply_rope_heads(float *q, float *k, const float *cos,
         rows % heads != 0)
         return set_error_msg("dev_apply_rope_heads: bad arguments");
     int64_t pairs = rows * (dim / 2);
-    if (pairs > INT_MAX) return set_error_msg("dev_apply_rope: too many pairs");
+    if (pairs > INT_MAX) return set_error_msg("dev_apply_rope_heads: too many pairs");
     lcat_apply_rope_kernel<<<(int)((pairs + 255) / 256), 256>>>(
         q, has_k ? k : NULL, cos, sin, (int)pairs, (int)dim, (int)head_dim,
         (int)heads, has_k);
     return 1;
-}
-
-/* Legacy form: the table repeats the same rotation for every head, so the
- * row width is one head's width. */
-int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
-                             const float *sin, int64_t rows, int64_t dim,
-                             int has_k) {
-    return lcat_cuda_dev_apply_rope_heads(q, k, cos, sin, rows, dim, dim, 1,
-                                          has_k);
 }
 
 /* Self/cross attention over device-resident [seq, heads, dim] tensors. */
@@ -11197,27 +10878,6 @@ __global__ void lcat_rmsnorm_bf16_kernel(const __nv_bfloat16 *__restrict__ x,
     float inv = scratch[0];
     for (int i = tid; i < dim; i += blockDim.x)
         dst[i] = __float2bfloat16(__bfloat162float(src[i]) * inv * __ldg(gain + i));
-}
-
-__global__ void lcat_apply_rope_heads_bf16_kernel(
-    __nv_bfloat162 *__restrict__ q2, __nv_bfloat162 *__restrict__ k2,
-    const float *__restrict__ cos_t, const float *__restrict__ sin_t,
-    int64_t pairs, int half_dim, int half_hd, int heads, int has_k) {
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         i < pairs; i += (int64_t)gridDim.x * blockDim.x) {
-        int pair_index = (int)(i % half_dim);
-        int64_t row = i / half_dim;
-        int64_t cbase = (row / heads) * ((int64_t)half_hd * 2) +
-                        (int64_t)(pair_index % half_hd) * 2;
-        float c = __ldg(cos_t + cbase);
-        float s = __ldg(sin_t + cbase);
-        float2 qv = __bfloat1622float2(q2[i]);
-        q2[i] = __floats2bfloat162_rn(qv.x * c - qv.y * s, qv.x * s + qv.y * c);
-        if (has_k) {
-            float2 kv = __bfloat1622float2(k2[i]);
-            k2[i] = __floats2bfloat162_rn(kv.x * c - kv.y * s, kv.x * s + kv.y * c);
-        }
-    }
 }
 
 __global__ void lcat_silu_mul_bf16_io_kernel(const __nv_bfloat16 *__restrict__ a,
@@ -11402,25 +11062,6 @@ int lcat_cuda_dev_rmsnorm_bf16(const void *x_bf16, const float *gain,
     lcat_rmsnorm_bf16_kernel<<<(int)rows, thr>>>(
         (const __nv_bfloat16 *)x_bf16, gain, (__nv_bfloat16 *)out_bf16, (int)dim);
     return set_cuda_error("dev_rmsnorm_bf16", cudaGetLastError());
-}
-
-int lcat_cuda_dev_apply_rope_heads_bf16(void *q_bf16, void *k_bf16,
-                                        const float *cos, const float *sin,
-                                        int64_t rows, int64_t dim,
-                                        int64_t head_dim, int64_t heads,
-                                        int has_k) {
-    if (!q_bf16 || !cos || !sin || rows <= 0 || dim <= 0 || (dim & 1) ||
-        head_dim < 2 || (head_dim & 1) || heads < 1 || dim % head_dim != 0 ||
-        rows % heads != 0)
-        return set_error_msg("dev_apply_rope_heads_bf16: bad arguments");
-    int64_t pairs = rows * (dim / 2);
-    int blocks = (int)((pairs + 255) / 256);
-    if (blocks > 65535) blocks = 65535;
-    lcat_apply_rope_heads_bf16_kernel<<<blocks, 256>>>(
-        (__nv_bfloat162 *)q_bf16, has_k ? (__nv_bfloat162 *)k_bf16 : NULL,
-        cos, sin, pairs, (int)(dim / 2), (int)(head_dim / 2),
-        (int)heads, has_k);
-    return set_cuda_error("dev_apply_rope_heads_bf16", cudaGetLastError());
 }
 
 int lcat_cuda_dev_silu_mul_bf16_io(const void *a_bf16, const void *b_bf16,

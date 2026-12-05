@@ -695,46 +695,6 @@ static int whisper_stage_bias_into(const lcat_st_header *h, const char *name,
     return 1;
 }
 
-/* Stage one ConvRot Linear as [n,k] int8 + [n] scale, no dequantisation.
- * Returns 0 when the tensor is not an I8 ConvRot payload (e.g. the fp16
- * reference checkpoint), so the caller can fall back to the F32 path. */
-typedef struct {
-    void *q;
-    float *sc;
-} whisper_i8w;
-
-static int whisper_dev_weight_i8(const lcat_st_header *h, const char *name,
-                                 int64_t kk, int64_t nn, whisper_i8w *wi,
-                                 char *error, size_t size) {
-    int8_t *q = NULL;
-    float *sc = NULL;
-    uint64_t qr = 0, qc = 0;
-    memset(wi, 0, sizeof(*wi));
-    if (!lcat_st_read_convrot_raw(h, name, &q, &sc, &qr, &qc, NULL, 0) ||
-        (int64_t)qr != nn || (int64_t)qc != kk) {
-        free(q);
-        free(sc);
-        return 0; /* not ConvRot int8: caller uses the ordinary path */
-    }
-    wi->q = lcat_cuda_dev_alloc_bytes((size_t)(qr * qc));
-    wi->sc = lcat_cuda_dev_alloc((size_t)qr);
-    int ok = wi->q && wi->sc &&
-             lcat_cuda_dev_upload_bytes(wi->q, q, (size_t)(qr * qc)) &&
-             lcat_cuda_dev_upload(wi->sc, sc, (size_t)qr);
-    free(q);
-    free(sc);
-    if (!ok) {
-        if (wi->q) lcat_cuda_dev_free((float *)wi->q);
-        if (wi->sc) lcat_cuda_dev_free(wi->sc);
-        memset(wi, 0, sizeof(*wi));
-        failf(error, size, "%s: convrot i8 upload: %s", name,
-              lcat_cuda_last_error());
-        return 0;
-    }
-    whisper_mem_probe(0);
-    return 1;
-}
-
 /* Upload just a Linear's bias; k_proj has none, which is not an error. */
 static int whisper_dev_bias_for(const lcat_st_header *h, const char *name,
                                 float **d_b, char *error, size_t size) {

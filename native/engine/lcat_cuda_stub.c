@@ -48,7 +48,6 @@ int lcat_cuda_dev_download(float *h, const float *d, size_t n) {
 int lcat_cuda_dev_copy(float *d, const float *s, size_t n) {
     (void)d; (void)s; (void)n; return 0;
 }
-int lcat_cuda_dev_zero(float *d, size_t n) { (void)d; (void)n; return 0; }
 int lcat_cuda_dev_sync(void) { return 0; }
 void lcat_cuda_xfer_stat_reset(void) {}
 void lcat_cuda_xfer_stat_dump(const char *tag) { (void)tag; }
@@ -140,13 +139,6 @@ int lcat_cuda_dev_add(float *d, const float *s, int64_t n) {
 int lcat_cuda_dev_scale_add(float *d, const float *s, float scale, int64_t n) {
     (void)d; (void)s; (void)scale; (void)n; return 0;
 }
-int lcat_cuda_dev_lora_bf16_add(const float *x, int64_t r, int64_t id,
-                                const void *dn, int64_t rk,
-                                const void *up, int64_t od,
-                                float sc, float *o) {
-    (void)x; (void)r; (void)id; (void)dn; (void)rk; (void)up; (void)od;
-    (void)sc; (void)o; return 0;
-}
 int lcat_cuda_dev_lora_bf16_add_pre(const void *xb, int64_t r, int64_t id,
                                     const void *dn, int64_t rk,
                                     const void *up, int64_t od,
@@ -178,10 +170,6 @@ int lcat_cuda_dev_attention_bias(const float *dq, const float *dk,
 int lcat_cuda_dev_gelu_mul(const float *a, const float *b, int64_t n,
                            float *out) {
     (void)a; (void)b; (void)n; (void)out; return 0;
-}
-int lcat_cuda_dev_apply_rope(float *q, float *k, const float *c, const float *s,
-                             int64_t r, int64_t d, int hk) {
-    (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hk; return 0;
 }
 int lcat_cuda_dev_apply_rope_heads(float *q, float *k, const float *c,
                                    const float *s, int64_t r, int64_t d,
@@ -350,11 +338,6 @@ int lcat_cuda_silu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
 int lcat_cuda_relu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out) {
     (void)x; (void)out; return 0;
 }
-int lcat_cuda_rope_1d_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
-                          const float *pos, int n) {
-    (void)q; (void)k; (void)pos; (void)n; return 0;
-}
-
 int lcat_cuda_attention_speaker_map_f32(const lcat_f32_tensor *q,
                                         const lcat_f32_tensor *k,
                                         const float *v, int speakers,
@@ -380,11 +363,11 @@ int lcat_cuda_sr_pixel_unshuffle2_dev(const float *d_in, float *d_out,
                                       int C, int H, int W) {
     (void)d_in; (void)d_out; (void)C; (void)H; (void)W; return 0;
 }
-int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
-                                const float *d_b, float *d_out,
-                                int in_c, int out_c, int H, int W,
-                                float lrelu_slope, float residual_scale) {
-    (void)d_in; (void)d_w; (void)d_b; (void)d_out; (void)in_c; (void)out_c;
+int lcat_cuda_sr_conv3x3_shift_dev(const float *d_in, const float *d_w9,
+                                   const float *d_b, float *d_out,
+                                   int in_c, int out_c, int H, int W,
+                                   float lrelu_slope, float residual_scale) {
+    (void)d_in; (void)d_w9; (void)d_b; (void)d_out; (void)in_c; (void)out_c;
     (void)H; (void)W; (void)lrelu_slope; (void)residual_scale; return 0;
 }
 int lcat_cuda_sr_rrdb_res_dev(float *d_feat, const float *d_in,
@@ -597,12 +580,6 @@ int lcat_cuda_dev_layernorm_affine_bf16(const void *x, const float *g,
 int lcat_cuda_dev_rmsnorm_bf16(const void *x, const float *g, int64_t r,
                                int64_t d, void *o) {
     (void)x; (void)g; (void)r; (void)d; (void)o; return 0;
-}
-int lcat_cuda_dev_apply_rope_heads_bf16(void *q, void *k, const float *c,
-                                        const float *s, int64_t r, int64_t d,
-                                        int64_t hd, int64_t h, int hk) {
-    (void)q; (void)k; (void)c; (void)s; (void)r; (void)d; (void)hd; (void)h;
-    (void)hk; return 0;
 }
 int lcat_cuda_dev_silu_mul_bf16_io(const void *a, const void *b, int64_t n,
                                    void *o) {

@@ -79,8 +79,6 @@ int lcat_cuda_dev_upload_bytes(void *dev, const void *host, size_t bytes);
 int lcat_cuda_bf16_to_f32_dev(const uint16_t *src, float *dst, size_t n);
 int lcat_cuda_dev_download(float *host, const float *dev, size_t n);
 int lcat_cuda_dev_copy(float *dst, const float *src, size_t n);
-/* M9: zero `n` device floats. */
-int lcat_cuda_dev_zero(float *dst, size_t n);
 int lcat_cuda_dev_sync(void);
 /* M8s: LCAT_XFER_STAT=1 accumulates every dev_upload/dev_download byte and
  * wall time so a block can report its real PCIe cost and achieved bandwidth. */
@@ -183,22 +181,16 @@ int lcat_cuda_dev_add(float *dst, const float *src, int64_t n);
  * round trip to the host. */
 int lcat_cuda_dev_scale_add(float *dst, const float *src, float scale,
                             int64_t n);
-/* Fast fused BF16 Tensor-Core LoRA bypass delta:
- *   out_dev[rows, out_dim] += scale * ((x_dev[rows, in_dim] @ down_bf16^T) @ up_bf16^T)
+/* Fused BF16 Tensor-Core LoRA bypass delta for a caller that already holds x
+ * as bf16 (one cast can feed the q/k/v group or the ffn w1/w3 pair):
+ *   out_dev[rows, out_dim] += scale * ((x_bf16[rows, in_dim] @ down_bf16^T) @ up_bf16^T)
  * where down_bf16 is raw PyTorch [rank, in_dim] BF16 and up_bf16 is raw
  * [out_dim, rank] BF16 (zero CPU transpose, zero intermediate delta buffer). */
-int lcat_cuda_dev_lora_bf16_add(const float *x_dev, int64_t rows, int64_t in_dim,
-                                const void *down_bf16, int64_t rank,
-                                const void *up_bf16, int64_t out_dim,
-                                float scale, float *out_dev);
-/* Same delta when the caller already holds x as bf16 (one cast can feed the
- * q/k/v group or the ffn w1/w3 pair). */
 int lcat_cuda_dev_lora_bf16_add_pre(const void *x_bf16, int64_t rows,
                                     int64_t in_dim, const void *down_bf16,
                                     int64_t rank, const void *up_bf16,
                                     int64_t out_dim, float scale,
                                     float *out_dev);
-/* Fold the same delta into the bf16 weight itself (one GEMM per layer). */
 /* M9f: cast once, then GEMM with the bf16 operand directly. */
 int lcat_cuda_dev_cast_bf16(void *dst_bf16, const float *src, size_t n);
 int lcat_cuda_dev_widen_bf16(float *dst_f32, const void *src_bf16, size_t n);
@@ -211,16 +203,13 @@ int lcat_cuda_dev_cast_f16(void *dst_f16, const float *src, size_t n);
 int lcat_cuda_dev_gemm_f16_nt(const void *a_f16, int64_t m, int64_t k,
                               const void *w_nk_f16, int64_t n,
                               const float *bias, float *out);
+/* Fold the LoRA delta into the bf16 weight itself (one GEMM per layer). */
 int lcat_cuda_dev_lora_fold_bf16(void *w_bf16, int64_t in_dim, int64_t out_dim,
                                  const void *down_bf16, int64_t rank,
                                  const void *up_bf16, float scale);
-/* In-place RoPE on device-resident q/k ([rows, dim]); cos/sin are [rows, dim]. */
-int lcat_cuda_dev_apply_rope(float *q, float *k, const float *cos,
-                             const float *sin, int64_t rows, int64_t dim,
-                             int has_k);
-/* P0-2: same, but the tables hold one head's rotation per token
- * ([rows/heads, head_dim]) instead of a head-duplicated [rows, dim] copy.
- * dim must equal heads * head_dim. */
+/* In-place RoPE on device-resident q/k ([rows, dim]).  The tables hold one
+ * head's rotation per token ([rows/heads, head_dim]) instead of a
+ * head-duplicated [rows, dim] copy; dim must equal heads * head_dim. */
 int lcat_cuda_dev_apply_rope_heads(float *q, float *k, const float *cos,
                                    const float *sin, int64_t rows, int64_t dim,
                                    int64_t head_dim, int64_t heads, int has_k);
@@ -377,11 +366,6 @@ int lcat_cuda_apply_rope_heads_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
                                    int64_t head_dim, int64_t heads);
 /* out = max(x, 0), used by MultiTalkAudioProjModel. */
 int lcat_cuda_relu_f32(const lcat_f32_tensor *x, lcat_f32_tensor *out);
-/* Apply per-token 1-D RoPE to q and k [n, heads, dim] using `pos` [n] floats:
- * omega_j = 1/10000^(2j/dim), angle = pos*omega_j. Runtime builds cos/sin and
- * delegates to lcat_cuda_apply_rope_f32. */
-int lcat_cuda_rope_1d_f32(lcat_f32_tensor *q, lcat_f32_tensor *k,
-                          const float *pos, int n);
 /* Speaker attention map used by LongCat's audio chain. q is [seq, heads, dim],
  * k is [kv, heads, dim], v is [kv, speakers] (row-major, broadcast over heads).
  * The result is [seq, heads, speakers]: the attention mass each query puts on
@@ -405,16 +389,10 @@ int lcat_cuda_attention_speaker_map_dev(const float *d_q, const float *d_k_ref,
  * out is [out_ch,H,W] (pad=1, stride=1). */
 int lcat_cuda_conv2d_f32(const lcat_f32_tensor *x, const lcat_f32_tensor *w,
                          const float *bias, int pad, lcat_f32_tensor *out);
-/* Device-resident RealESRGAN x2 primitives.  The im2col variant below is kept
- * only for A/B against the production shift-GEMM path (it costs 285 ms/frame
- * vs 105 ms/frame on a 384x672 base). */
+/* Device-resident RealESRGAN x2 primitives. */
 int lcat_cuda_sr_pixel_unshuffle2_dev(const float *d_in, float *d_out,
                                       int C, int H, int W);
-int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
-                                const float *d_b, float *d_out,
-                                int in_c, int out_c, int H, int W,
-                                float lrelu_slope, float residual_scale);
-/* Same convolution without an im2col buffer.  The nine taps are folded into
+/* 3x3 convolution without an im2col buffer.  The nine taps are folded into
  * the output-channel dimension, so the GEMM reads the NCHW input exactly once
  * and a gather kernel sums the nine shifted planes.  d_w9 is the repacked
  * weight matrix [in_c, 9*out_c] (column-major, index (t*out_c+o)*in_c + ic,
@@ -572,11 +550,6 @@ int lcat_cuda_dev_layernorm_affine_bf16(const void *x_bf16, const float *gain,
                                         int64_t dim, void *out_bf16);
 int lcat_cuda_dev_rmsnorm_bf16(const void *x_bf16, const float *gain,
                                int64_t rows, int64_t dim, void *out_bf16);
-int lcat_cuda_dev_apply_rope_heads_bf16(void *q_bf16, void *k_bf16,
-                                        const float *cos, const float *sin,
-                                        int64_t rows, int64_t dim,
-                                        int64_t head_dim, int64_t heads,
-                                        int has_k);
 int lcat_cuda_dev_silu_mul_bf16_io(const void *a_bf16, const void *b_bf16,
                                    int64_t n, void *out_bf16);
 int lcat_cuda_dev_add_bf16(void *dst_bf16, const void *src_bf16, int64_t n);

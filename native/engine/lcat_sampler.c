@@ -13,6 +13,29 @@ static void sigma_fail(char *error, size_t size, const char *msg) {
     if (error && size) snprintf(error, size, "%s", msg);
 }
 
+/* Diagnostic: LCAT_STEP_DUMP=<dir> writes the per-step sampler input and the
+ * denoised estimate as raw float32 so a run can be diffed step by step against
+ * the reference (which dumps x_%03d/den_%03d .npy through COMFY_DUMP_STEPS).
+ * Off by default and no effect on the computation. */
+static int step_dump_seq = 0;
+static void step_dump(const float *x, const float *den, size_t n, float sigma,
+                      float sigma_down) {
+    const char *dir = getenv("LCAT_STEP_DUMP");
+    if (!dir || !*dir) return;
+    char path[1024];
+    int idx = step_dump_seq++;
+    snprintf(path, sizeof(path), "%s/x_%03d.bin", dir, idx);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return;
+    fwrite(x, sizeof(float), n, fp);
+    fclose(fp);
+    snprintf(path, sizeof(path), "%s/den_%03d.bin", dir, idx);
+    fp = fopen(path, "wb");
+    if (fp) { fwrite(den, sizeof(float), n, fp); fclose(fp); }
+    fprintf(stderr, "[lcat] step %03d sigma=%.6f -> %.6f\n", idx,
+            (double)sigma, (double)sigma_down);
+}
+
 /* comfy/model_sampling.py: sigma_i = t*shift / (1 + (shift-1)*t),
  * t = (i+1)/1000 for i = 0..999. */
 static float shifted_sigma(int index) {
@@ -128,7 +151,13 @@ int lcat_sample_euler(const float *sigmas, int count,
         noise_data = noise_zero;
     }
 
-    /* CONST.noise_scaling(sigma[0], noise, latent). */
+    /* CONST.noise_scaling(sigma[0], noise, latent).
+     *
+     * Note this runs even when add_noise == 0, which looks odd but matches
+     * ComfyUI exactly: SamplerCustom passes Noise_EmptyNoise() in that case,
+     * and comfy/samplers.py still evaluates noise*s + latent*(1-s), i.e. the
+     * second (low-sigma) stage starts from (1 - sigmas[0]) * first_stage_out.
+     * Do not "simplify" this to a plain copy -- that diverges immediately. */
     {
         float s = sigmas[0];
         for (size_t i = 0; i < n; ++i)
@@ -158,6 +187,10 @@ int lcat_sample_euler(const float *sigmas, int count,
             return 0;
         }
         float dt = sigmas[step + 1] - sigmas[step];
+        if (getenv("LCAT_STEP_DUMP")) {
+            for (size_t i = 0; i < n; ++i) next[i] = x[i] - sigmas[step] * v.data[i];
+            step_dump(x, next, n, sigmas[step], sigmas[step + 1]);
+        }
         for (size_t i = 0; i < n; ++i)
             next[i] = x[i] + v.data[i] * dt;
         free(v.data);
@@ -238,7 +271,9 @@ int lcat_sample_res_multistep(const float *sigmas, int count,
         noise_data = noise_zero;
     }
 
-    /* CONST.noise_scaling(sigma[0], noise, latent). */
+    /* CONST.noise_scaling(sigma[0], noise, latent), same unconditional form as
+     * lcat_sample_euler -- ComfyUI feeds an all-zero noise for the second
+     * stage rather than skipping the scaling. */
     {
         const float s = sigmas[0];
         for (size_t i = 0; i < n; ++i)
@@ -276,6 +311,8 @@ int lcat_sample_res_multistep(const float *sigmas, int count,
         const float sigma_down = sigmas[step + 1];
         for (size_t i = 0; i < n; ++i)
             den[i] = x[i] - sigma * v.data[i];
+        if (getenv("LCAT_STEP_DUMP"))
+            step_dump(x, den, n, sigma, sigma_down);
 
         if (!have_old || sigma_down <= 0.0f) {
             /* Euler: x + d * dt with d = v and dt = sigma_down - sigma. */
@@ -335,8 +372,7 @@ int lcat_sample_res_multistep(const float *sigmas, int count,
     return 1;
 }
 
-int lcat_sample_opsd4(const lcat_f32_tensor *noise,
-                      const lcat_f32_tensor *latent,
+int lcat_sample_opsd4(const lcat_f32_tensor *noise,                      const lcat_f32_tensor *latent,
                       lcat_sigma_predict_fn predict, void *user,
                       lcat_f32_tensor *out,
                       char *error, size_t error_size) {

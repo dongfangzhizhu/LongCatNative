@@ -1127,6 +1127,30 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
         k5_fill_noise(noise.data, latent_elems, sched.items[i].noise_seed);
         k5_fill_noise(latent.data, latent_elems,
                       sched.items[i].noise_seed ^ 0x9e3779b97f4a7c15ULL);
+        /* Diagnostic: replay the reference implementation's noise so the two
+         * trajectories can be diffed frame by frame.  LCAT_NOISE_FILE points at
+         * a raw float32 [16,t,lat_h,lat_w] dump; LCAT_NOISE_OFFSET picks which
+         * segment of a multi-segment run it applies to (default 0). */
+        {
+            const char *nf = getenv("LCAT_NOISE_FILE");
+            const char *no = getenv("LCAT_NOISE_OFFSET");
+            const int want_off = no ? atoi(no) : 0;
+            if (nf && *nf && i == want_off) {
+                FILE *fp = fopen(nf, "rb");
+                if (fp) {
+                    size_t got = fread(noise.data, sizeof(float), latent_elems, fp);
+                    fclose(fp);
+                    if (got == latent_elems)
+                        fprintf(stderr, "[lcat] noise <- %s (%zu floats)\n",
+                                nf, got);
+                    else
+                        fprintf(stderr, "[lcat] noise file %s short: %zu/%zu\n",
+                                nf, got, latent_elems);
+                } else {
+                    fprintf(stderr, "[lcat] cannot open noise file %s\n", nf);
+                }
+            }
+        }
         if (t > seg_tc) {
             pctx.cond = &cond;
             pctx.ref = seg_nref ? &ref_t : NULL;
@@ -1171,8 +1195,15 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
             }
             pctx.cond_cache = cond_cache_inited ? &cond_cache : NULL;
         }
-        if (!lcat_sample_dmd4(&opsd, k5_predict, &pctx, &final,
-                              job->error, sizeof(job->error))) {
+        /* Diagnostic bisect: LCAT_ONLY_STAGE=opsd stops after the high-sigma
+         * stage so the two halves can be decoded and compared separately.
+         * Not a user-facing knob; it only exists to localise a regression. */
+        const char *only_stage = getenv("LCAT_ONLY_STAGE");
+        if (only_stage && strcmp(only_stage, "opsd") == 0) {
+            final = opsd;
+            memset(&opsd, 0, sizeof(opsd));
+        } else if (!lcat_sample_dmd4(&opsd, k5_predict, &pctx, &final,
+                                     job->error, sizeof(job->error))) {
             status = LCATRT_ERR_GENERATE; goto cleanup;
         }
         /* Restore all seg_tc clean condition latent frames. */

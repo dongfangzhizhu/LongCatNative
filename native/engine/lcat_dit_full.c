@@ -6060,7 +6060,15 @@ int lcat_dit_forward(const char *model_path,
 
     /* ---- time embedding: noise at sigma, cond at t=0 --------------------- */
     float e_noise[LCAT_DIT_ADALN], e_cond[LCAT_DIT_ADALN];
-    if (!lcat_dit_time_embedding(model_path, timestep, e_noise, error, error_size)) goto cleanup;
+    /* comfy/model_base.py:235 -- `t = self.model_sampling.timestep(t)` with
+     * ModelSamplingDiscreteFlow.timestep(sigma) = sigma * multiplier, and the
+     * multiplier is 1000 for LongCat (supported_models.py sampling_settings
+     * only overrides `shift`).  The DiT's time embedding therefore sees
+     * sigma*1000, not sigma: feeding the raw sigma leaves the AdaLN modulation
+     * at the wrong point of the schedule, the blocks stop denoising and the
+     * whole forward degenerates into a near-identity map of its input. */
+    if (!lcat_dit_time_embedding(model_path, timestep * 1000.0f, e_noise,
+                                 error, error_size)) goto cleanup;
     if (n_cond > 0 && !lcat_dit_time_embedding(model_path, 0.0f, e_cond, error, error_size)) goto cleanup;
 
     /* ---- text embedding: Linear -> GELU(tanh) -> Linear, mask zero rows -- */

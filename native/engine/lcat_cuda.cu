@@ -5904,13 +5904,41 @@ int lcat_cuda_sr_conv2d_3x3_dev(const float *d_in, const float *d_w,
     const cublasGemmAlgo_t algo = use_tf32
         ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
 
+    /* In-place callers (the RDB's 5th conv folds x5 back into the feat slice of
+     * the same [192,H/2,W/2] buffer) are only safe when the whole im2col is
+     * materialised before the GEMM writes: with chunking, chunk k+1 re-reads the
+     * 1-row halo that chunk k already overwrote.  Those six corrupted rows then
+     * ride the 0.2 residual through 69 RDBs and spread over the whole frame, so
+     * stage the input when the ranges overlap. */
+    const uintptr_t in_lo = (uintptr_t)d_in;
+    const uintptr_t in_hi = in_lo + (uintptr_t)in_c * (uintptr_t)hw * sizeof(float);
+    const uintptr_t out_lo = (uintptr_t)d_out;
+    const uintptr_t out_hi = out_lo + (uintptr_t)out_c * (uintptr_t)hw * sizeof(float);
+    const int overlaps = (out_lo < in_hi && in_lo < out_hi);
+    static float *s_sr_alias_stage = NULL;
+    static size_t s_sr_alias_cap = 0;
+    const float *d_src = d_in;
+    if (overlaps && !single_chunk) {
+        size_t need = (size_t)in_c * (size_t)hw * sizeof(float);
+        if (s_sr_alias_cap < need) {
+            if (s_sr_alias_stage) { lcat_cuda_vae_dev_free(s_sr_alias_stage); s_sr_alias_stage = NULL; s_sr_alias_cap = 0; }
+            s_sr_alias_stage = (float *)lcat_cuda_vae_dev_alloc(need);
+            if (!s_sr_alias_stage)
+                return set_error_msg("sr_conv2d_3x3_dev: alias stage OOM");
+            s_sr_alias_cap = need;
+        }
+        if (!lcat_cuda_vae_copy_dev(s_sr_alias_stage, d_in, (size_t)in_c * (size_t)hw))
+            return set_error_msg("sr_conv2d_3x3_dev: alias stage copy failed");
+        d_src = s_sr_alias_stage;
+    }
+
     for (long begin = 0; begin < hw; begin += p_chunk) {
         int count = (int)(hw - begin < p_chunk ? hw - begin : p_chunk);
         long col_elems = k_total * count;
         int blocks = (int)((col_elems + 255) / 256);
         if (blocks > 65535) blocks = 65535;
         lcat_sr_im2col_3x3_kernel<<<blocks, 256>>>(
-            d_in, (float *)sc->dcol, in_c, H, W, (int)begin, count);
+            d_src, (float *)sc->dcol, in_c, H, W, (int)begin, count);
 
         float alpha = (single_chunk && residual_scale != 0.0f) ? residual_scale : 1.0f;
         float beta = (single_chunk && residual_scale != 0.0f) ? 1.0f : 0.0f;

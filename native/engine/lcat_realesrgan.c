@@ -256,6 +256,22 @@ static int sr_ensure_gpu_weights(lcat_realesrgan_model *m) {
     return 1;
 }
 
+/* Diagnostic: LCAT_SR_DUMP=<dir> writes frame 0's intermediate activations as
+ * raw F32 so they can be diffed stage-by-stage against spandrel. */
+static void sr_dump_dev(const char *tag, const float *d_src, size_t n) {
+    const char *dir = getenv("LCAT_SR_DUMP");
+    if (!dir || !*dir || !d_src || !n) return;
+    float *host = (float *)malloc(n * sizeof(float));
+    if (!host) return;
+    if (lcat_cuda_vae_download(d_src, host, n * sizeof(float))) {
+        char path[600];
+        snprintf(path, sizeof(path), "%s/%s.bin", dir, tag);
+        FILE *fp = fopen(path, "wb");
+        if (fp) { fwrite(host, sizeof(float), n, fp); fclose(fp); }
+    }
+    free(host);
+}
+
 /* Full device-resident RRDBNet forward pass:
  * - Zero PCIe round-trips between all 351 convs (1 H2D + 1 D2H per frame)
  * - Zero cat_planes copies (single contiguous [192, H/2, W/2] RDB buffer)
@@ -277,6 +293,9 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
      *   [0..63] = feat, [64..95] = x1, [96..127] = x2,
      *   [128..159] = x3, [160..191] = x4 -> ZERO cat_planes copies! */
     float *d_rdb = (float *)lcat_cuda_vae_dev_alloc(192 * p_h2 * sizeof(float));
+    /* RDB x5 output lives in its own buffer: writing it back into the feat slice
+     * of d_rdb would alias the conv input once the im2col is chunked. */
+    float *d_x5 = (float *)lcat_cuda_vae_dev_alloc(64 * p_h2 * sizeof(float));
     float *d_skip = (float *)lcat_cuda_vae_dev_alloc(64 * p_h2 * sizeof(float));
     float *d_rrdb = (float *)lcat_cuda_vae_dev_alloc(64 * p_h2 * sizeof(float));
     float *d_up1 = (float *)lcat_cuda_vae_dev_alloc(64 * p_in * sizeof(float));
@@ -286,7 +305,7 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
     float *d_last = (float *)lcat_cuda_vae_dev_alloc(3 * p_out * sizeof(float));
     int ok = 0;
 
-    if (!d_img || !d_unshuf || !d_rdb || !d_skip || !d_rrdb ||
+    if (!d_img || !d_unshuf || !d_rdb || !d_x5 || !d_skip || !d_rrdb ||
         !d_up1 || !d_c1 || !d_up2 || !d_hr || !d_last) {
         sr_fail(error, error_size, "SR GPU: device OOM");
         goto cleanup;
@@ -295,6 +314,7 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
     for (int f = 0; f < frames; ++f) {
         const float *src = rgb + (size_t)f * 3 * p_in;
         float *dst = out->data + (size_t)f * frame_out;
+        const int dbg = (f == 0 && getenv("LCAT_SR_DUMP") != NULL);
         if (!lcat_cuda_vae_upload(src, 3 * p_in * sizeof(float), d_img) ||
             !lcat_cuda_sr_pixel_unshuffle2_dev(d_img, d_unshuf, 3, height, width) ||
             !lcat_cuda_sr_conv2d_3x3_dev(d_unshuf, m->dw[0], m->db[0], d_rdb,
@@ -303,6 +323,11 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
             sr_fail(error, error_size, "SR GPU frame %d stem: %s", f, lcat_cuda_last_error());
             goto cleanup;
         }
+        if (dbg) {
+            sr_dump_dev("00_in", d_img, 3 * p_in);
+            sr_dump_dev("01_unshuf", d_unshuf, 12 * p_h2);
+            sr_dump_dev("02_feat", d_rdb, 64 * p_h2);
+        }
         for (int b = 0; b < LCAT_SR_BLOCKS; ++b) {
             if (!lcat_cuda_vae_copy_dev(d_rrdb, d_rdb, 64 * p_h2)) {
                 sr_fail(error, error_size, "SR GPU copy: %s", lcat_cuda_last_error());
@@ -310,6 +335,9 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
             }
             for (int r = 0; r < LCAT_SR_RDBS; ++r) {
                 int base = 1 + ((b * LCAT_SR_RDBS + r) * LCAT_SR_CONVS_RDB);
+                /* RDB: x1..x4 dense-concat into the [192] buffer, x5 folds back
+                 * into the feat slice with the 0.2 residual scale. */
+                const int rdb_dbg = dbg && b == 0 && r == 0;
                 if (!lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 0], m->db[base + 0],
                                                  d_rdb + 64 * p_h2, 64, 32, H2, W2, 0.2f, 0.0f) ||
                     !lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 1], m->db[base + 1],
@@ -317,12 +345,24 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
                     !lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 2], m->db[base + 2],
                                                  d_rdb + 128 * p_h2, 128, 32, H2, W2, 0.2f, 0.0f) ||
                     !lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 3], m->db[base + 3],
-                                                 d_rdb + 160 * p_h2, 160, 32, H2, W2, 0.2f, 0.0f) ||
-                    !lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 4], m->db[base + 4],
-                                                 d_rdb, 192, 64, H2, W2, 0.0f, 0.2f)) {
+                                                 d_rdb + 160 * p_h2, 160, 32, H2, W2, 0.2f, 0.0f)) {
                     sr_fail(error, error_size, "SR GPU RRDB %d.%d: %s", b, r, lcat_cuda_last_error());
                     goto cleanup;
                 }
+                if (rdb_dbg) {
+                    sr_dump_dev("r0c1", d_rdb + 64 * p_h2, 32 * p_h2);
+                    sr_dump_dev("r0c2", d_rdb + 96 * p_h2, 32 * p_h2);
+                    sr_dump_dev("r0c3", d_rdb + 128 * p_h2, 32 * p_h2);
+                    sr_dump_dev("r0c4", d_rdb + 160 * p_h2, 32 * p_h2);
+                }
+                if (!lcat_cuda_sr_conv2d_3x3_dev(d_rdb, m->dw[base + 4], m->db[base + 4],
+                                                 d_x5, 192, 64, H2, W2, 0.0f, 0.0f) ||
+                    !lcat_cuda_sr_rrdb_res_dev(d_x5, d_rdb, 0.2f, 64 * p_h2) ||
+                    !lcat_cuda_vae_copy_dev(d_rdb, d_x5, 64 * p_h2)) {
+                    sr_fail(error, error_size, "SR GPU RRDB %d.%d: %s", b, r, lcat_cuda_last_error());
+                    goto cleanup;
+                }
+                if (rdb_dbg) sr_dump_dev("r0c5", d_rdb, 64 * p_h2);
             }
             if (!lcat_cuda_sr_rrdb_res_dev(d_rdb, d_rrdb, 0.2f, 64 * p_h2)) {
                 sr_fail(error, error_size, "SR GPU RRDB res: %s", lcat_cuda_last_error());
@@ -353,11 +393,19 @@ static int sr_forward_gpu(lcat_realesrgan_model *m,
             sr_fail(error, error_size, "SR GPU tail frame %d: %s", f, lcat_cuda_last_error());
             goto cleanup;
         }
+        if (dbg) {
+            sr_dump_dev("03_body", d_skip, 64 * p_h2);
+            sr_dump_dev("04_up1", d_up1, 64 * p_in);
+            sr_dump_dev("05_c1", d_c1, 64 * p_in);
+            sr_dump_dev("06_hr", d_hr, 64 * p_out);
+            sr_dump_dev("07_out", d_last, 3 * p_out);
+        }
     }
     ok = 1;
 cleanup:
     lcat_cuda_vae_dev_free(d_img); lcat_cuda_vae_dev_free(d_unshuf);
-    lcat_cuda_vae_dev_free(d_rdb); lcat_cuda_vae_dev_free(d_skip);
+    lcat_cuda_vae_dev_free(d_rdb); lcat_cuda_vae_dev_free(d_x5);
+    lcat_cuda_vae_dev_free(d_skip);
     lcat_cuda_vae_dev_free(d_rrdb); lcat_cuda_vae_dev_free(d_up1);
     lcat_cuda_vae_dev_free(d_c1); lcat_cuda_vae_dev_free(d_up2);
     lcat_cuda_vae_dev_free(d_hr); lcat_cuda_vae_dev_free(d_last);

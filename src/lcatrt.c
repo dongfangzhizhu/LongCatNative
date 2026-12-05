@@ -556,31 +556,40 @@ static int gen_longcat(gen_job *job, cJSON *req, const char *mode,
     int max_len = lcat_json_int(req, "text_max_len", 512);
     int layers = lcat_json_int(req, "dit_layers", 48);
     int fps = lcat_json_int(req, "fps", 25);
-    /* Q3: the default used to be 93 frames (t = 24 latent frames), which is the
-     * configuration where the DiT output turns to mush from the second or third
-     * generated latent frame on.  That was never a segmentation problem: it was
-     * the sampler.  The reference workflow runs `res_multistep`, the engine only
-     * had first-order Euler, and a 4-step Euler integration of this flow model
-     * smears the frame stack (see lcat_sampler.c and QUALITY.md §7).
+    /* The default used to be 93 frames (t = 24), then 25.  Neither number was
+     * a property of the model -- both came out of bugs that are now fixed:
      *
-     * With `res_multistep` (now the default, LCAT_SAMPLER=euler pins the old
-     * behaviour) the measured envelope at 480x832, 2.4 s / 60 frames, two runs
-     * per point (HF = mean Laplacian energy of the last 8 frames, higher is
-     * more micro-texture):
+     *   1. the DiT was fed `sigma` where the reference feeds `sigma * 1000`
+     *      (comfy/model_base.py:235), so the AdaLN modulation landed in the
+     *      wrong place and any long sequence smeared;
+     *   2. the noise came from a hand-rolled RNG instead of torch's, so a
+     *      "same seed" A/B was comparing two unrelated trajectories;
+     *   3. the sampler default was `res_multistep`, while the reference
+     *      workflow's node 122 is `euler`.
      *
-     *   seg  t  segs  wall   HF_tail  in-segment dContrast
-     *    17  5   4    43.6    9.37    +0.5
-     *    25  7   3    39.0    9.70    +0.3   <- default
-     *    33  9   2    33.2    7.37    -3.7   (dense: 7.96, 38.0 s)
-     *    45 11   2    34.8    7.82    -5.7   (grainy from ~frame 16)
+     * Re-measured after all three fixes -- 480x832, 2.4 s / 60 frames, seed 42,
+     * against the ComfyUI reference at length=61 (QUALITY.md §12):
      *
-     * 33 is the fastest and has the fewest seams, but at t = 9 the DiT trades
-     * micro-texture for temporal consistency: skin pores and hair strands are
-     * visibly smoothed (-24% HF, dense attention included, cond cache off is
-     * byte-identical).  25 keeps the texture and is still faster than 17, so it
-     * is the default; 17 is dominated on both axes.  Callers can ask for longer
-     * segments (they get a warning above 25), the planner honours it. */
-    int seg_req = lcat_json_int(req, "segment_frames", 25);
+     *   config              hf     contrast  dContrast   td     wall
+     *   reference          5.68      60.2       +1.6     3.64     --
+     *   segment 61 (t 16)  5.50      60.7       +1.8     3.72   60-81 s
+     *   segment 25 (t 7)   5.86      62.2       +3.4     3.17   96-113 s
+     *
+     * The long segment wins on every axis that separates the two: the
+     * three-segment run drifts +3.4 in contrast across the clip (a brightness
+     * step at each seam) and its frame-to-frame delta is 13% below the
+     * reference, i.e. the stitched result is flatter.  High-frequency energy is
+     * within 4% either side, so it does not decide.  Longer segments are also
+     * 1.4-1.5x faster, because every segment re-encodes its predecessor
+     * through the VAE and re-extracts its audio features.  Peak VRAM measured
+     * the same in both runs (22.4 GiB), so it is set by the weights and the
+     * activation arena, not by the segment length.
+     *
+     * So 61 (t = 16) is the default and matches the reference workflow.  The
+     * planner still honours whatever the caller asks for; the CLI only warns
+     * above 61 because that is where one segment stops covering the whole
+     * clip, not because quality drops. */
+    int seg_req = lcat_json_int(req, "segment_frames", 61);
     int overlap = lcat_json_int(req, "overlap_frames", 1);
     float strength = (float)lcat_json_double(req, "audio_strength", 1.0);
     int ref_index = lcat_json_int(req, "ref_frame_index", 10);

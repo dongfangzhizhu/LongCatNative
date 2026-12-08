@@ -234,6 +234,10 @@ const I18N = {
 const MODE_IDS = ['premium', 'sol', 'lowres_sr', 'schema_a'];
 
 function detectLanguage() {
+  // URL parameter wins so automated recordings are reproducible regardless of
+  // localStorage or the browser's system language: ?lang=zh / ?lang=en.
+  const requested = new URLSearchParams(location.search).get('lang');
+  if (requested === 'zh' || requested === 'en') return requested;
   try {
     const saved = localStorage.getItem('lcat_lang');
     if (saved === 'en' || saved === 'zh') return saved;

@@ -18,6 +18,7 @@ public sealed class JobManager : IDisposable
         public required CancellationTokenSource Cts { get; init; }
         public double StageFraction;
         public double Overall;
+        public double OverallHighWater;
         public long StartedMs;
     }
 
@@ -29,8 +30,6 @@ public sealed class JobManager : IDisposable
     private readonly HistoryStore _history;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _worker;
-    private readonly object _overallGate = new();
-    private double _overallHighWater;
 
     public JobManager(RuntimeHost host, WebUiOptions options, HistoryStore history)
     {
@@ -136,15 +135,12 @@ public sealed class JobManager : IDisposable
             job.StageFraction = stageFrac;
             double stageWeight = 1.0; // native emits phases sequentially; overall = monotonic max
             double candidate = stageFrac * stageWeight;
-            lock (_overallGate)
-            {
-                if (candidate > _overallHighWater) _overallHighWater = candidate;
-            }
             long elapsed = Environment.TickCount64 - job.StartedMs;
             long? eta = candidate > 0.02 ? (long)(elapsed / candidate * (1 - candidate)) : null;
             lock (job)
             {
-                job.Overall = Math.Max(job.Overall, Math.Min(_overallHighWater, 0.999));
+                if (candidate > job.OverallHighWater) job.OverallHighWater = candidate;
+                job.Overall = Math.Max(job.Overall, Math.Min(job.OverallHighWater, 0.999));
                 job.View.Progress = new JobProgressView
                 {
                     Phase = p.Phase, Completed = p.Completed, Total = p.Total,
@@ -190,7 +186,7 @@ public sealed class JobManager : IDisposable
             job.View.FinishedAt = DateTime.UtcNow.ToString("O");
             Log(job, message);
         }
-        _history.Update(job.View.Id, status, null);
+        _history.Update(job.View.Id, status, null, message);
     }
 
     public void Dispose()

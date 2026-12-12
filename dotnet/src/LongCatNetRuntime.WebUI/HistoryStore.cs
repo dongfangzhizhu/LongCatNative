@@ -38,12 +38,12 @@ public sealed class HistoryStore
         }
     }
 
-    public void Update(string id, string status, string? videoUrl)
+    public void Update(string id, string status, string? videoUrl, string? error = null)
     {
         lock (_gate)
         {
             var item = _items.FirstOrDefault(x => x.Id == id);
-            if (item is not null) { item.Status = status; item.VideoUrl = videoUrl; Save(); }
+            if (item is not null) { item.Status = status; item.VideoUrl = videoUrl; item.Error = error; Save(); }
         }
     }
 

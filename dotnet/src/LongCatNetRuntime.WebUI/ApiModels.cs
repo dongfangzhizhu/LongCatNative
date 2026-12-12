@@ -110,6 +110,7 @@ public sealed class JobSummary
     [JsonPropertyName("mode")] public string Mode { get; set; } = "";
     [JsonPropertyName("createdAt")] public string CreatedAt { get; set; } = "";
     [JsonPropertyName("videoUrl")] public string? VideoUrl { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
 }
 
 public sealed class UploadResponse
